@@ -1408,11 +1408,44 @@ paths = ["src/hollerback", "tests", "README.md"]
   run = "uv run pytest -q"
 
 [[goal]]
+id = "G6.6"
+milestone = "M6"
+title = "A bare yes or no answers the only open tool request"
+outcome = "Owner request (2026-12-13, developing over Signal): with an agent backend, a bare `yes`/`no` (`y`/`n`, optional trailing . or !) from the owner's DM answers a permission request when it is the only open one and its prompt went out at least BARE_GRACE (2 s) earlier. With two or more open, or one still sending or just sent, the owner gets a notice listing the open codes and nothing is decided. With none open it is ordinary chat for the agent. `yes <code>`/`no <code>` keep working, group messages and non-owners never decide, and the prompt shows the code form when another request is already open. Version 0.5.1 for the owner's host. The Claude Code channel is unchanged."
+depends = ["G6.3"]
+paths = ["src/hollerback", "tests", "README.md", "pyproject.toml"]
+
+  [[goal.check]]
+  id = "bare"
+  desc = "test *bare_verdict*: a bare yes/no answers the only request after the grace; two open, just sent or still sending decides nothing and lists the codes; other text, a non-owner, nothing open or a group message never decides; through the gateway it is not a turn"
+  run = "uv run pytest -q -k 'bare_verdict or permission_goes_to_owner_dm'"
+
+  [[goal.check]]
+  id = "docs"
+  desc = "README documents bare answers and upgrading to 0.5.1"
+  run = "grep -q 'Upgrading from 0.5.0 to 0.5.1' README.md && grep -q 'Reply yes to allow or no to deny' README.md"
+
+  [[goal.check]]
+  id = "version"
+  desc = "version bumped"
+  run = "grep -q '^version = \"0.5.1\"' pyproject.toml"
+
+  [[goal.check]]
+  id = "tests"
+  desc = "full suite passes"
+  run = "uv run pytest -q"
+
+  [[goal.check]]
+  id = "live"
+  kind = "manual"
+  desc = "the 0.5.1 build as the owner's gateway: a bare yes from the owner's phone allows a real tool request from the agent"
+
+[[goal]]
 id = "G6.GATE"
 milestone = "M6"
 title = "M6 exit gate"
-outcome = "All M6 goals closed, a full regression sweep passes at one commit, 0.5.0 built, tagged, released on GitHub and published to PyPI, live checked with a real guest, the next milestone rolled."
-depends = ["G6.1", "G6.2", "G6.3", "G6.4", "G6.5"]
+outcome = "All M6 goals closed, a full regression sweep passes at one commit, 0.5.1 built (0.5.0 was never released; G6.6 made it 0.5.1), tagged, released on GitHub and published to PyPI, live checked with a real guest, the next milestone rolled."
+depends = ["G6.1", "G6.2", "G6.3", "G6.4", "G6.5", "G6.6"]
 paths = ["src", "tests", "pyproject.toml", "README.md"]
 
   [[goal.check]]
@@ -1428,7 +1461,7 @@ paths = ["src", "tests", "pyproject.toml", "README.md"]
   [[goal.check]]
   id = "version"
   desc = "version bumped"
-  run = "grep -q '^version = \"0.5.0\"' pyproject.toml"
+  run = "grep -q '^version = \"0.5.1\"' pyproject.toml"
 
   [[goal.check]]
   id = "build"
@@ -1438,7 +1471,7 @@ paths = ["src", "tests", "pyproject.toml", "README.md"]
   [[goal.check]]
   id = "live"
   kind = "manual"
-  desc = "the 0.5.0 build as the owner's gateway, with a second real person: their group request reaches the owner's DM, once a guest they are heard in a group with the owner, an approved tool runs without a prompt, their DM gets no agent, and removing them silences them"
+  desc = "the 0.5.1 build as the owner's gateway, with a second real person: their group request reaches the owner's DM, once a guest they are heard in a group with the owner, an approved tool runs without a prompt, their DM gets no agent, and removing them silences them"
 
   [[goal.check]]
   id = "roll"
