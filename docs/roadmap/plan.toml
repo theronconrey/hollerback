@@ -1441,11 +1441,56 @@ paths = ["src/hollerback", "tests", "README.md", "pyproject.toml"]
   desc = "the 0.5.1 build as the owner's gateway: a bare yes from the owner's phone allows a real tool request from the agent"
 
 [[goal]]
+id = "G6.7"
+milestone = "M6"
+title = "Pin mcp below 2 so the MCP server starts"
+outcome = "Found live 2026-12-13: `uv tool install` of 0.5.1 resolved mcp 2.3.0, which removed `mcp.server.fastmcp`, so the gateway's MCP server never started (the error only appeared at shutdown) and MCP clients and the channel could not connect. The dependency is `mcp>=1.27.0,<2`; version 0.5.2. Logging the MCP task's failure at startup is backlog."
+depends = ["G6.6"]
+paths = ["src/hollerback", "tests", "pyproject.toml", "uv.lock"]
+
+  [[goal.check]]
+  id = "pin"
+  desc = "pyproject pins mcp below 2"
+  run = "grep -q '\"mcp>=1.27.0,<2\"' pyproject.toml"
+
+  [[goal.check]]
+  id = "version"
+  desc = "version bumped"
+  run = "grep -q '^version = \"0.5.2\"' pyproject.toml"
+
+  [[goal.check]]
+  id = "tests"
+  desc = "full suite passes"
+  run = "uv run pytest -q"
+
+  [[goal.check]]
+  id = "live"
+  kind = "manual"
+  desc = "the 0.5.2 build installed with `uv tool install`: its environment has mcp 1.x and the gateway listens on the MCP port"
+
+[[goal]]
+id = "G6.8"
+milestone = "M6"
+title = "Answer a tool request by replying to its prompt"
+outcome = "A `yes`/`no` sent as a Signal reply to a permission prompt answers that prompt (quote.id matched to the prompt's sent timestamp); a reply to a lapsed prompt is told so; a reply to any other message is chat. An unquoted bare yes/no decides nothing, with a notice, when another request lapsed in the last minute, another was answered after it was sent, or anything else was sent to the owner since it (G6.6 review F1, F3, F4). Answers taken as verdicts are not buffered (F2)."
+depends = ["G6.7"]
+paths = ["src/hollerback", "tests", "README.md"]
+draft = true
+
+[[goal]]
+id = "G6.9"
+milestone = "M6"
+title = "One approval per ask"
+outcome = "Owner request 2026-12-13 (25 prompts while building 0.5.1): the owner's answer to the first tool request in a turn stands for the rest of that turn. Scope to be decided by the owner first: the owner's own DM turns only, and whether limited to the same tool kind. Guests' and contacts' turns keep one approval per request. A change to the allow_once rule: needs a decision record."
+depends = ["G6.8"]
+draft = true
+
+[[goal]]
 id = "G6.GATE"
 milestone = "M6"
 title = "M6 exit gate"
-outcome = "All M6 goals closed, a full regression sweep passes at one commit, 0.5.1 built (0.5.0 was never released; G6.6 made it 0.5.1), tagged, released on GitHub and published to PyPI, live checked with a real guest, the next milestone rolled."
-depends = ["G6.1", "G6.2", "G6.3", "G6.4", "G6.5", "G6.6"]
+outcome = "All M6 goals closed, a full regression sweep passes at one commit, 0.5.2 built (0.5.0 was never released; G6.6 and G6.7 made it 0.5.2), tagged, released on GitHub and published to PyPI, live checked with a real guest, the next milestone rolled."
+depends = ["G6.1", "G6.2", "G6.3", "G6.4", "G6.5", "G6.6", "G6.7"]
 paths = ["src", "tests", "pyproject.toml", "README.md"]
 
   [[goal.check]]
@@ -1461,7 +1506,7 @@ paths = ["src", "tests", "pyproject.toml", "README.md"]
   [[goal.check]]
   id = "version"
   desc = "version bumped"
-  run = "grep -q '^version = \"0.5.1\"' pyproject.toml"
+  run = "grep -q '^version = \"0.5.2\"' pyproject.toml"
 
   [[goal.check]]
   id = "build"
@@ -1471,7 +1516,7 @@ paths = ["src", "tests", "pyproject.toml", "README.md"]
   [[goal.check]]
   id = "live"
   kind = "manual"
-  desc = "the 0.5.1 build as the owner's gateway, with a second real person: their group request reaches the owner's DM, once a guest they are heard in a group with the owner, an approved tool runs without a prompt, their DM gets no agent, and removing them silences them"
+  desc = "the 0.5.2 build as the owner's gateway, with a second real person: their group request reaches the owner's DM, once a guest they are heard in a group with the owner, an approved tool runs without a prompt, their DM gets no agent, and removing them silences them"
 
   [[goal.check]]
   id = "roll"
@@ -1535,3 +1580,6 @@ title = "Removing the gateway's @mention from mid-sentence leaves a double space
 
 [[backlog]]
 title = "Guest groups stay open for MCP/channel sends until the guest's message leaves the buffer (500 newer or restart); consider a recency window, e.g. 24 h on the entry timestamp (G6.2 review)"
+
+[[backlog]]
+title = "The MCP server task's failure is only logged at shutdown (asyncio \"Task exception was never retrieved\"); log it when it happens and report it in status (found with mcp 2.3.0 in G6.7)"
