@@ -1,6 +1,7 @@
 """G3.3: an agent backend's permission requests answered from the owner's phone."""
 import asyncio
 import json
+import re
 import sys
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
@@ -27,7 +28,7 @@ async def until(cond, timeout=10.0):
 
 
 def code_of(text):
-    return text.split('"yes ')[1].split('"')[0]
+    return re.search(r'(?:request |"yes )([a-km-z]{5})', text).group(1)
 
 
 @pytest.fixture
@@ -413,3 +414,120 @@ def test_acp_permission_log_line_has_no_title(caplog):
         asyncio.run(b._answer_permission("s", call, [PermissionOption(option_id="r", name="R", kind="reject_once")]))
     info = [r.getMessage() for r in caplog.records if r.levelno == logging.INFO]
     assert info and all("/secret/path" not in m for m in info)
+
+
+# ── bare yes/no (G6.6) ───────────────────────────────────────────────────────
+
+async def _asked(broker, tool="Write"):
+    task = asyncio.create_task(broker.ask(PermissionRequest("c", tool, "x")))
+    await until(lambda: any(p.sent_at is not None and p.tool == tool for p in broker._pending.values()))
+    return task
+
+
+def _sent(send):
+    return [c.args[1] for c in send.await_args_list]
+
+
+@pytest.mark.parametrize("text, allowed", [("yes", True), ("Yes.", True), (" Y ", True),
+                                           ("no", False), ("No!", False), ("n", False)])
+async def test_bare_verdict_answers_the_only_request(monkeypatch, text, allowed):
+    import hollerback.agent_permissions as ap
+    monkeypatch.setattr(ap, "BARE_GRACE", 0.0)
+    send = AsyncMock()
+    broker = PermissionBroker(OWNER, send)
+    task = await _asked(broker)
+    assert "Reply yes to allow or no to deny (request " in _sent(send)[0]
+    assert broker.take_verdict(OWNER, text)
+    assert await task is allowed
+    assert len(_sent(send)) == 1  # no notice
+
+
+@pytest.mark.parametrize("text", ["yes please", "yeah", "ok", "yes yes", "y."])
+async def test_bare_verdict_other_text_is_chat(monkeypatch, text):
+    import hollerback.agent_permissions as ap
+    monkeypatch.setattr(ap, "BARE_GRACE", 0.0)
+    broker = PermissionBroker(OWNER, AsyncMock())
+    task = await _asked(broker)
+    assert broker.take_verdict(OWNER, text) is (text == "y.")
+    if text != "y.":
+        assert not task.done()
+    task.cancel()
+
+
+async def test_bare_verdict_only_from_owner(monkeypatch):
+    import hollerback.agent_permissions as ap
+    monkeypatch.setattr(ap, "BARE_GRACE", 0.0)
+    broker = PermissionBroker(OWNER, AsyncMock())
+    task = await _asked(broker)
+    assert not broker.take_verdict(FRIEND, "yes")
+    await asyncio.sleep(0.05)
+    assert not task.done()
+    task.cancel()
+
+
+async def test_bare_verdict_with_nothing_open_is_chat():
+    broker = PermissionBroker(OWNER, AsyncMock())
+    assert not broker.take_verdict(OWNER, "yes")
+
+
+async def test_bare_verdict_two_open_asks_for_codes(monkeypatch):
+    import hollerback.agent_permissions as ap
+    monkeypatch.setattr(ap, "BARE_GRACE", 0.0)
+    send = AsyncMock()
+    broker = PermissionBroker(OWNER, send)
+    first = await _asked(broker, "Write")
+    second = await _asked(broker, "Bash")
+    assert '"yes ' in _sent(send)[1] and "more than one request is open" in _sent(send)[1]
+    assert broker.take_verdict(OWNER, "yes")  # consumed, but decides nothing
+    await until(lambda: len(_sent(send)) == 3)
+    notice = _sent(send)[2]
+    codes = list(broker._pending)
+    assert "nothing was decided" in notice and all(c in notice for c in codes)
+    assert "(Write)" in notice and "(Bash)" in notice
+    assert not first.done() and not second.done()
+    assert broker.take_verdict(OWNER, f"no {codes[1]}")  # codes still work
+    assert await second is False
+    assert broker.take_verdict(OWNER, "yes")  # now it is the only one
+    assert await first is True
+
+
+async def test_bare_verdict_just_sent_is_not_decided():
+    # BARE_GRACE at its default: a "yes" right after a prompt may have crossed it
+    send = AsyncMock()
+    broker = PermissionBroker(OWNER, send)
+    task = await _asked(broker)
+    code = next(iter(broker._pending))
+    assert broker.take_verdict(OWNER, "yes")
+    await until(lambda: len(_sent(send)) == 2)
+    assert "just sent" in _sent(send)[1] and f'"yes {code}"' in _sent(send)[1]
+    assert not task.done()
+    assert broker.take_verdict(OWNER, f"yes {code}")
+    assert await task is True
+
+
+async def test_bare_verdict_while_sending_is_not_decided():
+    gate = asyncio.Event()
+    sent = []
+
+    async def slow_send(to, text):
+        sent.append(text)
+        if len(sent) == 1:
+            await gate.wait()
+    broker = PermissionBroker(OWNER, slow_send)
+    task = asyncio.create_task(broker.ask(PermissionRequest("c", "Write", "x")))
+    await until(lambda: sent)
+    assert broker.take_verdict(OWNER, "yes")  # the prompt hasn't finished sending
+    gate.set()
+    await until(lambda: len(sent) == 2)
+    assert "just sent" in sent[1] and not task.done()
+    task.cancel()
+
+
+async def test_bare_verdict_through_gateway(gw, agent_log, monkeypatch):
+    import hollerback.agent_permissions as ap
+    monkeypatch.setattr(ap, "BARE_GRACE", 0.0)
+    await say(gw, OWNER, "write", 1)
+    await until(lambda: sends(gw, OWNER))
+    await say(gw, OWNER, "Yes", 2)
+    await until(lambda: "picked opt-allow" in sends(gw, OWNER))
+    assert [e["text"] for e in agent_log("prompt")] == ["write"]  # the yes wasn't a turn

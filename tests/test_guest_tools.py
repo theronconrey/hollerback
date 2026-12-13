@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import re
 import sys
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
@@ -109,7 +110,7 @@ async def test_guest_tool_ask_unlisted_kind_goes_to_owner(tmp_path, agent_log):
         [call] = g._signal.send.await_args_list
         assert call.args[0] == OWNER
         assert "for guest cccccccc" in call.args[1] and 'Signal group "Family"' in call.args[1]
-        code = call.args[1].split('"yes ')[1].split('"')[0]
+        code = re.search(r'(?:request |"yes )([a-km-z]{5})', call.args[1]).group(1)
         await g._handle(dm(OWNER, f"no {code}", 2))
         await until(lambda: agent_log("answer"))
         assert agent_log("answer")[0]["picked"] == "opt-reject"

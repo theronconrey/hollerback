@@ -1,6 +1,7 @@
 """G5.4: agent backends in Signal groups."""
 
 import asyncio
+import re
 import sys
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
@@ -173,9 +174,11 @@ async def test_agent_group_permission_goes_to_owner_dm(tmp_path, agent_log):
         assert call.args[0] == OWNER
         assert 'Signal group "Test group"' in call.args[1]
         g._signal.send_group.assert_not_called()  # nothing about it in the group
-        code = call.args[1].split('"yes ')[1].split('"')[0]
-        # an answer in the group doesn't count, even from the owner
+        code = re.search(r'(?:request |"yes )([a-km-z]{5})', call.args[1]).group(1)
+        # an answer in the group doesn't count, even from the owner, bare or not
+        g._broker._pending[code].sent_at -= 60  # past the bare-answer grace
         await g._handle(gmsg(OWNER, f"yes {code}", 2))
+        await g._handle(gmsg(OWNER, "yes", 2))
         await asyncio.sleep(0.3)
         assert agent_log("answer") == []
         await g._handle(dm(OWNER, f"yes {code}", 3))

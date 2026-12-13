@@ -231,6 +231,14 @@ The file rotates at 5 MB (three old copies are kept), is readable only by you, a
 
 ---
 
+## Upgrading from 0.5.0 to 0.5.1
+
+| What changed | What to do |
+|--------------|------------|
+| With an agent backend, a bare `yes` or `no` from you answers a tool request when it is the only one open and was sent at least 2 seconds earlier. With more than one open, or one just sent, you get a list of codes and nothing is decided. `yes <code>` and `no <code>` still work. The Claude Code channel still needs the code. | Nothing. |
+
+---
+
 ## Upgrading from 0.4.0 to 0.5.0
 
 0.5.0 adds [guests](#guests) and opens groups you're in. Read the first row before upgrading if `access.owner` is set.
@@ -560,10 +568,10 @@ Or `discover: true` instead of `url` and `secret`: hollerback finds a `goose ser
 ```
 Agent request (conversation with +15551234567): use Write /tmp/notes.txt.
 Input: {"file_path": "/tmp/notes.txt", "content": "hello"}
-Reply "yes abcde" to allow or "no abcde" to deny.
+Reply yes to allow or no to deny (request abcde).
 ```
 
-Reply `yes <code>` or `no <code>`. Only the owner's replies count, and they aren't passed to the agent as a message. An answer allows that one use, never "always". No answer within `agent.permission_timeout` (default 300 seconds), or no `access.owner` set, means no. Long input is cut at 1,200 characters and the prompt says so. If the agent repeats an identical request for the same tool call in the same turn (goose serve does), your answer is reused instead of asking again. If a session can't be put in the asking mode, hollerback doesn't use it and the sender gets an error reply; `permission_mode: agent` accepts the agent's own mode instead.
+Reply `yes` or `no`, or `yes <code>` / `no <code>`. A bare `yes` or `no` counts only while that is the only open request and its prompt went out at least 2 seconds earlier; otherwise hollerback replies with the open codes and decides nothing, and a prompt sent while another is open asks for the code. With no request open, `yes` is an ordinary message to the agent. Only the owner's direct-message replies count, and they aren't passed to the agent as a message. An answer allows that one use, never "always". No answer within `agent.permission_timeout` (default 300 seconds), or no `access.owner` set, means no. Long input is cut at 1,200 characters and the prompt says so. If the agent repeats an identical request for the same tool call in the same turn (goose serve does), your answer is reused instead of asking again. If a session can't be put in the asking mode, hollerback doesn't use it and the sender gets an error reply; `permission_mode: agent` accepts the agent's own mode instead.
 
 **Sessions survive restarts.** hollerback records each sender's session in `agent.sessions_file` (default `~/.local/state/hollerback/agent-sessions.json`, mode 0600). After a gateway or agent restart, the next message resumes that session; if the agent no longer has it, a new one starts.
 
