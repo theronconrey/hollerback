@@ -25,6 +25,17 @@ and discovery were removed with it. `docs/acp-findings.md`,
 are historical. Old config keys `acp`, `signal.provider` and `signal.model` are
 ignored with one warning (`_warn_legacy_goosed_keys` in `config.py`).
 
+## Working over Signal
+
+When a session is driven from Signal (the owner's messages arrive through
+the gateway's agent backend), the owner only sees a reply when the turn
+ends, and long turns look hung. Once the plan is agreed, run long work
+(test suites, gate checks, reviews, builds) in background agents or
+background commands, end the turn with a short reply saying what is running
+and how the owner will hear back, and report results in a later turn.
+Never restart `hollerback.service` mid-turn without warning: it kills the
+agent answering.
+
 ## Key findings (read before modifying)
 
 - signal-cli in daemon mode: use SSE at `GET /api/v1/events`. The `receive` JSON-RPC method does not work in daemon mode.
