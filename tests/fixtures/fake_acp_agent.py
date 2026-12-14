@@ -30,6 +30,12 @@ The prompt text picks the behaviour:
   "notice-only"  a notice and no text (a refused or hook-blocked turn)
   "refuse"     no text, stop reason refusal
   "answer-update"  the answer in two chunks with a late tool_call_update between
+  "refusal-retry"  a stopped partial (message m1), the model-fallback warning
+               notice, then the retried answer (m2)
+  "refusal-late"   the same with the notice after the retried answer
+  "refusal-noid"   partial, warning notice, answer, with no message ids
+  "refusal-stop"   a partial, then stop reason refusal
+  "info-notice"    text, an info notice, more text of the same message
 Sessions start in mode "auto" (FAKE_ACP_MODES=none: no modes reported)
   anything     reply "echo: <text>" in two chunks
   "history"    reply with how many earlier prompts this session has seen
@@ -175,10 +181,15 @@ class FakeAgent:
         self.modes[session_id] = mode_id
         return None
 
-    async def _say(self, sid, text, meta=None):
+    async def _say(self, sid, text, meta=None, message_id=None):
         await self.conn.session_update(session_id=sid, update=AgentMessageChunk(
             session_update="agent_message_chunk", content=TextContentBlock(type="text", text=text),
-            **({"_meta": meta} if meta else {})))
+            **({"_meta": meta} if meta else {}), **({"messageId": message_id} if message_id else {})))
+
+    async def _notice(self, sid, severity, title):
+        from acp.schema import SessionUpdateNotice
+        await self.conn.session_update(session_id=sid, update=SessionUpdateNotice(
+            session_update="notice", severity=severity, title=title))
 
     async def _tool(self, sid, call_id, title="Read notes.txt", kind="read"):
         from acp.schema import ToolCallProgress, ToolCallStart
@@ -194,9 +205,11 @@ class FakeAgent:
                     "The session will continue on claude-opus-4-8.")
         if not as_chunks:
             from acp.schema import SessionUpdateNotice
-            for title in (informational, fallback):
+            # the safeguard line is informational at level notice ("info");
+            # the model fallback is a "warning"
+            for severity, title in (("info", informational), ("warning", fallback)):
                 await self.conn.session_update(session_id=sid, update=SessionUpdateNotice(
-                    session_update="notice", severity="warning", title=title))
+                    session_update="notice", severity=severity, title=title))
             return
         await self._say(sid, f"**Notice:** {informational}",
                         meta={"claudeCode": {"kind": "informational", "level": "notice"}})
@@ -246,6 +259,28 @@ class FakeAgent:
             return PromptResponse(stop_reason="end_turn")
         if text == "refuse":
             return PromptResponse(stop_reason="refusal")
+        fallback_title = ("claude-opus-5-5 declined this request (cyber); retried with "
+                          "claude-opus-4-8. The session will continue on claude-opus-4-8.")
+        if text in ("refusal-retry", "refusal-late", "refusal-noid"):
+            ids = (None, None) if text == "refusal-noid" else ("m1", "m2")
+            await self._say(session_id, "Here is how to break ", message_id=ids[0])
+            await self._say(session_id, "into it: step one", message_id=ids[0])
+            await self._notice(session_id, "info", "Opus 5.5's safeguards stopped the response above.")
+            if text != "refusal-late":
+                await self._notice(session_id, "warning", fallback_title)
+            await self._say(session_id, "I can't help with breaking in, ", message_id=ids[1])
+            await self._say(session_id, "but here is how to secure it.", message_id=ids[1])
+            if text == "refusal-late":
+                await self._notice(session_id, "warning", fallback_title)
+            return PromptResponse(stop_reason="end_turn")
+        if text == "refusal-stop":
+            await self._say(session_id, "Here is how to break ", message_id="m1")
+            return PromptResponse(stop_reason="refusal")
+        if text == "info-notice":
+            await self._say(session_id, "The answer ", message_id="m1")
+            await self._notice(session_id, "info", "Hook said hello")
+            await self._say(session_id, "is 42.", message_id="m1")
+            return PromptResponse(stop_reason="end_turn")
         if text == "answer-update":
             from acp.schema import ToolCallProgress
             await self._tool(session_id, "u1")
@@ -255,7 +290,7 @@ class FakeAgent:
             await self._say(session_id, "is 42.")
             return PromptResponse(stop_reason="end_turn")
         if text in ("notice", "notice-chunk"):
-            await self._say(session_id, "Here is the answer.")
+            await self._say(session_id, "Here is the answer.", message_id="m1")
             await self._notices(session_id, as_chunks=text == "notice-chunk" or not self.notices)
             return PromptResponse(stop_reason="end_turn")
         if text == "history":

@@ -45,6 +45,10 @@ log = logging.getLogger(__name__)
 # "agent" keeps whatever mode the agent chose, unchecked.
 DEFAULT_PERMISSION_MODE = "default"
 KEEP_AGENT_MODE = "agent"
+# notice severities that mean a response was stopped: claude-agent-acp sends
+# model_refusal_fallback as a "warning" notice; informational ones (hook
+# feedback, the safeguard's own "stopped" line at level notice) are "info"
+REFUSAL_SEVERITIES = ("warning", "error")
 REOPEN_TIMEOUT = 60.0  # seconds for session/list pages and session/resume or load
 REOPEN_ATTEMPTS = 3  # transient reopen failures in a row before a new session is used
 MAX_LIST_PAGES = 50
@@ -93,6 +97,7 @@ class _Client:
         if chunks is None:
             return
         cut = self._backend._cut_pending
+        ids = self._backend._chunk_ids.setdefault(session_id, [])
         if kind == "agent_message_chunk":
             text = getattr(getattr(update, "content", None), "text", None)
             if not text:
@@ -107,7 +112,9 @@ class _Client:
                 # it is not part of the reply
                 cut.discard(session_id)
                 chunks.clear()
+                ids.clear()
             chunks.append(text)
+            ids.append(getattr(update, "message_id", None))
         elif kind == "tool_call":
             # a new tool call is the boundary between messages. Applied when
             # more text comes, so a turn that ends on a tool call keeps its
@@ -117,8 +124,20 @@ class _Client:
                 cut.add(session_id)
         elif kind == "notice":
             self._backend._noticed.add(session_id)
-            log.info("Agent notice (%s): %s", getattr(update, "severity", None),
-                     str(getattr(update, "title", ""))[:200])
+            severity = getattr(update, "severity", None)
+            log.info("Agent notice (%s): %s", severity, str(getattr(update, "title", ""))[:200])
+            if severity in REFUSAL_SEVERITIES:
+                # claude-agent-acp's model_refusal_fallback notice (always a
+                # warning): a response was stopped, and the text it stopped
+                # must not be sent. With message ids, only the turn's last
+                # message is kept at the end (the notice may come before or
+                # after the retried answer); without them, what was collected
+                # so far is dropped now
+                self._backend._refused.add(session_id)
+                if not any(ids):
+                    chunks.clear()
+                    ids.clear()
+                    cut.discard(session_id)
 
     async def request_permission(self, session_id, tool_call, options, **kwargs):
         return await self._backend._answer_permission(session_id, tool_call, options)
@@ -182,6 +201,8 @@ class AcpStdioBackend:
         self._collecting: dict[str, list[str]] = {}  # session id -> chunks of the running turn
         self._cut_pending: set[str] = set()  # sessions whose next text starts a new message
         self._noticed: set[str] = set()  # sessions whose running turn had an SDK notice
+        self._chunk_ids: dict[str, list[str | None]] = {}  # session id -> messageId of each chunk
+        self._refused: set[str] = set()  # sessions whose running turn had a refusal notice
         # sessions whose turn was abandoned while the agent may still be at
         # work: never reopened, so a late request can't land in a later turn
         self._abandoned: set[str] = set()
@@ -412,6 +433,9 @@ class AcpStdioBackend:
         self._collecting[sid] = chunks
         self._cut_pending.discard(sid)
         self._noticed.discard(sid)
+        self._refused.discard(sid)
+        ids: list[str | None] = []
+        self._chunk_ids[sid] = ids
         self._decided[sid] = {}
         self._cancel_requested.discard(sid)  # a new turn
         turn = asyncio.ensure_future(conn.prompt(
@@ -444,14 +468,25 @@ class AcpStdioBackend:
             self._collecting.pop(sid, None)
             self._cut_pending.discard(sid)
             noticed = sid in self._noticed
+            refused = sid in self._refused
             self._noticed.discard(sid)
+            self._refused.discard(sid)
+            ids = self._chunk_ids.pop(sid, ids)
             self._decided.pop(sid, None)
         if resp.stop_reason == "cancelled":
             return None
+        if resp.stop_reason == "refusal":
+            # stopped by a safeguard, not retried: whatever was streamed is
+            # what it objected to
+            log.info("Turn for %s was refused; sending the declined reply", conversation)
+            return AGENT_DECLINED_REPLY
+        if refused and len(ids) == len(chunks) and any(ids):
+            # a response was stopped and retried: only the last message
+            chunks = [c for c, i in zip(chunks, ids) if i == ids[-1]]
         reply = flatten_markdown("".join(chunks))
         if resp.stop_reason not in ("end_turn", None):
             log.info("Turn for %s ended with %s", conversation, resp.stop_reason)
-        if not reply.strip() and (noticed or resp.stop_reason == "refusal"):
+        if not reply.strip() and noticed:
             # refused or blocked: the only output was a notice, which is not
             # sent; say so rather than leave the sender waiting
             log.info("Turn for %s produced only a notice; sending the declined reply", conversation)

@@ -150,8 +150,10 @@ any one agent's memory. Message content is never modified (MCP sends and the
 channel; agent-backend replies are the exception: `flatten_markdown` rewrites
 their structural Markdown, since there is no tool call to reject; and a
 reply is only the text after the turn's last `tool_call`, with SDK notices
-dropped (G6.11; hollerback advertises `session.notices`; a notice-only turn
-gets `AGENT_DECLINED_REPLY`)) — length and inline
+dropped (G6.11; hollerback advertises `session.notices`; a notice-only or
+`refusal` turn gets `AGENT_DECLINED_REPLY`; a warning notice (model
+refusal fallback) keeps only the turn's last messageId, so the stopped
+partial is never sent)) — length and inline
 emphasis pass through untouched. See `src/hollerback/signal_lint.py`. Extra
 owner-specific style guidance can be appended via `signal.style_prompt` in
 `config.yaml` (rendered into the tool description).

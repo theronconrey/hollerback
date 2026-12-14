@@ -91,6 +91,22 @@ async def test_final_reply_only_notice_sends_declined_reply(backend):
     assert "declined this request" not in reply and "safeguards" not in reply
 
 
+@pytest.mark.parametrize("prompt", ["refusal-retry", "refusal-late", "refusal-noid"])
+async def test_final_reply_refusal_notice_discards_stopped_partial(backend, prompt):
+    # a model-fallback (warning) notice: the stopped partial is never sent,
+    # only the retried answer (with message ids, whichever side the notice is)
+    reply = await asyncio.wait_for(backend.prompt("aci-1", prompt), 30)
+    assert reply == "I can't help with breaking in, but here is how to secure it."
+
+
+async def test_final_reply_refusal_stop_never_sends_partial(backend):
+    assert await asyncio.wait_for(backend.prompt("aci-1", "refusal-stop"), 30) == AGENT_DECLINED_REPLY
+
+
+async def test_final_reply_info_notice_keeps_whole_text(backend):
+    assert await asyncio.wait_for(backend.prompt("aci-1", "info-notice"), 30) == "The answer is 42."
+
+
 async def test_final_reply_refusal_without_text_sends_declined_reply(backend):
     assert await asyncio.wait_for(backend.prompt("aci-1", "refuse"), 30) == AGENT_DECLINED_REPLY
 
