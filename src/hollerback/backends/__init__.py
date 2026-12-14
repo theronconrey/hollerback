@@ -63,10 +63,17 @@ class AgentBackend(Protocol):
         having run or succeeded."""
 
 
+def _split(agent_cfg, owner: str | None) -> dict:
+    """The owner's DM against everyone else: modes and working directories."""
+    return {"owner": owner, "owner_permission_mode": agent_cfg.owner_permission_mode,
+            "shared_cwd": agent_cfg.shared_cwd}
+
+
 def build_backend(agent_cfg, ask_permission: PermissionCallback | None = None,
-                  namespace: str = "") -> AgentBackend | None:
+                  namespace: str = "", owner: str | None = None) -> AgentBackend | None:
     """The backend `agent_cfg` (config.AgentConfig, or just a backend name)
-    describes, or None for `none`."""
+    describes, or None for `none`. `owner` (access.owner's ACI) names the one
+    DM that gets owner_permission_mode and agent.cwd."""
     name = agent_cfg if isinstance(agent_cfg, str) else agent_cfg.backend
     if name == "none":
         return None
@@ -79,7 +86,7 @@ def build_backend(agent_cfg, ask_permission: PermissionCallback | None = None,
                                inherit_env=agent_cfg.inherit_env, ask_permission=ask_permission,
                                permission_mode=agent_cfg.permission_mode,
                                session_store=SessionStore(agent_cfg.sessions_file),
-                               namespace=namespace)
+                               namespace=namespace, **_split(agent_cfg, owner))
     if name == "acp-goose":
         if isinstance(agent_cfg, str):
             raise ValueError("agent.backend acp-goose needs agent.url or agent.discover")
@@ -89,7 +96,8 @@ def build_backend(agent_cfg, ask_permission: PermissionCallback | None = None,
                                tls_cert=agent_cfg.tls_cert,
                                cwd=agent_cfg.cwd, ask_permission=ask_permission,
                                permission_mode=agent_cfg.permission_mode,
-                               session_store=SessionStore(agent_cfg.sessions_file), namespace=namespace)
+                               session_store=SessionStore(agent_cfg.sessions_file), namespace=namespace,
+                               **_split(agent_cfg, owner))
     if name in BACKENDS:
         raise ValueError(f"agent.backend {name!r} is not available in this version yet")
     raise ValueError(f"agent.backend must be one of {', '.join(BACKENDS)}, got {name!r}")

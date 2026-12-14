@@ -256,8 +256,16 @@ class AgentConfig:
     inherit_env: list[str] = field(default_factory=list)
     # the agent session mode that asks before tool use (requests go to
     # access.owner on Signal), and how long an unanswered request waits
-    permission_mode: str | None = None  # None: the backend's own (default / approve)
+    # permission_mode covers every conversation but the owner's own DM
+    # (contacts' DMs, groups, guests); owner_permission_mode covers that DM.
+    # None: the backend's own prompting mode (default / approve)
+    permission_mode: str | None = None
+    owner_permission_mode: str | None = None
+    # a permission_mode for others that never asks is refused unless this is set
+    unprompted_others: bool = False
     permission_timeout: float = 300.0
+    # the working directory of every session but the owner's DM (which uses cwd)
+    shared_cwd: Path = field(default_factory=lambda: _STATE / "agent-shared")
     # which agent session each conversation uses, so restarts can resume it
     sessions_file: Path = field(default_factory=lambda: _STATE / "agent-sessions.json")
     # acp-goose: the goose serve WebSocket URL (ws://127.0.0.1:3284/acp) and its
@@ -330,7 +338,7 @@ def load_config(path: Path = DEFAULT_CONFIG_PATH) -> Config:
                 f"mcp.agents key for {a.name!r} must be a string of at least 16 characters "
                 "(quote it in config.yaml; hollerback setup generates one)")
 
-    return Config(
+    config = Config(
         daemon=DaemonConfig(
             account=d.get("account", ""),
             signal_cli_host=normalize_signal_cli_host(d.get("signal_cli_host")),
@@ -365,6 +373,11 @@ def load_config(path: Path = DEFAULT_CONFIG_PATH) -> Config:
         agent=_agent(ag),
         home_conversation=raw.get("home_conversation"),
     )
+    if config.agent.owner_permission_mode is not None and config.access.owner is None:
+        logging.getLogger(__name__).warning(
+            "agent.owner_permission_mode is set but access.owner is not, so it is unused: "
+            "every conversation gets agent.permission_mode")
+    return config
 
 
 # Earlier `hollerback setup` runs saved this path although nothing wrote to
@@ -383,6 +396,32 @@ def _log_file(value) -> Path | None:
             "To log to a file, set logging.file to another path.", path)
         return None
     return path
+
+
+# session modes that don't ask before every tool use (claude-agent-acp's auto,
+# acceptEdits, bypassPermissions, dontAsk; goose's auto, and smart_approve,
+# whose own classifier runs tools it judges read-only, e.g. reading any file,
+# unasked), and "agent", which keeps whatever mode the agent picks
+UNPROMPTED_MODES = ("auto", "acceptEdits", "bypassPermissions", "dontAsk", "smart_approve", "agent")
+
+
+def path_contains(outer: str, inner: str) -> bool:
+    """inner is outer or below it, comparing absolute normalised paths."""
+    outer, inner = os.path.abspath(outer), os.path.abspath(inner)
+    return os.path.commonpath([outer, inner]) == outer
+
+
+def _mode(ag: dict, key: str, backend: str) -> str | None:
+    mode = ag.get(key)
+    if backend == "acp-goose" and mode == "default":
+        # configs saved before acp-goose existed wrote claude-agent-acp's mode name
+        logging.getLogger(__name__).warning(
+            "agent.%s 'default' is claude-agent-acp's mode; goose serve has none, "
+            "so its own prompting mode ('approve') is used. Remove the setting to silence this.", key)
+        mode = None
+    if mode is not None and (not isinstance(mode, str) or not mode):
+        raise ValueError(f"agent.{key} must be a mode name, got {mode!r}")
+    return mode
 
 
 def _agent(ag: dict) -> AgentConfig:
@@ -408,15 +447,36 @@ def _agent(ag: dict) -> AgentConfig:
     cwd = ag.get("cwd")
     if cwd is not None and not isinstance(cwd, str):
         raise ValueError(f"agent.cwd must be a path, got {cwd!r}")
-    mode = ag.get("permission_mode")
-    if backend == "acp-goose" and mode == "default":
-        # configs saved before acp-goose existed wrote claude-agent-acp's mode name
+    mode = _mode(ag, "permission_mode", backend)
+    owner_mode = _mode(ag, "owner_permission_mode", backend)
+    unprompted = ag.get("unprompted_others", False)
+    if not isinstance(unprompted, bool):
+        raise ValueError(f"agent.unprompted_others must be true or false, got {unprompted!r}")
+    if mode in UNPROMPTED_MODES and not unprompted:
+        raise ValueError(
+            f"agent.permission_mode {mode!r} does not ask before every tool use, and it covers every "
+            "conversation but the owner's own DM (contacts, groups, guests). Set the owner's mode "
+            "with agent.owner_permission_mode instead, or set agent.unprompted_others: true to "
+            "let everyone else's tools run unasked.")
+    if unprompted:
         logging.getLogger(__name__).warning(
-            "agent.permission_mode 'default' is claude-agent-acp's mode; goose serve has none, "
-            "so its own prompting mode ('approve') is used. Remove the setting to silence this.")
-        mode = None
-    if mode is not None and (not isinstance(mode, str) or not mode):
-        raise ValueError(f"agent.permission_mode must be a mode name, got {mode!r}")
+            "agent.unprompted_others is true: contacts', groups' and guests' agent turns may "
+            "run tools without asking the owner (agent.permission_mode %r)", mode)
+    shared_cwd = ag.get("shared_cwd")
+    if shared_cwd is not None and (not isinstance(shared_cwd, str) or not shared_cwd):
+        raise ValueError(f"agent.shared_cwd must be a path, got {shared_cwd!r}")
+    if shared_cwd is not None and not Path(os.path.expanduser(shared_cwd)).is_absolute():
+        # ACP needs an absolute cwd; an agent could resolve a relative one
+        # against its own directory, which is agent.cwd
+        raise ValueError(f"agent.shared_cwd must be an absolute path (or start with ~), got {shared_cwd!r}")
+    shared_path = os.path.abspath(os.path.expanduser(shared_cwd)) if shared_cwd else str(_STATE / "agent-shared")
+    owner_path = os.path.abspath(os.path.expanduser(cwd or "~"))
+    if path_contains(shared_path, owner_path):
+        what = "is" if shared_path == owner_path else "contains"
+        raise ValueError(
+            f"agent.shared_cwd {shared_cwd or shared_path!r} {what} the owner's directory (agent.cwd, "
+            "or your home when agent.cwd is unset); others' sessions need a directory of their own, "
+            "outside it or inside it")
     timeout = ag.get("permission_timeout", 300)
     if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not 10 <= timeout <= 3600:
         raise ValueError(f"agent.permission_timeout must be 10-3600 seconds, got {timeout!r}")
@@ -436,7 +496,10 @@ def _agent(ag: dict) -> AgentConfig:
     if sessions_file is not None and not isinstance(sessions_file, str):
         raise ValueError(f"agent.sessions_file must be a path, got {sessions_file!r}")
     return AgentConfig(backend=backend, busy=busy, command=command, cwd=cwd, inherit_env=inherit,
-                       permission_mode=mode, permission_timeout=float(timeout),
+                       permission_mode=mode, owner_permission_mode=owner_mode,
+                       unprompted_others=unprompted, permission_timeout=float(timeout),
+                       shared_cwd=Path(os.path.expanduser(shared_cwd)) if shared_cwd
+                       else _STATE / "agent-shared",
                        sessions_file=Path(os.path.expanduser(sessions_file)) if sessions_file
                        else _STATE / "agent-sessions.json",
                        url=url, secret=secret, discover=discover, tls_cert=tls_cert)
@@ -485,7 +548,10 @@ def save_config(config: Config, path: Path = DEFAULT_CONFIG_PATH) -> None:
             "cwd": config.agent.cwd,
             "inherit_env": config.agent.inherit_env,
             "permission_mode": config.agent.permission_mode,
+            "owner_permission_mode": config.agent.owner_permission_mode,
+            "unprompted_others": config.agent.unprompted_others,
             "permission_timeout": config.agent.permission_timeout,
+            "shared_cwd": str(config.agent.shared_cwd),
             "sessions_file": str(config.agent.sessions_file),
             "url": config.agent.url,
             "secret": config.agent.secret,

@@ -116,8 +116,24 @@ interactive sessions only. Decisions: `docs/roadmap/decisions/channel-spike.md`.
   buffered and every decision is logged; timeout or no owner means no; an
   allow is `allow_once`, never "always"; requests outside a running turn are
   cancelled; an identical repeat in the same turn reuses the answer.
+- Owner's DM vs everyone else (G6.10): the conversation equal to
+  `access.owner` (lower-case ACI) gets `agent.owner_permission_mode` (any
+  mode) and `agent.cwd`; every other conversation (contacts' DMs, `group:<id>`,
+  guests' turns) gets `agent.permission_mode` and `agent.shared_cwd` (default
+  `~/.local/state/hollerback/agent-shared`, made 0700; must be absolute and
+  must not be or contain agent.cwd (home if unset; `path_contains`, also on
+  real paths), refused at load and in the backend, inside it is fine; an
+  existing one that is a symlink, not a dir, not ours, mode beyond 0700 or
+  agent.cwd is refused, never chmodded: `_make_shared_cwd`, at start and
+  before each new or reopened shared session). Config refuses a mode for others that doesn't ask
+  every time (auto, acceptEdits, bypassPermissions, dontAsk, smart_approve,
+  agent) unless `agent.unprompted_others: true` (warned at load). Mode and cwd are
+  per session at new/resume/load (`_mode_for`, `_cwd_for` in `acp_stdio.py`),
+  re-asserted to the session's own mode.
 - Sessions persist per (gateway account, agent command, cwd) in
-  `agent.sessions_file`; resumed with session/resume or session/load.
+  `agent.sessions_file`, so the owner's DM and the shared sessions have
+  different keys (prune at start keeps both); resumed with session/resume or
+  session/load.
 - Discovery only uses a same-user `goose serve` that itself holds the
   listening socket; secrets are never logged (websockets' DEBUG handshake
   log is clamped).

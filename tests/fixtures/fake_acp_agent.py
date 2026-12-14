@@ -128,7 +128,7 @@ class FakeAgent:
     async def load_session(self, cwd, session_id, **kw):
         from acp import RequestError
         from acp.schema import LoadSessionResponse
-        _log("load_session", session=session_id)
+        _log("load_session", session=session_id, cwd=cwd)
         if session_id not in _load_state():
             raise RequestError.resource_not_found(session_id)
         # a real agent replays the conversation as session/update notifications
@@ -138,7 +138,7 @@ class FakeAgent:
     async def resume_session(self, session_id, cwd, **kw):
         from acp import RequestError
         from acp.schema import ResumeSessionResponse
-        _log("resume_session", session=session_id)
+        _log("resume_session", session=session_id, cwd=cwd)
         if os.environ.get("FAKE_ACP_RESUME") == "error":
             raise RequestError.internal_error({"detail": "temporarily unavailable"})
         if session_id not in _load_state():
