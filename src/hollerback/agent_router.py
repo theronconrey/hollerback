@@ -23,11 +23,15 @@ BUSY_POLICIES = ("queue", "cancel")
 MAX_QUEUED = 20  # per conversation; more is dropped with a warning
 CANCEL_GRACE = 30.0  # seconds a cancelled turn gets to return before it is abandoned
 AGENT_ERROR_REPLY = "Sorry, the agent couldn't answer that. Try again in a moment."
+TYPING_INTERVAL = 10.0  # seconds between typing refreshes; Signal clears one after about 15 s
+TYPING_TIMEOUT = 5.0  # seconds a typing call may take before it is given up
 
 SendReply = Callable[[str, str], Awaitable[None]]
 # is_allowed(conversation, sender): a DM's sender is the conversation itself;
 # in a group conversation each message has its own sender
 IsAllowed = Callable[[str, str], Awaitable[bool]]
+# typing(conversation, on): show (on) or clear (not on) the typing indicator
+Typing = Callable[[str, bool], Awaitable[None]]
 
 
 async def _always(_: str, __: str) -> bool:
@@ -46,16 +50,20 @@ class _Conversation:
 
 class AgentRouter:
     def __init__(self, backend: AgentBackend, send_reply: SendReply, busy: str = "queue",
-                 is_allowed: IsAllowed = _always):
+                 is_allowed: IsAllowed = _always, typing: Typing | None = None):
         """`is_allowed(conversation, sender)` is asked before every turn and
         before every reply, so a sender (or group) revoked meanwhile neither
-        reaches the agent nor hears back."""
+        reaches the agent nor hears back. `typing(conversation, on)`, if
+        given, shows the typing indicator while a turn runs (from after its
+        trust check, refreshed every TYPING_INTERVAL) and clears it once
+        however the turn ends; its failures never affect the turn."""
         if busy not in BUSY_POLICIES:
             raise ValueError(f"agent.busy must be one of {', '.join(BUSY_POLICIES)}, got {busy!r}")
         self._backend = backend
         self._send_reply = send_reply
         self._busy = busy
         self._is_allowed = is_allowed
+        self._typing = typing
         self._conversations: dict[str, _Conversation] = {}
         self._closed = False
 
@@ -121,29 +129,69 @@ class AgentRouter:
         if c.superseded.is_set():
             return  # a newer message replaced this one before it started
         c.sender = sender
-        c.turn = asyncio.create_task(self._backend.prompt(conversation, text),
-                                     name=f"agent-turn-{conversation}")
-        superseded = asyncio.create_task(c.superseded.wait())
+        typing = self._start_typing(conversation)
         try:
-            await asyncio.wait({c.turn, superseded}, return_when=asyncio.FIRST_COMPLETED)
-            if not c.turn.done():
-                # a newer message arrived: cancel this turn and let it end
-                # before the next one starts
-                await self._cancel_turn(conversation, c.turn)
-                return
-            reply = self._result(conversation, c.turn)
-        finally:
-            superseded.cancel()
-            if not c.turn.done():  # the worker itself was cancelled (stop())
-                c.turn.cancel()
-            c.sender = None
-        if reply and await self._allowed(conversation, sender):
+            c.turn = asyncio.create_task(self._backend.prompt(conversation, text),
+                                         name=f"agent-turn-{conversation}")
+            superseded = asyncio.create_task(c.superseded.wait())
             try:
-                await self._send_reply(conversation, reply)
-            except Exception as e:
-                log.warning("Could not send agent reply to %s: %s", conversation, e)
-        elif reply:
-            log.info("Not sending agent reply to %s: no longer trusted", conversation)
+                await asyncio.wait({c.turn, superseded}, return_when=asyncio.FIRST_COMPLETED)
+                if not c.turn.done():
+                    # a newer message arrived: cancel this turn and let it end
+                    # before the next one starts
+                    await self._cancel_turn(conversation, c.turn)
+                    return
+                reply = self._result(conversation, c.turn)
+            finally:
+                superseded.cancel()
+                if not c.turn.done():  # the worker itself was cancelled (stop())
+                    c.turn.cancel()
+                c.sender = None
+            if reply and await self._allowed(conversation, sender):
+                try:
+                    await self._send_reply(conversation, reply)
+                except Exception as e:
+                    log.warning("Could not send agent reply to %s: %s", conversation, e)
+            elif reply:
+                log.info("Not sending agent reply to %s: no longer trusted", conversation)
+        finally:
+            if typing is not None:
+                await self._stop_typing(conversation, *typing)
+
+    # ── typing indicator ─────────────────────────────────────────────────────
+
+    def _start_typing(self, conversation: str) -> tuple[asyncio.Task, asyncio.Event] | None:
+        """Start the refresh task for a turn that is about to run. Its first
+        call goes out before the turn's first step (tasks start in order)."""
+        if self._typing is None:
+            return None
+        done = asyncio.Event()
+        task = asyncio.create_task(self._typing_loop(conversation, done),
+                                   name=f"agent-typing-{conversation}")
+        return task, done
+
+    async def _typing_loop(self, conversation: str, done: asyncio.Event) -> None:
+        while True:
+            await self._typing_call(conversation, True)
+            try:
+                await asyncio.wait_for(done.wait(), TYPING_INTERVAL)
+                return
+            except asyncio.TimeoutError:
+                continue
+
+    async def _stop_typing(self, conversation: str, task: asyncio.Task, done: asyncio.Event) -> None:
+        # let a refresh in flight finish (each call is bounded), so the stop
+        # is always the last typing message of the turn
+        done.set()
+        await asyncio.wait({task})
+        await self._typing_call(conversation, False)
+
+    async def _typing_call(self, conversation: str, on: bool) -> None:
+        try:
+            await asyncio.wait_for(self._typing(conversation, on), TYPING_TIMEOUT)
+        except Exception as e:  # never the turn's problem; CancelledError passes
+            log.debug("Typing indicator %s for %s failed: %r",
+                      "start" if on else "stop", conversation, e)
 
     def _result(self, conversation: str, turn: asyncio.Task) -> str | None:
         if turn.cancelled():
