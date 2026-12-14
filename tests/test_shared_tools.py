@@ -208,6 +208,30 @@ def test_shared_tools_goose_backend_sends_nothing(tmp_path):
     assert_restricted(s._session_meta(GROUP))
 
 
+def test_shared_tools_keep_model_config(tmp_path, monkeypatch):
+    # options.settings replaces the settings claude-agent-acp builds from an
+    # inherited CLAUDE_MODEL_CONFIG: the same fragment is merged in
+    cfg = {"modelOverrides": {"claude-opus-5-5": "arn:aws:bedrock:x"}, "availableModels": ["opus", "sonnet"],
+           "other": 1}
+    monkeypatch.setenv("CLAUDE_MODEL_CONFIG", json.dumps(cfg))
+    b = AcpStdioBackend(["agent"], owner=OWNER, shared_cwd=tmp_path / "s", cwd=tmp_path,
+                        inherit_env=["CLAUDE_MODEL_CONFIG"])
+    settings = b._session_meta(GROUP)["claudeCode"]["options"]["settings"]
+    assert settings == {"modelOverrides": cfg["modelOverrides"], "availableModels": cfg["availableModels"],
+                        "env": SHARED_ENV}
+    assert b._session_meta(OWNER) == {}
+    # not inherited: the agent never sees it, so nothing is added
+    b = AcpStdioBackend(["agent"], owner=OWNER, shared_cwd=tmp_path / "s", cwd=tmp_path)
+    assert b._session_meta(GROUP)["claudeCode"]["options"]["settings"] == {"env": SHARED_ENV}
+    # as the agent reads it: only set, truthy keys; a non-object adds nothing
+    for raw, want in ((json.dumps({"modelOverrides": {}, "availableModels": None}), {"modelOverrides": {}}),
+                      (json.dumps({"availableModels": []}), {"availableModels": []}),
+                      ("[1]", {}), ("not json", {}), ("", {})):
+        monkeypatch.setenv("CLAUDE_MODEL_CONFIG", raw)
+        b = AcpStdioBackend(["agent"], owner=OWNER, cwd=tmp_path, inherit_env=["CLAUDE_MODEL_CONFIG"])
+        assert b._session_meta(GROUP)["claudeCode"]["options"]["settings"] == {**want, "env": SHARED_ENV}
+
+
 # ── shared_fresh ─────────────────────────────────────────────────────────────
 
 def old_key(cwd):

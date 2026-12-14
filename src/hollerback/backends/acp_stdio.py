@@ -196,6 +196,9 @@ class AcpStdioBackend:
         self._command = [str(Path(command[0]).expanduser()), *command[1:]]
         self._cwd = str(Path(cwd).expanduser()) if cwd else str(Path.home())
         self._env = {k: os.environ[k] for k in (inherit_env or []) if k in os.environ}
+        # sending options.settings replaces the settings claude-agent-acp would
+        # build from CLAUDE_MODEL_CONFIG, so the restricted sessions carry them
+        self._model_settings = _model_config_settings(self._env.get("CLAUDE_MODEL_CONFIG"))
         self._ask_permission = ask_permission
         # the owner's own DM (conversation == access.owner's ACI) gets
         # owner_permission_mode and cwd; every other conversation (contacts'
@@ -274,7 +277,7 @@ class AcpStdioBackend:
             "tools": list(SHARED_TOOLS),
             "disallowedTools": list(SHARED_DISALLOWED_TOOLS),
             "env": dict(SHARED_ENV),
-            "settings": {"env": dict(SHARED_ENV)},
+            "settings": {**self._model_settings, "env": dict(SHARED_ENV)},
         }}}
 
     def _is_owner_dm(self, conversation: str) -> bool:
@@ -812,6 +815,26 @@ class AcpStdioBackend:
                 log.warning("Agent offered no allow_once option; answering cancelled")
             return cancelled
         return RequestPermissionResponse(outcome=AllowedOutcome(outcome="selected", option_id=option.option_id))
+
+
+def _model_config_settings(raw: str | None) -> dict:
+    """The settings claude-agent-acp derives from CLAUDE_MODEL_CONFIG when a
+    session brings none of its own (parseModelConfig and createSession in its
+    acp-agent.js, 0.89.1): modelOverrides and availableModels, each only when
+    set and truthy. Not a JSON object: nothing (the agent itself refuses it)."""
+    if not raw:
+        return {}
+    try:
+        parsed = json.loads(raw)
+    except ValueError:
+        parsed = None
+    if not isinstance(parsed, dict):
+        log.warning("CLAUDE_MODEL_CONFIG is not a JSON object; the agent will refuse it")
+        return {}
+
+    def truthy(v) -> bool:  # JavaScript's: {} and [] count, 0, "", false and null don't
+        return v is not None and v is not False and v != 0 and v != ""
+    return {k: parsed[k] for k in ("modelOverrides", "availableModels") if truthy(parsed.get(k))}
 
 
 def _cancelling() -> bool:
