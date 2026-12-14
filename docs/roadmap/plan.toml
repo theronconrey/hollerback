@@ -66,6 +66,11 @@ id = "M7"
 title = "Upstream Signal adapter for Goose's gateway"
 status = "parked"
 
+[[milestone]]
+id = "M8"
+title = "Progress on Signal: the owner can tell a working agent from a hung one"
+status = "active"
+
 # ============================================================== M0
 
 [[goal]]
@@ -1711,6 +1716,37 @@ milestone = "M7"
 title = "M7 exit gate"
 outcome = "Live: Signal to `goose gateway start signal` with the owner; next milestone rolled."
 draft = true
+
+# ============================================================== M8
+# Owner request 2026-12-13/14: long agent turns look hung on Signal. Started
+# in parallel with M6's release on a worktree branch (PROCESS.md).
+
+[[goal]]
+id = "G8.1"
+milestone = "M8"
+title = "Signal typing indicator while an agent turn runs"
+outcome = "While an agent backend turn runs for a conversation, the gateway shows Signal's typing indicator there: signal-cli `sendTyping` to the DM sender (by ACI) or the group (groupId) when the turn starts and again every 10 s (Signal clears it after about 15 s), and `sendTyping` with stop when the reply is sent or the turn ends any other way (error, cancel, untrusted, stop()). Only for conversations the router is answering, after its trust check; never for a dropped or skipped message. A typing failure is logged at DEBUG and never affects the turn. `agent.typing: false` turns it off. Owner request 2026-12-14."
+paths = ["src/hollerback", "tests", "README.md"]
+
+  [[goal.check]]
+  id = "typing"
+  desc = "test *typing_indicator*: start at turn start, refresh every interval while running (also while a permission prompt waits), stop after the reply and on error/cancel/skip/stop(); DM by ACI, group by groupId; none for an untrusted or skipped message; failures don't affect the turn; agent.typing false sends none"
+  run = "uv run pytest -q -k typing_indicator"
+
+  [[goal.check]]
+  id = "docs"
+  desc = "README documents the typing indicator and agent.typing"
+  run = "grep -q 'agent.typing' README.md"
+
+  [[goal.check]]
+  id = "tests"
+  desc = "full suite passes"
+  run = "uv run pytest -q"
+
+  [[goal.check]]
+  id = "live"
+  kind = "manual"
+  desc = "on the owner's phone: 'typing...' shows in the DM during a long agent turn and clears when the reply arrives"
 
 # ============================================================== backlog
 # Not scheduled. Promote into a milestone when rolling the plan.
