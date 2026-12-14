@@ -116,8 +116,19 @@ interactive sessions only. Decisions: `docs/roadmap/decisions/channel-spike.md`.
   buffered and every decision is logged; timeout or no owner means no; an
   allow is `allow_once`, never "always"; requests outside a running turn are
   cancelled; an identical repeat in the same turn reuses the answer.
+- Owner's DM vs everyone else (G6.10): the conversation equal to
+  `access.owner` (lower-case ACI) gets `agent.owner_permission_mode` (any
+  mode) and `agent.cwd`; every other conversation (contacts' DMs, `group:<id>`,
+  guests' turns) gets `agent.permission_mode` and `agent.shared_cwd` (default
+  `~/.local/state/hollerback/agent-shared`, made 0700). Config refuses a
+  non-prompting mode for others (auto, acceptEdits, bypassPermissions,
+  dontAsk, agent) unless `agent.unprompted_others: true`. Mode and cwd are
+  per session at new/resume/load (`_mode_for`, `_cwd_for` in `acp_stdio.py`),
+  re-asserted to the session's own mode.
 - Sessions persist per (gateway account, agent command, cwd) in
-  `agent.sessions_file`; resumed with session/resume or session/load.
+  `agent.sessions_file`, so the owner's DM and the shared sessions have
+  different keys (prune at start keeps both); resumed with session/resume or
+  session/load.
 - Discovery only uses a same-user `goose serve` that itself holds the
   listening socket; secrets are never logged (websockets' DEBUG handshake
   log is clamped).

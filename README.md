@@ -231,6 +231,18 @@ The file rotates at 5 MB (three old copies are kept), is readable only by you, a
 
 ---
 
+## Upgrading from 0.5.3 to 0.5.4
+
+| What changed | What to do |
+|--------------|------------|
+| `agent.permission_mode` now covers every conversation except your own DM: contacts' DMs, groups and guests. A mode that never asks (`auto`, `acceptEdits`, `bypassPermissions`, `dontAsk`, or `agent`) is refused there at config load, unless `agent.unprompted_others: true`. | If you set `permission_mode: auto` (or another of those) for yourself, rename it to `owner_permission_mode` and restart. |
+| New `agent.owner_permission_mode`: the mode for your own DM with the gateway (`access.owner`) only. Any of the agent's modes. Unset, your DM asks like everyone else's. | Nothing, unless you want your own DM to run tools unasked. |
+| New `agent.shared_cwd` (default `~/.local/state/hollerback/agent-shared`, created 0700): the working directory for every session except your own DM, which keeps `agent.cwd`. | Nothing. Put files there that others' turns may use. |
+| Sessions are kept per working directory, so contacts' DMs and groups (and guests in them) start afresh in `shared_cwd`. Your own DM resumes its session. | Nothing. |
+| Goose serve gets the same split: each session's working directory is sent over ACP. | Nothing. |
+
+---
+
 ## Upgrading from 0.5.2 to 0.5.3
 
 | What changed | What to do |
@@ -563,7 +575,9 @@ By default hollerback never answers a message itself (`agent.backend: none`): me
 agent:
   backend: acp-stdio
   command: claude-agent-acp
-  cwd: ~/agent-work           # the agent's working directory (default: your home)
+  cwd: ~/agent-work           # the working directory of your own DM's session (default: your home)
+  # shared_cwd: ~/.local/state/hollerback/agent-shared   # everyone else's (the default)
+  # owner_permission_mode: auto   # your own DM runs tools unasked; others still ask
   inherit_env: []             # extra environment variables to pass, e.g. [ANTHROPIC_API_KEY]
 ```
 
@@ -582,7 +596,18 @@ Or `discover: true` instead of `url` and `secret`: hollerback finds a `goose ser
 
 **Conversations.** Each sender gets their own agent session. One turn runs at a time per sender: with `agent.busy: queue` (default) later messages wait their turn; with `cancel` a new message cancels the running turn. The agent's reply is sent as one Signal message, with Markdown headings, lists, code fences and links rewritten as plain text.
 
-**Tool use asks the owner.** Each session is put in a permission mode that asks before using tools (`default` for claude-agent-acp, `approve` for goose serve; override with `agent.permission_mode`). Every request goes to `access.owner` on Signal with a 5-letter code, whichever trusted sender started the conversation:
+**Your DM and everyone else's.** Your own DM with the gateway (the conversation with `access.owner`) and every other conversation (contacts' DMs, groups, guests' turns) get separate permission modes and working directories:
+
+| Setting | Applies to | Default |
+|---------|-----------|---------|
+| `agent.owner_permission_mode` | your own DM | the backend's asking mode |
+| `agent.permission_mode` | everyone else | the backend's asking mode |
+| `agent.cwd` | your own DM | your home |
+| `agent.shared_cwd` | everyone else | `~/.local/state/hollerback/agent-shared` (created 0700 at start) |
+
+`owner_permission_mode` may be any of the agent's modes, e.g. `auto`, so your own requests run without prompts. `permission_mode` must ask: `auto`, `acceptEdits`, `bypassPermissions`, `dontAsk` and `agent` are refused at config load, with an error naming the setting, unless you also set `agent.unprompted_others: true`. Without `access.owner`, every conversation counts as everyone else. Each session is put in its conversation's mode when it is created or resumed, and put back if the agent switches it. Sessions are kept per working directory, so the two never share one.
+
+**Tool use asks the owner.** Each session is put in a permission mode that asks before using tools (`default` for claude-agent-acp, `approve` for goose serve; override with `agent.permission_mode` for others and `agent.owner_permission_mode` for your DM). Every request goes to `access.owner` on Signal with a 5-letter code, whichever trusted sender started the conversation:
 
 ```
 Agent request (conversation with +15551234567): use Write /tmp/notes.txt.
@@ -590,9 +615,9 @@ Input: {"file_path": "/tmp/notes.txt", "content": "hello"}
 Reply yes to allow or no to deny (request abcde).
 ```
 
-The easiest answer is to reply to the prompt: use Signal's reply on that message and send `yes` or `no`. That answers exactly that request, even when several are open. `yes <code>` / `no <code>` also work. A plain `yes` or `no` that isn't a reply counts only when nothing could make it mean something else: it is the only open request, its prompt went out at least 2 seconds earlier, no other request ended unanswered in the last minute, none was answered since it went out or in the last 10 seconds (it could be a repeat), and nothing else (such as the agent's own question) was sent to you from 10 seconds before it on. Otherwise hollerback tells you why and decides nothing. A reply to a prompt that has timed out is told so, and a reply to a prompt already answered or to one of hollerback's notices decides nothing and doesn't go to the agent. With no request open, `yes` is an ordinary message to the agent, unless a request ended in the last minute, in which case you're told nothing was approved. Every decision is logged at INFO with the request's code, tool kind and conversation, never the tool's input. Only the owner's direct-message replies count, and they aren't passed to the agent as a message. An answer allows that one use, never "always". No answer within `agent.permission_timeout` (default 300 seconds), or no `access.owner` set, means no. Long input is cut at 1,200 characters and the prompt says so. If the agent repeats an identical request for the same tool call in the same turn (goose serve does), your answer is reused instead of asking again. If a session can't be put in the asking mode, hollerback doesn't use it and the sender gets an error reply; `permission_mode: agent` accepts the agent's own mode instead.
+The easiest answer is to reply to the prompt: use Signal's reply on that message and send `yes` or `no`. That answers exactly that request, even when several are open. `yes <code>` / `no <code>` also work. A plain `yes` or `no` that isn't a reply counts only when nothing could make it mean something else: it is the only open request, its prompt went out at least 2 seconds earlier, no other request ended unanswered in the last minute, none was answered since it went out or in the last 10 seconds (it could be a repeat), and nothing else (such as the agent's own question) was sent to you from 10 seconds before it on. Otherwise hollerback tells you why and decides nothing. A reply to a prompt that has timed out is told so, and a reply to a prompt already answered or to one of hollerback's notices decides nothing and doesn't go to the agent. With no request open, `yes` is an ordinary message to the agent, unless a request ended in the last minute, in which case you're told nothing was approved. Every decision is logged at INFO with the request's code, tool kind and conversation, never the tool's input. Only the owner's direct-message replies count, and they aren't passed to the agent as a message. An answer allows that one use, never "always". No answer within `agent.permission_timeout` (default 300 seconds), or no `access.owner` set, means no. Long input is cut at 1,200 characters and the prompt says so. If the agent repeats an identical request for the same tool call in the same turn (goose serve does), your answer is reused instead of asking again. If a session can't be put in its mode, hollerback doesn't use it and the sender gets an error reply; `owner_permission_mode: agent` (or `permission_mode: agent` with `unprompted_others: true`) accepts the agent's own mode instead.
 
-**Sessions survive restarts.** hollerback records each sender's session in `agent.sessions_file` (default `~/.local/state/hollerback/agent-sessions.json`, mode 0600). After a gateway or agent restart, the next message resumes that session; if the agent no longer has it, a new one starts.
+**Sessions survive restarts.** hollerback records each conversation's session in `agent.sessions_file` (default `~/.local/state/hollerback/agent-sessions.json`, mode 0600). After a gateway or agent restart, the next message resumes that session; if the agent no longer has it, a new one starts.
 
 ### Signal conversations in Goose Desktop
 
@@ -606,7 +631,7 @@ With `discover: true` and Goose Desktop open, hollerback uses Desktop's own `goo
 - **Trust follows the Signal account.** Pairing approvals are keyed on the sender's ACI, so a reassigned phone number doesn't inherit them. `access.allowed_users` can only match by number; keep it current.
 - **MCP auth uses per-agent Bearer keys.** Stored in `agent-keys/` (mode 0600), compared in constant time. Each key grants full Signal send/list/read; treat each like a password.
 - **The MCP server always needs a key.** The gateway refuses to start with MCP enabled and `mcp.agents` empty. `hollerback setup` always creates a `default` key.
-- **An agent backend acts on what trusted senders write.** Anyone you trust can ask the agent to do things in `agent.cwd` with your user's permissions, and can write text meant to mislead it (in a group, for example, a line claiming to be from someone else). Its tool use still needs the owner's yes on Signal, unless `agent.permission_mode: agent` hands that decision back to the agent.
+- **An agent backend acts on what trusted senders write.** Anyone you trust can ask the agent to do things with your user's permissions (starting in `agent.shared_cwd`; only your own DM starts in `agent.cwd`, but the agent's tools are not confined to either), and can write text meant to mislead it (in a group, for example, a line claiming to be from someone else). Their tool use still needs the owner's yes on Signal; `owner_permission_mode` only changes your own DM, and only `agent.unprompted_others: true` lets others' tools run unasked.
 - **A group is not a trusted audience.** Replies in a group are read by every member, including people you never approved. Only you, your contacts and your guests can drive the agent there (under `dm_policy: open`, anyone in a trusted group), and only by addressing it.
 - **Only the owner approves tool use.** The channel sends Claude Code's permission requests to `access.owner` only, and only the owner's `yes`/`no` replies count as answers; from anyone else they arrive as ordinary messages.
 - **Treat `~/.config/hollerback/` like credentials.** `config.yaml` holds the same agent keys.
