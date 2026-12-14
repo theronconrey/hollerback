@@ -476,7 +476,7 @@ async def test_bare_verdict_two_open_asks_for_codes(monkeypatch):
     broker = PermissionBroker(OWNER, send)
     first = await _asked(broker, "Write")
     second = await _asked(broker, "Bash")
-    assert '"yes ' in _sent(send)[1] and "more than one request is open" in _sent(send)[1]
+    assert "Reply yes or no to this message" in _sent(send)[1] and "more than one request is open" in _sent(send)[1]
     assert broker.take_verdict(OWNER, "yes")  # consumed, but decides nothing
     await until(lambda: len(_sent(send)) == 3)
     notice = _sent(send)[2]
@@ -486,7 +486,12 @@ async def test_bare_verdict_two_open_asks_for_codes(monkeypatch):
     assert not first.done() and not second.done()
     assert broker.take_verdict(OWNER, f"no {codes[1]}")  # codes still work
     assert await second is False
-    assert broker.take_verdict(OWNER, "yes")  # now it is the only one
+    # now it is the only one, but an answer came after it went out (G6.8, F1):
+    # a bare yes decides nothing; a code (or a reply) still does
+    assert broker.take_verdict(OWNER, "yes")
+    await until(lambda: len(_sent(send)) == 4)
+    assert "sent before your last answer" in _sent(send)[3] and not first.done()
+    assert broker.take_verdict(OWNER, f"yes {codes[0]}")
     assert await first is True
 
 

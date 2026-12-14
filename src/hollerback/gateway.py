@@ -143,6 +143,7 @@ class Gateway:
         self._group_names: dict[str, str | None] = {}  # group id -> last seen name, for prompts
         # the agent's tool-use requests go to the owner on Signal
         self._broker = None
+        self._owner_number: str | None = None  # learnt from the owner's own DMs, for _saw_send
         if agent_backend is not None:
             from .agent_permissions import PermissionBroker
             self._broker = PermissionBroker(owner, self._send_to_owner, timeout=permission_timeout,
@@ -165,6 +166,7 @@ class Gateway:
         if not is_loopback_host(self._signal_cli_host):
             log.warning(SIGNAL_CLI_REMOTE_WARNING)
         self._signal = SignalClient(self._signal_account, host=self._signal_cli_host, port=self._signal_cli_port)
+        self._signal.on_send = self._saw_send
         await self._signal.fetch_own_aci()  # never raises; retried on each stream (re)connect
         if self._pairing is not None:
             approved = self._pairing.list_approved()
@@ -355,6 +357,8 @@ class Gateway:
                 return
 
             log.info("Signal ← %s: %r", sender, text[:80])
+            if number and self._broker is not None and aci.lower() == (self._broker._owner or ""):
+                self._owner_number = number  # so sends to it are seen as sends to the owner
 
             pairing_reply = reply_to_guest
             if reply_to_guest is not None:
@@ -375,11 +379,12 @@ class Gateway:
                 # the owner answering a guest request: not buffered, so agents
                 # never see the code or the answer
                 pairing_reply = owner_reply or None
+            elif self._broker is not None and self._broker.take_verdict(
+                    aci, text, msg.quote_id, quotes_other=self._quotes_someone_else(msg)):
+                pass  # the owner answering a permission request: not buffered, not a new turn
             else:
                 await self._buffer.append(aci, number, text, msg.timestamp)
-                if self._broker is not None and self._broker.take_verdict(aci, text):
-                    pass  # the owner answering a permission request, not a new turn
-                elif self._router is not None and aci.startswith(GROUP_PREFIX):
+                if self._router is not None and aci.startswith(GROUP_PREFIX):
                     log.warning("Not handing a DM to the agent: sender id looks like a group")
                 elif self._router is not None:
                     # under the intake lock: turns queue in arrival order
@@ -669,8 +674,29 @@ class Gateway:
             return f"a guest ({aci[:8]}), trusted only in this group"
         return f"a trusted member ({aci[:8]})"
 
-    async def _send_to_owner(self, owner: str, text: str) -> None:
-        await self._signal.send(owner, text)
+    async def _send_to_owner(self, owner: str, text: str) -> int | None:
+        return await self._signal.send(owner, text)
+
+    def _saw_send(self, recipient: str, ts: int) -> None:
+        """Every DM the gateway sends (agent replies, MCP and channel sends,
+        prompts, notices): the broker hears of those to the owner, so an
+        unquoted yes that may answer one of them decides nothing (G6.8, F3).
+        A send to a phone number counts unless it is known not to be the
+        owner's: fail closed."""
+        owner = self._broker._owner if self._broker is not None else None
+        if not owner:
+            return
+        if recipient.lower() == owner:
+            self._broker.note_owner_send(ts)
+        elif recipient.startswith("+") and (self._owner_number is None or recipient == self._owner_number):
+            self._broker.note_owner_send(ts)
+
+    def _quotes_someone_else(self, msg) -> bool:
+        """A reply to a message not sent by the gateway (in the owner's DM:
+        their own) is chat, never an answer to a permission request."""
+        own = getattr(self._signal, "own_aci", None)
+        author = getattr(msg, "quote_author", None)
+        return isinstance(author, str) and isinstance(own, str) and author.lower() != own.lower()
 
     def _describe_sender(self, aci: str) -> str:
         """Who a conversation is with, for the owner's permission prompt."""

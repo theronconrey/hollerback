@@ -17,7 +17,7 @@ import re
 import time
 import logging
 from dataclasses import dataclass
-from typing import AsyncIterator
+from typing import AsyncIterator, Callable
 
 import httpx
 
@@ -56,6 +56,8 @@ class IncomingMessage:
     # (a reply), so the gateway can tell when a group message addresses it.
     mentions: tuple[str, ...] = ()
     quote_author: str | None = None
+    # the quoted message's timestamp (quote.id), which names the message replied to
+    quote_id: int | None = None
     # the uuid of every mention (None if signal-cli gave none), in text order:
     # the i-th U+FFFC placeholder in text is the i-th span. signal-cli's
     # mention "name" is a phone number, so it is deliberately not kept.
@@ -148,6 +150,7 @@ def parse_envelope(env: dict, own_account: str, own_aci: str | None = None) -> I
     spans = tuple(_s(m.get("uuid")) for m in mention_list)
     quote = data.get("quote")
     quote_author = quote.get("authorUuid") if isinstance(quote, dict) else None
+    quote_id = quote.get("id") if isinstance(quote, dict) else None
     return IncomingMessage(sender_aci=aci, sender_number=number, text=text,
                            timestamp=env.get("timestamp", 0),
                            group_id=group_id,
@@ -155,6 +158,8 @@ def parse_envelope(env: dict, own_account: str, own_aci: str | None = None) -> I
                            mentions=mentions,
                            mention_spans=spans,
                            quote_author=quote_author if isinstance(quote_author, str) and quote_author else None,
+                           quote_id=quote_id if isinstance(quote_id, int) and not isinstance(quote_id, bool)
+                           and quote_id > 0 else None,
                            sender_name=name if isinstance(name := env.get("sourceName"), str) and name else None)
 
 
@@ -172,6 +177,8 @@ class SignalClient:
         self._rpc_id = 0
         self.status = StreamStatus()
         self.own_aci: str | None = None  # set by fetch_own_aci()
+        # called with (recipient, timestamp) after every successful DM send
+        self.on_send: "Callable[[str, int], None] | None" = None
 
     def _next_id(self) -> int:
         self._rpc_id += 1
@@ -238,7 +245,13 @@ class SignalClient:
         )
         if "error" in result:
             raise RuntimeError(f"signal-cli send error: {result['error']}")
-        return int(result.get("result", {}).get("timestamp", 0))
+        ts = int(result.get("result", {}).get("timestamp", 0))
+        if self.on_send is not None:
+            try:
+                self.on_send(recipient, ts)
+            except Exception as e:
+                log.warning("on_send hook failed: %s", e)
+        return ts
 
     async def send_group(self, group_id: str, message: str) -> int:
         """Send a text message to a Signal group. Returns the sent timestamp."""

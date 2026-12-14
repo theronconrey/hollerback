@@ -231,6 +231,25 @@ The file rotates at 5 MB (three old copies are kept), is readable only by you, a
 
 ---
 
+## Upgrading from 0.5.2 to 0.5.3
+
+| What changed | What to do |
+|--------------|------------|
+| Reply to the prompt (Signal's reply) with `yes` or `no` to answer that tool request, even with several open. No code to type. | Nothing. |
+| A plain `yes`/`no` that isn't a reply decides nothing, with a notice, if another request ended unanswered in the last minute, another was answered after this prompt went out, or anything else was sent to you after it. | Reply to the prompt instead. |
+| Your answers to tool requests are no longer stored in the message buffer, so MCP clients and the channel don't see them. | Nothing. |
+| Each tool-request decision is logged at INFO (code, tool kind, conversation, how it was answered). | Nothing. |
+
+---
+
+## Upgrading from 0.5.1 to 0.5.2
+
+| What changed | What to do |
+|--------------|------------|
+| `mcp` is pinned below 2. With mcp 2.x installed, the MCP server never started. | Reinstall. |
+
+---
+
 ## Upgrading from 0.5.0 to 0.5.1
 
 | What changed | What to do |
@@ -571,7 +590,7 @@ Input: {"file_path": "/tmp/notes.txt", "content": "hello"}
 Reply yes to allow or no to deny (request abcde).
 ```
 
-Reply `yes` or `no`, or `yes <code>` / `no <code>`. A bare `yes` or `no` counts only while that is the only open request and its prompt went out at least 2 seconds earlier; otherwise hollerback replies with the open codes and decides nothing, and a prompt sent while another is open asks for the code. With no request open, `yes` is an ordinary message to the agent. Only the owner's direct-message replies count, and they aren't passed to the agent as a message. An answer allows that one use, never "always". No answer within `agent.permission_timeout` (default 300 seconds), or no `access.owner` set, means no. Long input is cut at 1,200 characters and the prompt says so. If the agent repeats an identical request for the same tool call in the same turn (goose serve does), your answer is reused instead of asking again. If a session can't be put in the asking mode, hollerback doesn't use it and the sender gets an error reply; `permission_mode: agent` accepts the agent's own mode instead.
+The easiest answer is to reply to the prompt: use Signal's reply on that message and send `yes` or `no`. That answers exactly that request, even when several are open. `yes <code>` / `no <code>` also work. A plain `yes` or `no` that isn't a reply counts only when nothing could make it mean something else: it is the only open request, its prompt went out at least 2 seconds earlier, no other request ended unanswered in the last minute, none was answered since it went out or in the last 10 seconds (it could be a repeat), and nothing else (such as the agent's own question) was sent to you from 10 seconds before it on. Otherwise hollerback tells you why and decides nothing. A reply to a prompt that has timed out is told so, and a reply to a prompt already answered or to one of hollerback's notices decides nothing and doesn't go to the agent. With no request open, `yes` is an ordinary message to the agent, unless a request ended in the last minute, in which case you're told nothing was approved. Every decision is logged at INFO with the request's code, tool kind and conversation, never the tool's input. Only the owner's direct-message replies count, and they aren't passed to the agent as a message. An answer allows that one use, never "always". No answer within `agent.permission_timeout` (default 300 seconds), or no `access.owner` set, means no. Long input is cut at 1,200 characters and the prompt says so. If the agent repeats an identical request for the same tool call in the same turn (goose serve does), your answer is reused instead of asking again. If a session can't be put in the asking mode, hollerback doesn't use it and the sender gets an error reply; `permission_mode: agent` accepts the agent's own mode instead.
 
 **Sessions survive restarts.** hollerback records each sender's session in `agent.sessions_file` (default `~/.local/state/hollerback/agent-sessions.json`, mode 0600). After a gateway or agent restart, the next message resumes that session; if the agent no longer has it, a new one starts.
 
