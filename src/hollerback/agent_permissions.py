@@ -6,8 +6,9 @@ replying "yes" or "no" to that prompt (a Signal reply: the quote names the
 prompt), or with "yes <code>"/"no <code>". A bare "yes"/"no" without a quote
 answers only when nothing could make it mean another request: it is the only
 open one, its prompt went out at least BARE_GRACE seconds ago, no request
-lapsed in the last LAPSE_WINDOW seconds, none was answered since, and nothing
-else was sent to the owner's DM since (G6.6, G6.8). Otherwise the owner gets
+lapsed in the last LAPSE_WINDOW seconds, none was answered since or in the
+last REPEAT_WINDOW seconds, and nothing else was sent to the owner's DM from
+LOOKBACK seconds before it on (G6.6, G6.8). Otherwise the owner gets
 a notice and nothing is decided. Anyone else's reply is ordinary chat. No
 answer within the timeout counts as no; a turn cancelled while it waits gets
 no answer at all (the backend tells the agent "cancelled"). Every decision is
@@ -40,6 +41,8 @@ MAX_CLOSED = 200
 BARE_GRACE = 2.0  # seconds a prompt must have been out before an unquoted yes/no answers it
 LAPSE_WINDOW = 60.0  # seconds after a request lapses in which an unquoted yes/no decides nothing
 OWNER_SENDS_KEPT = 100  # recent sends to the owner's DM remembered for the bare-answer check
+LOOKBACK = 10.0  # seconds before a prompt in which another message to the owner still makes a bare yes doubtful
+REPEAT_WINDOW = 10.0  # seconds after an answer in which an unquoted yes/no may be a repeat of it
 _ALPHABET = "abcdefghijkmnopqrstuvwxyz"  # no "l": reads like 1 and I
 _VERDICT = re.compile(r"\s*(y|yes|n|no)\s+([a-km-z]{5})\s*", re.IGNORECASE)
 _BARE = re.compile(r"\s*(y|yes|n|no)[.!]?\s*", re.IGNORECASE)
@@ -84,7 +87,7 @@ class PermissionBroker:
         # (monotonic time, timestamp) of messages sent to the owner's DM by
         # anyone (agent replies, MCP sends, notices), and the timestamps of
         # the broker's own prompts and notices among them
-        self._owner_sends: collections.deque[tuple[float, int]] = collections.deque(maxlen=OWNER_SENDS_KEPT)
+        self._owner_sends: collections.deque[tuple[float, int | None]] = collections.deque(maxlen=OWNER_SENDS_KEPT)
         self._own_ts: collections.deque[int] = collections.deque(maxlen=2 * OWNER_SENDS_KEPT)
         self._notices: set[asyncio.Task] = set()
 
@@ -92,12 +95,12 @@ class PermissionBroker:
     def enabled(self) -> bool:
         return self._owner is not None
 
-    def note_owner_send(self, ts) -> None:
+    def note_owner_send(self, ts=None) -> None:
         """Something was sent to the owner's DM (called for every send there,
         including the broker's own). An unquoted yes/no after another message
-        might answer that message instead, so it decides nothing (F3)."""
-        if (ts := _ts(ts)) is not None:
-            self._owner_sends.append((time.monotonic(), ts))
+        might answer that message instead, so it decides nothing (F3). A send
+        without a timestamp still counts."""
+        self._owner_sends.append((time.monotonic(), _ts(ts)))
 
     def _new_code(self) -> str:
         while True:
@@ -238,6 +241,11 @@ class PermissionBroker:
         code = self._closed_ts.get(quote_ts)
         if code is not None:
             return self._answer_code(code, word, "reply")  # tells the owner it lapsed
+        if quote_ts in self._own_ts:
+            # a reply to an answered prompt or to a notice: not a new answer,
+            # and not a message for the agent either
+            self._notify("That message is not an open request, so nothing was decided.")
+            return True
         return False
 
     def _take_bare(self, word: str) -> bool:
@@ -267,7 +275,10 @@ class PermissionBroker:
             doubt = "came right after another request ended unanswered"
         elif self._last_answered is not None and self._last_answered >= p.sent_at:
             doubt = "was sent before your last answer"
-        elif any(when >= p.sent_at - 1.0 and ts not in self._own_ts for when, ts in self._owner_sends):
+        elif self._last_answered is not None and now - self._last_answered < REPEAT_WINDOW:
+            doubt = "came right after your last answer, so this may repeat it"
+        elif any(when >= p.sent_at - LOOKBACK and (ts is None or ts not in self._own_ts)
+                 for when, ts in self._owner_sends):
             doubt = "is not the last message you got"
         if doubt:
             self._notify(f"Request {code} ({p.tool}) {doubt}, so nothing was decided. Reply yes or no "
@@ -276,11 +287,17 @@ class PermissionBroker:
         return self._answer_code(code, word, "bare")
 
     def _notify(self, text: str) -> None:
-        notice = asyncio.ensure_future(self._send(self._owner, text))
+        notice = asyncio.ensure_future(self._send_notice(text))
         self._notices.add(notice)
+        notice.add_done_callback(self._notices.discard)
 
-        def done(task: asyncio.Task) -> None:
-            self._notices.discard(task)
-            if not task.cancelled() and task.exception() is None and (ts := _ts(task.result())) is not None:
-                self._own_ts.append(ts)
-        notice.add_done_callback(done)
+    async def _send_notice(self, text: str) -> None:
+        try:
+            ts = await self._send(self._owner, text)
+        except Exception as e:
+            log.warning("Could not send a notice to the owner: %s", e)
+            return
+        # recorded in the same step as the send returns, as for prompts, so no
+        # answer is handled while the notice still looks like someone else's
+        if (ts := _ts(ts)) is not None:
+            self._own_ts.append(ts)

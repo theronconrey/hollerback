@@ -219,6 +219,99 @@ async def test_bare_doubt_gateway_tells_the_broker_of_owner_sends(tmp_path):
     assert [ts for _, ts in g._broker._owner_sends] == [7]
 
 
+async def test_bare_doubt_right_after_an_answer_may_repeat_it(no_grace):
+    # G6.8 review F3: "yes" for A, then B is asked, then a second "yes" (a
+    # repeat for A) must not approve B
+    phone = Phone()
+    broker = PermissionBroker(OWNER, phone)
+    first = await asked(broker, "Write")
+    assert broker.take_verdict(OWNER, "yes")
+    assert await first is True
+    second = await asked(broker, "Bash")
+    assert broker.take_verdict(OWNER, "yes")
+    await until(lambda: any("may repeat it" in t for t in phone.texts))
+    assert not second.done()
+    assert broker.take_verdict(OWNER, "yes", quote_ts=phone.stamps[1])
+    assert await second is True
+
+
+async def test_bare_doubt_message_shortly_before_the_prompt_counts(no_grace):
+    # G6.8 review F4: the agent's question went out a moment before another
+    # conversation's prompt
+    phone = Phone()
+    broker = PermissionBroker(OWNER, phone)
+    broker.note_owner_send(1_800_000_000_000)
+    task = await asked(broker)
+    assert broker.take_verdict(OWNER, "yes")
+    await until(lambda: any("not the last message you got" in t for t in phone.texts))
+    assert not task.done()
+    task.cancel()
+
+
+async def test_bare_doubt_notices_are_own_at_once(no_grace):
+    # G6.8 review F6: the broker's own notice never makes the next answer doubtful
+    phone = Phone()
+    broker = PermissionBroker(OWNER, phone)
+    sends = []
+    real = phone.__call__
+
+    async def send_and_report(to, text):
+        ts = await real(to, text)
+        broker.note_owner_send(ts)  # what the SignalClient hook does, inside send
+        sends.append(ts)
+        return ts
+    broker._send = send_and_report
+    task = await asked(broker)
+    broker._notify("hello")  # e.g. a notice for another answer
+    await until(lambda: len(sends) == 2)
+    assert broker.take_verdict(OWNER, "yes")
+    assert await task is True
+
+
+async def test_reply_verdict_quoting_an_answered_prompt_or_notice_is_consumed(no_grace, monkeypatch):
+    # G6.8 review F2: a reply to the broker's own message never reaches the agent
+    monkeypatch.setattr(ap, "REPEAT_WINDOW", 0.0)
+    phone = Phone()
+    broker = PermissionBroker(OWNER, phone)
+    task = await asked(broker)
+    assert broker.take_verdict(OWNER, "yes", quote_ts=phone.stamps[0])
+    assert await task is True
+    assert broker.take_verdict(OWNER, "yes", quote_ts=phone.stamps[0])  # answered already
+    await until(lambda: len(phone.texts) == 2)
+    assert "not an open request" in phone.texts[1]
+    assert broker.take_verdict(OWNER, "no", quote_ts=phone.stamps[1])  # a reply to that notice
+    await until(lambda: len(phone.texts) == 3)
+
+
+async def test_reply_verdict_quote_of_someone_elses_message_is_chat(tmp_path, no_grace):
+    # G6.8 review F5: the quote must be of the gateway's own message
+    g = Gateway(signal_account="+10000000000", pairing_path=tmp_path / "p.json", dm_policy="open",
+                agent_backend=MagicMock(), owner=OWNER, permission_timeout=30)
+    g._signal = MagicMock(own_aci="cccccccc-0000-4000-8000-000000000003")
+    ours = IncomingMessage(sender_aci=OWNER, sender_number=None, text="yes", timestamp=1,
+                           quote_author="CCCCCCCC-0000-4000-8000-000000000003", quote_id=5)
+    theirs = IncomingMessage(sender_aci=OWNER, sender_number=None, text="yes", timestamp=1,
+                             quote_author=OWNER, quote_id=5)
+    unknown = IncomingMessage(sender_aci=OWNER, sender_number=None, text="yes", timestamp=1, quote_id=5)
+    assert g._own_quote(ours) == 5 and g._own_quote(theirs) is None and g._own_quote(unknown) == 5
+
+
+async def test_bare_doubt_sends_to_a_number_count_unless_known_not_the_owner(tmp_path):
+    # G6.8 review F1: MCP and channel sends can address the owner by number
+    g = Gateway(signal_account="+10000000000", pairing_path=tmp_path / "p.json", dm_policy="open",
+                agent_backend=MagicMock(), owner=OWNER)
+    g._saw_send("+15550000001", 1)  # owner's number unknown: counts (fail closed)
+    g._owner_number = "+15550000002"
+    g._saw_send("+15550000001", 2)  # known not to be the owner's
+    g._saw_send("+15550000002", 3)
+    assert [ts for _, ts in g._broker._owner_sends] == [1, 3]
+
+
+async def test_bare_doubt_gateway_learns_the_owner_number(gw):
+    await gw._handle(IncomingMessage(sender_aci=OWNER, sender_number="+15550000002", text="hi", timestamp=9))
+    assert gw._owner_number == "+15550000002"
+
+
 # ── verdicts are not buffered ────────────────────────────────────────────────
 
 @pytest.fixture
@@ -267,7 +360,8 @@ def decisions(caplog):
             if r.name == "hollerback.agent_permissions" and r.getMessage().startswith("Permission request")]
 
 
-async def test_decision_logged_for_each_way_of_answering(caplog, no_grace):
+async def test_decision_logged_for_each_way_of_answering(caplog, no_grace, monkeypatch):
+    monkeypatch.setattr(ap, "REPEAT_WINDOW", 0.0)  # three answers in a row
     caplog.set_level(logging.INFO, logger="hollerback.agent_permissions")
     phone = Phone()
     broker = PermissionBroker(OWNER, phone)

@@ -99,8 +99,9 @@ interactive sessions only. Decisions: `docs/roadmap/decisions/channel-spike.md`.
   `session/request_permission` goes to `access.owner` on Signal with a code;
   only the owner's DM answers count: a Signal reply quoting the prompt
   (G6.8), `yes/no <code>`, or a bare `yes`/`no` only while it can't mean
-  anything else (one request open, `BARE_GRACE` s old, no lapse or answer
-  since, nothing else sent to the owner since; G6.6, G6.8); answers are not
+  anything else (one request open, `BARE_GRACE` s old, no lapse, no answer
+  since or within `REPEAT_WINDOW`, nothing else sent to the owner from
+  `LOOKBACK` s before it; G6.6, G6.8); answers are not
   buffered and every decision is logged; timeout or no owner means no; an
   allow is `allow_once`, never "always"; requests outside a running turn are
   cancelled; an identical repeat in the same turn reuses the answer.

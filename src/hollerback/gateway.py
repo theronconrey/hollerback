@@ -143,6 +143,7 @@ class Gateway:
         self._group_names: dict[str, str | None] = {}  # group id -> last seen name, for prompts
         # the agent's tool-use requests go to the owner on Signal
         self._broker = None
+        self._owner_number: str | None = None  # learnt from the owner's own DMs, for _saw_send
         if agent_backend is not None:
             from .agent_permissions import PermissionBroker
             self._broker = PermissionBroker(owner, self._send_to_owner, timeout=permission_timeout,
@@ -356,6 +357,8 @@ class Gateway:
                 return
 
             log.info("Signal ← %s: %r", sender, text[:80])
+            if number and self._broker is not None and aci.lower() == (self._broker._owner or ""):
+                self._owner_number = number  # so sends to it are seen as sends to the owner
 
             pairing_reply = reply_to_guest
             if reply_to_guest is not None:
@@ -376,7 +379,7 @@ class Gateway:
                 # the owner answering a guest request: not buffered, so agents
                 # never see the code or the answer
                 pairing_reply = owner_reply or None
-            elif self._broker is not None and self._broker.take_verdict(aci, text, msg.quote_id):
+            elif self._broker is not None and self._broker.take_verdict(aci, text, self._own_quote(msg)):
                 pass  # the owner answering a permission request: not buffered, not a new turn
             else:
                 await self._buffer.append(aci, number, text, msg.timestamp)
@@ -675,13 +678,26 @@ class Gateway:
 
     def _saw_send(self, recipient: str, ts: int) -> None:
         """Every DM the gateway sends (agent replies, MCP and channel sends,
-        prompts): the broker hears of those to the owner, so an unquoted yes
-        that may answer one of them decides nothing (G6.8, F3)."""
+        prompts, notices): the broker hears of those to the owner, so an
+        unquoted yes that may answer one of them decides nothing (G6.8, F3).
+        A send to a phone number counts unless it is known not to be the
+        owner's: fail closed."""
         owner = self._broker._owner if self._broker is not None else None
         if not owner:
             return
-        if recipient.lower() == owner or recipient == self._agent_numbers.get(owner):
+        if recipient.lower() == owner:
             self._broker.note_owner_send(ts)
+        elif recipient.startswith("+") and (self._owner_number is None or recipient == self._owner_number):
+            self._broker.note_owner_send(ts)
+
+    def _own_quote(self, msg) -> int | None:
+        """The quoted message's timestamp when the quote is of one of the
+        gateway's own messages (or its author is unknown), else None."""
+        own = getattr(self._signal, "own_aci", None)
+        author = getattr(msg, "quote_author", None)
+        if isinstance(author, str) and isinstance(own, str) and author.lower() != own.lower():
+            return None
+        return getattr(msg, "quote_id", None)
 
     def _describe_sender(self, aci: str) -> str:
         """Who a conversation is with, for the owner's permission prompt."""
