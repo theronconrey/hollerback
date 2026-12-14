@@ -410,6 +410,69 @@ async def test_shared_cwd_replaced_after_start_refused_for_new_session(env):
         await b.close()
 
 
+@pytest.mark.parametrize("same", ["exact", "slash", "dotted"])
+def test_shared_cwd_same_as_cwd_refused_at_load(tmp_path, same):
+    repo = tmp_path / "repo"
+    shared = {"exact": str(repo), "slash": str(repo) + "/", "dotted": f"{tmp_path}/x/../repo"}[same]
+    with pytest.raises(ValueError, match="agent.shared_cwd .* is the owner's directory"):
+        load_config(write_config(tmp_path, {"cwd": str(repo), "shared_cwd": shared}))
+
+
+def test_shared_cwd_home_refused_without_cwd(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    for shared in ("~", "~/", str(tmp_path)):
+        with pytest.raises(ValueError, match="agent.shared_cwd .* is the owner's directory"):
+            load_config(write_config(tmp_path, {"shared_cwd": shared}))
+
+
+@pytest.mark.parametrize("suffix", ["", "/", "/."])
+async def test_shared_cwd_same_as_cwd_refused_in_backend(env, suffix):
+    from hollerback.backends.acp_stdio import SharedCwdError
+    env.cwd.mkdir()
+    env.cwd.chmod(0o700)
+    b = AcpStdioBackend([sys.executable, FAKE], cwd=env.cwd, inherit_env=ENV, owner=OWNER,
+                        shared_cwd=str(env.cwd) + suffix, session_store=env.store)
+    try:
+        with pytest.raises(SharedCwdError, match="is agent.cwd"):
+            await b.start()
+    finally:
+        await b.close()
+
+
+async def test_shared_cwd_home_refused_in_backend_without_cwd(tmp_path, monkeypatch):
+    from hollerback.backends.acp_stdio import SharedCwdError
+    monkeypatch.setenv("HOME", str(tmp_path))
+    tmp_path.chmod(0o700)
+    b = AcpStdioBackend([sys.executable, FAKE], owner=OWNER, shared_cwd="~")
+    try:
+        with pytest.raises(SharedCwdError, match="is agent.cwd"):
+            await b.start()
+    finally:
+        await b.close()
+
+
+async def test_shared_cwd_checked_before_resume(env):
+    # a stored shared session is not resumed once shared_cwd has become unsafe
+    from hollerback.backends.acp_stdio import SharedCwdError
+    b = env.backend()
+    await b.start()
+    group_sid = await turn(b, GROUP, "session")
+    owner_sid = await turn(b, OWNER, "session")
+    await b.close()
+    b = env.backend()
+    await b.start()
+    try:
+        env.shared.rmdir()
+        env.shared.symlink_to(env.cwd)
+        with pytest.raises(SharedCwdError, match="symlink"):
+            await turn(b, GROUP, "session")
+        assert env.events("resume_session") == []
+        assert env.store.get(b._shared_key, GROUP) == group_sid  # kept, not forgotten
+        assert await turn(b, OWNER, "session") == owner_sid  # the owner's DM still resumes
+    finally:
+        await b.close()
+
+
 def test_shared_cwd_relative_refused(tmp_path):
     with pytest.raises(ValueError, match="agent.shared_cwd must be an absolute path"):
         load_config(write_config(tmp_path, {"shared_cwd": "agent-shared"}))

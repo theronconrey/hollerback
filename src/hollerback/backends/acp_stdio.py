@@ -122,9 +122,9 @@ class AcpStdioBackend:
         self._owner_permission_mode = owner_permission_mode or self.DEFAULT_MODE
         # no shared_cwd (tests, embedders): everyone shares cwd as before
         self._shared_cwd = str(Path(shared_cwd).expanduser()) if shared_cwd else self._cwd
-        # compared without following symlinks: a shared_cwd that is a symlink
-        # (to agent.cwd, say) is still checked, and refused, at start
-        self._separate_cwd = os.path.abspath(self._shared_cwd) != os.path.abspath(self._cwd)
+        # a shared_cwd given is always checked (and refused if it is agent.cwd,
+        # by path or, without following symlinks, as the same directory)
+        self._separate_cwd = bool(shared_cwd)
         # sessions outlive this process: keyed by agent command and directory
         self._store = session_store
         # the namespace (the gateway's Signal account) keeps two gateways on one
@@ -192,6 +192,9 @@ class AcpStdioBackend:
         path = Path(self._shared_cwd)
         if not path.is_absolute():
             raise SharedCwdError(f"agent.shared_cwd {path} must be an absolute path")
+        if os.path.abspath(path) == os.path.abspath(self._cwd):
+            raise SharedCwdError(
+                f"agent.shared_cwd {path} is agent.cwd (the owner's directory); others' sessions need their own")
         path.parent.mkdir(parents=True, exist_ok=True)
         try:
             path.mkdir(mode=0o700)
@@ -454,6 +457,10 @@ class AcpStdioBackend:
             await self._forget(conversation, stored)
             return None
         cwd = self._cwd_for(conversation)
+        if cwd == self._shared_cwd:
+            # checked again before every reopen; a failure fails this turn and
+            # keeps the stored session
+            await asyncio.to_thread(self._make_shared_cwd)
         try:
             if self._can_list and stored not in await self._listed(conn, cwd):
                 log.info("Agent no longer has session %s; starting a new one for %s", stored, conversation)

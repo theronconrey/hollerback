@@ -120,10 +120,11 @@ interactive sessions only. Decisions: `docs/roadmap/decisions/channel-spike.md`.
   `access.owner` (lower-case ACI) gets `agent.owner_permission_mode` (any
   mode) and `agent.cwd`; every other conversation (contacts' DMs, `group:<id>`,
   guests' turns) gets `agent.permission_mode` and `agent.shared_cwd` (default
-  `~/.local/state/hollerback/agent-shared`, made 0700; must be absolute; an
+  `~/.local/state/hollerback/agent-shared`, made 0700; must be absolute and
+  not agent.cwd's path (home if unset), refused at load and in the backend; an
   existing one that is a symlink, not a dir, not ours, mode beyond 0700 or
-  agent.cwd is refused, never chmodded: `_make_shared_cwd`, at start and per
-  new shared session). Config refuses a mode for others that doesn't ask
+  agent.cwd is refused, never chmodded: `_make_shared_cwd`, at start and
+  before each new or reopened shared session). Config refuses a mode for others that doesn't ask
   every time (auto, acceptEdits, bypassPermissions, dontAsk, smart_approve,
   agent) unless `agent.unprompted_others: true` (warned at load). Mode and cwd are
   per session at new/resume/load (`_mode_for`, `_cwd_for` in `acp_stdio.py`),

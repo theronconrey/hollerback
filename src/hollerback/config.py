@@ -463,6 +463,11 @@ def _agent(ag: dict) -> AgentConfig:
         # ACP needs an absolute cwd; an agent could resolve a relative one
         # against its own directory, which is agent.cwd
         raise ValueError(f"agent.shared_cwd must be an absolute path (or start with ~), got {shared_cwd!r}")
+    shared_path = os.path.abspath(os.path.expanduser(shared_cwd)) if shared_cwd else str(_STATE / "agent-shared")
+    if shared_path == os.path.abspath(os.path.expanduser(cwd or "~")):
+        raise ValueError(
+            f"agent.shared_cwd {shared_cwd or shared_path!r} is the owner's directory (agent.cwd, "
+            "or your home when agent.cwd is unset); others' sessions need a directory of their own")
     timeout = ag.get("permission_timeout", 300)
     if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not 10 <= timeout <= 3600:
         raise ValueError(f"agent.permission_timeout must be 10-3600 seconds, got {timeout!r}")
