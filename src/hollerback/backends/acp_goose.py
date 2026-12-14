@@ -42,10 +42,14 @@ class GooseTLSError(RuntimeError):
 
 
 class AcpGooseBackend(AcpStdioBackend):
+    # the mode for permission_mode / owner_permission_mode left unset. goose
+    # serve takes each session's cwd in session/new, resume and load, so the
+    # owner's DM (agent.cwd) and everyone else (agent.shared_cwd) are split
+    # the same way as for acp-stdio
+    DEFAULT_MODE = GOOSE_PERMISSION_MODE
+
     def __init__(self, url: str | None = None, secret: str | None = None, discover: bool = False,
                  proc_root: Path = Path("/proc"), tls_cert: str | Path | None = None, **kwargs):
-        if kwargs.get("permission_mode") is None:
-            kwargs["permission_mode"] = GOOSE_PERMISSION_MODE
         if not url and not discover:
             raise ValueError("agent.backend acp-goose needs agent.url, or agent.discover: true")
         # the stdio command isn't used; it still names the agent in the session key

@@ -98,23 +98,35 @@ class AcpStdioBackend:
                  ask_permission: PermissionCallback | None = None,
                  permission_mode: str | None = None,
                  session_store: SessionStore | None = None,
-                 namespace: str = ""):
+                 namespace: str = "",
+                 owner: str | None = None,
+                 owner_permission_mode: str | None = None,
+                 shared_cwd: str | Path | None = None):
         if not command:
             raise ValueError("agent.command is required for agent.backend acp-stdio")
         self._command = [str(Path(command[0]).expanduser()), *command[1:]]
         self._cwd = str(Path(cwd).expanduser()) if cwd else str(Path.home())
         self._env = {k: os.environ[k] for k in (inherit_env or []) if k in os.environ}
         self._ask_permission = ask_permission
+        # the owner's own DM (conversation == access.owner's ACI) gets
+        # owner_permission_mode and cwd; every other conversation (contacts'
+        # DMs, groups, guests' turns) gets permission_mode and shared_cwd.
         # None: this backend's default; "agent" opts out of the check
-        self._permission_mode = permission_mode or DEFAULT_PERMISSION_MODE
+        self._owner = owner.strip().lower() if owner else None
+        self._permission_mode = permission_mode or self.DEFAULT_MODE
+        self._owner_permission_mode = owner_permission_mode or self.DEFAULT_MODE
+        # no shared_cwd (tests, embedders): everyone shares cwd as before
+        self._shared_cwd = str(Path(shared_cwd).expanduser()) if shared_cwd else self._cwd
         # sessions outlive this process: keyed by agent command and directory
         self._store = session_store
         # the namespace (the gateway's Signal account) keeps two gateways on one
         # host from sharing a sender's session
         self._namespace = namespace
-        self._agent_key = json.dumps([namespace, self._command, self._cwd])
+        self._agent_key = self._key(self._cwd)  # the owner's DM
+        self._shared_key = self._key(self._shared_cwd)  # everyone else
         self._can_load = self._can_resume = self._can_list = False
-        self._listed_cache: set[str] | None = None
+        self._listed_cache: dict[str, set[str]] = {}  # cwd -> the agent's session ids there
+        self._wanted_mode: dict[str, str] = {}  # session id -> the mode it must stay in
         self._reopen_failures: dict[str, int] = {}
         self._cancel_before_start: set[str] = set()  # cancelled while its session was opening
         self._asking: dict[str, set[asyncio.Task]] = {}  # session id -> open permission asks
@@ -138,9 +150,38 @@ class AcpStdioBackend:
         self._abandoned: set[str] = set()
         self._lock = asyncio.Lock()  # (re)starting the process
 
+    DEFAULT_MODE = DEFAULT_PERMISSION_MODE
+
+    def _key(self, cwd: str) -> str:
+        return json.dumps([self._namespace, self._command, cwd])
+
+    def _is_owner_dm(self, conversation: str) -> bool:
+        # a DM's conversation is the sender's ACI; a group's is "group:<id>"
+        return self._owner is not None and conversation.strip().lower() == self._owner
+
+    def _mode_for(self, conversation: str) -> str:
+        return self._owner_permission_mode if self._is_owner_dm(conversation) else self._permission_mode
+
+    def _mode_setting(self, conversation: str | None) -> str:
+        if conversation is not None and self._is_owner_dm(conversation):
+            return "agent.owner_permission_mode"
+        return "agent.permission_mode"
+
+    def _cwd_for(self, conversation: str) -> str:
+        return self._cwd if self._is_owner_dm(conversation) else self._shared_cwd
+
+    def _key_for(self, conversation: str) -> str:
+        return self._agent_key if self._is_owner_dm(conversation) else self._shared_key
+
+    def _make_shared_cwd(self) -> None:
+        """shared_cwd is created 0700 when missing; an existing one is left as it is."""
+        if self._shared_cwd != self._cwd:
+            Path(self._shared_cwd).mkdir(mode=0o700, parents=True, exist_ok=True)
+
     # ── lifecycle ────────────────────────────────────────────────────────────
 
     async def start(self) -> None:
+        await asyncio.to_thread(self._make_shared_cwd)
         await self._prune_stale_sessions()
         async with self._lock:
             await self._spawn()
@@ -157,7 +198,8 @@ class AcpStdioBackend:
             except (ValueError, TypeError, IndexError, KeyError):
                 return False
         try:
-            dropped = await asyncio.to_thread(self._store.prune, self._agent_key, ours)
+            dropped = await asyncio.to_thread(
+                self._store.prune, {self._agent_key, self._shared_key}, ours)
         except OSError as e:
             log.warning("Could not prune old agent sessions: %s", e)
             return
@@ -199,7 +241,8 @@ class AcpStdioBackend:
         self._can_load = bool(getattr(caps, "load_session", False))
         self._can_resume = getattr(sc, "resume", None) is not None
         self._can_list = getattr(sc, "list", None) is not None
-        self._listed_cache = None
+        self._listed_cache = {}
+        self._wanted_mode.clear()
         log.info("ACP agent started: %s (protocol %s)", self._label(), init.protocol_version)
 
     async def _wait_exit(self, proc, exited: asyncio.Event) -> None:
@@ -259,8 +302,11 @@ class AcpStdioBackend:
             try:
                 sid = await self._reopen(conn, conversation)
                 if sid is None:
-                    resp = await conn.new_session(cwd=self._cwd)
-                    await self._set_mode(conn, resp)
+                    cwd = self._cwd_for(conversation)
+                    if cwd != self._cwd:
+                        await asyncio.to_thread(self._make_shared_cwd)  # removed since start
+                    resp = await conn.new_session(cwd=cwd)
+                    await self._set_mode(conn, resp, conversation)
                     sid = resp.session_id
                     await self._remember(conversation, sid)
             except CONNECTION_ERRORS as e:
@@ -325,30 +371,30 @@ class AcpStdioBackend:
     async def _remember(self, conversation: str, sid: str) -> None:
         if self._store is not None:
             try:
-                await asyncio.to_thread(self._store.set, self._agent_key, conversation, sid)
+                await asyncio.to_thread(self._store.set, self._key_for(conversation), conversation, sid)
             except OSError as e:
                 log.warning("Could not save the agent session for %s: %s", conversation, e)
 
     async def _forget(self, conversation: str, sid: str) -> None:
         if self._store is not None:
             try:
-                await asyncio.to_thread(self._store.delete, self._agent_key, conversation, sid)
+                await asyncio.to_thread(self._store.delete, self._key_for(conversation), conversation, sid)
             except OSError as e:
                 log.warning("Could not drop the agent session for %s: %s", conversation, e)
 
-    async def _listed(self, conn) -> set[str]:
-        """The agent's session ids, fetched once per agent process."""
-        if self._listed_cache is None:
+    async def _listed(self, conn, cwd: str) -> set[str]:
+        """The agent's session ids in cwd, fetched once per agent process."""
+        if cwd not in self._listed_cache:
             ids: set[str] = set()
             cursor = None
             for _ in range(MAX_LIST_PAGES):  # a runaway cursor stops here
-                page = await asyncio.wait_for(conn.list_sessions(cwd=self._cwd, cursor=cursor), REOPEN_TIMEOUT)
+                page = await asyncio.wait_for(conn.list_sessions(cwd=cwd, cursor=cursor), REOPEN_TIMEOUT)
                 ids.update(s.session_id for s in page.sessions)
                 cursor = page.next_cursor
                 if not cursor:
                     break
-            self._listed_cache = ids
-        return self._listed_cache
+            self._listed_cache[cwd] = ids
+        return self._listed_cache[cwd]
 
     async def _reopen(self, conn, conversation: str) -> str | None:
         """The conversation's stored session, resumed (or loaded) and put in
@@ -359,7 +405,7 @@ class AcpStdioBackend:
         if self._store is None:
             return None
         try:
-            stored = await asyncio.to_thread(self._store.get, self._agent_key, conversation)
+            stored = await asyncio.to_thread(self._store.get, self._key_for(conversation), conversation)
         except OSError as e:
             log.warning("Could not read agent sessions: %s", e)
             return None
@@ -373,15 +419,16 @@ class AcpStdioBackend:
             log.info("Agent can't resume sessions; starting a new one for %s", conversation)
             await self._forget(conversation, stored)
             return None
+        cwd = self._cwd_for(conversation)
         try:
-            if self._can_list and stored not in await self._listed(conn):
+            if self._can_list and stored not in await self._listed(conn, cwd):
                 log.info("Agent no longer has session %s; starting a new one for %s", stored, conversation)
                 await self._forget(conversation, stored)
                 return None
             if self._can_resume:
-                call = conn.resume_session(session_id=stored, cwd=self._cwd)
+                call = conn.resume_session(session_id=stored, cwd=cwd)
             else:
-                call = conn.load_session(cwd=self._cwd, session_id=stored)
+                call = conn.load_session(cwd=cwd, session_id=stored)
             resp = await asyncio.wait_for(call, REOPEN_TIMEOUT)
         except CONNECTION_ERRORS:
             raise
@@ -394,7 +441,8 @@ class AcpStdioBackend:
         except Exception as e:  # incl. timeouts
             return await self._reopen_failed(conversation, stored, e)
         try:
-            await self._set_mode(conn, SimpleNamespace(session_id=stored, modes=getattr(resp, "modes", None)))
+            await self._set_mode(conn, SimpleNamespace(session_id=stored, modes=getattr(resp, "modes", None)),
+                                 conversation)
         except CONNECTION_ERRORS:
             raise
         except Exception as e:
@@ -420,28 +468,38 @@ class AcpStdioBackend:
         self._reopen_failures[conversation] = n
         raise RuntimeError(f"could not reopen the agent session ({error}); try again") from error
 
-    async def _set_mode(self, conn, resp) -> None:
-        """Put a new session in the prompting mode before its first prompt.
-        Fails closed: a session that can't be put in that mode is not used."""
-        wanted, modes = self._permission_mode, resp.modes
+    async def _set_mode(self, conn, resp, conversation: str) -> None:
+        """Put a new or reopened session in its conversation's mode before its
+        first prompt. Fails closed: a session that can't be put in that mode
+        is not used."""
+        wanted, modes = self._mode_for(conversation), resp.modes
+        setting = self._mode_setting(conversation)
+        # recorded first: a mode switch reported while this runs is undone too
+        self._wanted_mode[resp.session_id] = wanted
         if not wanted or wanted == KEEP_AGENT_MODE:
             return
         if modes is None:
+            others = "" if setting == "agent.owner_permission_mode" else " with agent.unprompted_others: true"
             raise PermissionModeError(
                 f"the agent reports no session modes, so hollerback can't make it ask before "
-                f"using tools; set agent.permission_mode: {KEEP_AGENT_MODE} to accept its own behaviour")
+                f"using tools; set {setting}: {KEEP_AGENT_MODE}{others} to accept its own behaviour")
         if modes.current_mode_id == wanted:
             return
         available = [m.id for m in modes.available_modes]
         if wanted not in available:
             raise PermissionModeError(
-                f"agent.permission_mode {wanted!r} is not one of the agent's modes "
+                f"{setting} {wanted!r} is not one of the agent's modes "
                 f"({', '.join(available)})")
         await conn.set_session_mode(session_id=resp.session_id, mode_id=wanted)
 
     def _mode_changed(self, session_id: str, mode: str | None) -> None:
-        """The agent switched a session's mode on its own: switch it back."""
-        wanted = self._permission_mode
+        """The agent switched a session's mode on its own: switch it back to
+        its conversation's mode (a session not known here: the mode for others,
+        which prompts unless unprompted_others allowed otherwise)."""
+        wanted = self._wanted_mode.get(session_id)
+        if wanted is None:
+            conversation = self._conversation_of.get(session_id)
+            wanted = self._mode_for(conversation) if conversation is not None else self._permission_mode
         if not wanted or wanted == KEEP_AGENT_MODE or mode == wanted or self._conn is None:
             return
         log.warning("Agent switched session %s to mode %r; setting it back to %r", session_id, mode, wanted)

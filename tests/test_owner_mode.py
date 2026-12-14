@@ -211,6 +211,7 @@ def test_owner_mode_wired_through_cli(tmp_path):
                                               "shared_cwd": str(tmp_path / "shared")}))
     cfg.pairing.storage = tmp_path / "pairing.json"
     cfg.guests.storage = tmp_path / "guests.json"
+    cfg.mcp.enabled = False
     gw = _build_gateway(cfg, "+10000000000")
     backend = gw._router._backend
     assert backend._mode_for(OWNER) == "auto" and backend._mode_for(GROUP) == "default"

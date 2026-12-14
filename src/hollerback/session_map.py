@@ -1,7 +1,8 @@
 """
 Persistent map from Signal conversation to agent session id (M3, G3.5).
 
-SessionStore keeps, per agent (its command and working directory), which ACP
+SessionStore keeps, per agent (its command and working directory; the owner's
+DM and everyone else use different directories since G6.10), which ACP
 session each conversation (the sender's ACI) uses, so a gateway or agent
 restart can resume the conversation instead of starting over. Each call reads
 and writes the file under an exclusive flock (like pairing.json), so the file
@@ -97,13 +98,15 @@ class SessionStore:
                 del m[next(iter(m))]
             self._write(agents)
 
-    def prune(self, keep: str, same_owner) -> int:
+    def prune(self, keep, same_owner) -> int:
         """Drop every agent entry for which same_owner(key) is true, except
-        `keep`; returns how many keys were dropped. Keys of other owners (e.g.
-        another gateway account sharing the file) are left alone."""
+        `keep` (a key or a collection of keys); returns how many keys were
+        dropped. Keys of other owners (e.g. another gateway account sharing
+        the file) are left alone."""
+        keep = {keep} if isinstance(keep, str) else set(keep)
         with self._locked():
             agents = self._read()
-            stale = [k for k in agents if k != keep and same_owner(k)]
+            stale = [k for k in agents if k not in keep and same_owner(k)]
             if stale:
                 for k in stale:
                     del agents[k]
