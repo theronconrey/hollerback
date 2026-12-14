@@ -197,19 +197,21 @@ class PermissionBroker:
                     f"shown here, so you may want to deny it.\n{answer}")
         return text
 
-    def take_verdict(self, aci: str, text: str, quote_ts: int | None = None) -> bool:
+    def take_verdict(self, aci: str, text: str, quote_ts: int | None = None,
+                     quotes_other: bool = False) -> bool:
         """Apply the owner's answer to a pending request: a "yes"/"no" sent as
         a reply quoting the prompt (quote_ts is the quoted message's
         timestamp), "yes <code>"/"no <code>", or a bare "yes"/"no". True when
         the message was taken as an answer (consumed: not buffered, not passed
-        to the agent)."""
+        to the agent). quotes_other: the message replies to one not sent by
+        the gateway, so only a coded answer can count."""
         if self._owner is None or aci.lower() != self._owner:
             return False
         m = _VERDICT.fullmatch(text)
         if m:
             return self._answer_code(m.group(2).lower(), m.group(1), "code")
         m = _BARE.fullmatch(text)
-        if not m:
+        if not m or quotes_other:
             return False
         if _ts(quote_ts) is not None:
             return self._take_quoted(quote_ts, m.group(1))

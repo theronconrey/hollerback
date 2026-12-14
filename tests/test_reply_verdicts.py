@@ -298,6 +298,13 @@ async def test_reply_verdict_quote_of_someone_elses_message_is_chat(gw, no_grace
                                      quote_author="CCCCCCCC-0000-4000-8000-000000000003",
                                      quote_id=gw.phone.stamps[0]))
     assert await task is True
+    # F8: a coded answer still counts when it replies to the owner's own message
+    task = asyncio.create_task(gw._broker.ask(PermissionRequest(OWNER, "Bash", "x")))
+    await until(lambda: gw._broker._pending and next(iter(gw._broker._pending.values())).sent_at)
+    code = next(iter(gw._broker._pending))
+    await gw._handle(IncomingMessage(sender_aci=OWNER, sender_number=None, text=f"no {code}", timestamp=13,
+                                     quote_author=OWNER, quote_id=5))
+    assert await task is False
 
 
 async def test_bare_doubt_sends_to_a_number_count_unless_known_not_the_owner(tmp_path):

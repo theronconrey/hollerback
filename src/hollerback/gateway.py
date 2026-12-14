@@ -379,8 +379,8 @@ class Gateway:
                 # the owner answering a guest request: not buffered, so agents
                 # never see the code or the answer
                 pairing_reply = owner_reply or None
-            elif self._broker is not None and not self._quotes_someone_else(msg) \
-                    and self._broker.take_verdict(aci, text, msg.quote_id):
+            elif self._broker is not None and self._broker.take_verdict(
+                    aci, text, msg.quote_id, quotes_other=self._quotes_someone_else(msg)):
                 pass  # the owner answering a permission request: not buffered, not a new turn
             else:
                 await self._buffer.append(aci, number, text, msg.timestamp)
