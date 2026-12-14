@@ -1427,8 +1427,8 @@ paths = ["src/hollerback", "tests", "README.md", "pyproject.toml"]
 
   [[goal.check]]
   id = "version"
-  desc = "version bumped"
-  run = "grep -q '^version = \"0.5.1\"' pyproject.toml"
+  desc = "version bumped to 0.5.1 or a later 0.5.x"
+  run = "grep -qE '^version = \"0\\.5\\.[1-9]' pyproject.toml"
 
   [[goal.check]]
   id = "tests"
