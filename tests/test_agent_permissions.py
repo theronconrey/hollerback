@@ -428,7 +428,7 @@ def _sent(send):
     return [c.args[1] for c in send.await_args_list]
 
 
-@pytest.mark.parametrize("text, allowed", [("yes", True), ("Yes.", True), (" Y ", True),
+@pytest.mark.parametrize("text, allowed", [("yes", True), ("Yes.", True), (" Y ", True), ("y.", True),
                                            ("no", False), ("No!", False), ("n", False)])
 async def test_bare_verdict_answers_the_only_request(monkeypatch, text, allowed):
     import hollerback.agent_permissions as ap
@@ -442,15 +442,14 @@ async def test_bare_verdict_answers_the_only_request(monkeypatch, text, allowed)
     assert len(_sent(send)) == 1  # no notice
 
 
-@pytest.mark.parametrize("text", ["yes please", "yeah", "ok", "yes yes", "y."])
+@pytest.mark.parametrize("text", ["yes please", "yeah", "ok", "yes yes"])
 async def test_bare_verdict_other_text_is_chat(monkeypatch, text):
     import hollerback.agent_permissions as ap
     monkeypatch.setattr(ap, "BARE_GRACE", 0.0)
     broker = PermissionBroker(OWNER, AsyncMock())
     task = await _asked(broker)
-    assert broker.take_verdict(OWNER, text) is (text == "y.")
-    if text != "y.":
-        assert not task.done()
+    assert not broker.take_verdict(OWNER, text)
+    assert not task.done()
     task.cancel()
 
 
