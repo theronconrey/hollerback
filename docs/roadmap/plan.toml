@@ -58,7 +58,7 @@ status = "done"
 
 [[milestone]]
 id = "M6"
-title = "Guests: people the owner trusts only in shared groups, with approved tools, released as 0.5.4"
+title = "Guests: people the owner trusts only in shared groups, with approved tools, released as 0.5.5"
 status = "active"
 
 [[milestone]]
@@ -1565,11 +1565,49 @@ paths = ["src/hollerback", "tests", "README.md", "pyproject.toml"]
   desc = "the 0.5.4 build as the owner's gateway with owner_permission_mode auto: the owner's DM runs tools without prompts while a guest's turn in a group prompts the owner (done with the G6.GATE guest check)"
 
 [[goal]]
+id = "G6.11"
+milestone = "M6"
+title = "A guest's approved tools stay inside the shared directory; group replies carry only the answer"
+outcome = "Found by the 2026-12-13 guest rehearsal. (1) A guest's approved tool kinds (G6.3) allowed any request of that kind without asking, so `read` meant any file the owner's Linux user can read: claude-agent-acp asks before reads outside the session's cwd, and hollerback said yes. Now a request is allowed without asking only if it names at least one path (ACP tool call locations, or a path in its raw input) and every path it names resolves (realpath) inside agent.shared_cwd; anything else, including a request with no path, goes to the owner as before, naming the guest. (2) Agent replies are joined from message chunks with no separator, so narration before a tool call is glued to the final answer and sent to the group; and SDK notices (e.g. a model-fallback notice) are sent verbatim. The reply sent for a turn is only the agent's final message (the text after the last tool call), and known SDK notice blocks are dropped, for DMs and groups. Version 0.5.5."
+depends = ["G6.10"]
+paths = ["src/hollerback", "tests", "README.md", "pyproject.toml"]
+
+  [[goal.check]]
+  id = "scoped"
+  desc = "test *guest_scope*: in a guest's turn an approved-kind request is allowed without asking only when every path it names is inside shared_cwd (also via symlinks and ..); a path outside it, no path, or a relative path that escapes goes to the owner naming the guest"
+  run = "uv run pytest -q -k guest_scope"
+
+  [[goal.check]]
+  id = "reply"
+  desc = "test *final_reply*: a turn with narration, tool calls and a final answer sends only the final answer; a turn with no tool calls sends its text; SDK notice blocks are not sent"
+  run = "uv run pytest -q -k final_reply"
+
+  [[goal.check]]
+  id = "docs"
+  desc = "README documents the scope of guests' tools and upgrading to 0.5.5"
+  run = "grep -q 'Upgrading from 0.5.4 to 0.5.5' README.md"
+
+  [[goal.check]]
+  id = "version"
+  desc = "version bumped to 0.5.5 or a later 0.5.x"
+  run = "grep -qE '^version = \"0\\.5\\.([5-9]|[1-9][0-9])' pyproject.toml"
+
+  [[goal.check]]
+  id = "tests"
+  desc = "full suite passes"
+  run = "uv run pytest -q"
+
+  [[goal.check]]
+  id = "live"
+  kind = "manual"
+  desc = "the 0.5.5 build as the owner's gateway: a real guest's read inside the shared directory runs without a prompt and their group replies carry only the answer (done with the G6.GATE guest check)"
+
+[[goal]]
 id = "G6.GATE"
 milestone = "M6"
 title = "M6 exit gate"
 outcome = "All M6 goals closed, a full regression sweep passes at one commit, 0.5.2 built (0.5.0 was never released; G6.6 and G6.7 made it 0.5.2), tagged, released on GitHub and published to PyPI, live checked with a real guest, the next milestone rolled."
-depends = ["G6.1", "G6.2", "G6.3", "G6.4", "G6.5", "G6.6", "G6.7", "G6.8", "G6.10"]
+depends = ["G6.1", "G6.2", "G6.3", "G6.4", "G6.5", "G6.6", "G6.7", "G6.8", "G6.10", "G6.11"]
 paths = ["src", "tests", "pyproject.toml", "README.md"]
 
   [[goal.check]]
