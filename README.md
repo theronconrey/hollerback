@@ -231,6 +231,16 @@ The file rotates at 5 MB (three old copies are kept), is readable only by you, a
 
 ---
 
+## Upgrading from 0.5.4 to 0.5.5
+
+| What changed | What to do |
+|--------------|------------|
+| A guest's approved tool kinds run without asking only inside `agent.shared_cwd`: the request must name at least one path, and every path must resolve (symlinks and `..` followed) inside it. Anything else, such as a read outside it or a shell command, comes to you as an approval request naming the guest. | Nothing. Put the files a guest may read or edit in `shared_cwd`. |
+| An agent's reply is only its final message: the text after its last tool call. Narration before tool calls ("Let me look at that file.") is no longer glued onto the answer, in DMs and groups. A turn without tool calls sends all its text, as before. | Nothing. |
+| SDK notices are no longer sent as part of a reply. hollerback tells claude-agent-acp it takes notices, so advisories such as a model fallback ("claude-opus-5-5 declined this request ...; retried with ...") or a safeguard stop arrive as notices, which are logged at INFO and not sent. The same notices rendered as text by an agent that doesn't send notices are dropped too. | Nothing. Look in the gateway log if you want to see them. |
+
+---
+
 ## Upgrading from 0.5.3 to 0.5.4
 
 | What changed | What to do |
@@ -413,7 +423,7 @@ A **guest** is someone you trust only in Signal groups you're in, with a list of
 
 - **Only in groups you're in.** A guest is heard in a group when you (`access.owner`) and they are both current members, checked live with signal-cli, and only when they address the gateway (as in [Groups](#groups)). The group doesn't have to be trusted with `groups trust`; your membership is the lock. If signal-cli can't say who is in the group, guests aren't heard.
 - **Never in direct messages.** A guest who messages the gateway directly gets one plain reply, "I only talk with you in the groups we share. Mention me there.", at most every 10 minutes. No pairing code, and nothing reaches an agent.
-- **Approved tools.** A guest has a list of tool kinds (`read`, `edit`, `delete`, `move`, `search`, `execute`, `think`, `fetch`, `other`). With an agent backend, when the agent asks to use a tool during a guest's turn and its kind is on that guest's list, it is allowed once without asking you, and the gateway logs it. Any other tool, or one with no kind, comes to your direct messages as an approval request that names the guest. Nothing is ever allowed "always". The Claude Code channel and MCP clients get no automatic approvals: their permission requests aren't tied to one sender's turn. The agent says which kind each tool is, not the guest; but a guest can still talk the agent into things, so approve only kinds you'd be happy for anyone in that group to trigger through them. Kinds are broad: with claude-agent-acp, `other` covers every tool it can't classify, including **all MCP tools** the agent has; `think` includes starting subagents; `execute` runs commands. `read` and `search` are the cautious choices.
+- **Approved tools.** A guest has a list of tool kinds (`read`, `edit`, `delete`, `move`, `search`, `execute`, `think`, `fetch`, `other`). With an agent backend, when the agent asks to use a tool during a guest's turn, its kind is on that guest's list, and it stays inside `agent.shared_cwd`, it is allowed once without asking you, and the gateway logs it. Staying inside means the request names at least one path (the tool call's locations, or a `file_path`, `notebook_path`, `path`, `pattern` or `glob` in its input) and every one of them, with relative paths taken from the session's working directory and symlinks and `..` followed, is `shared_cwd` or below it. So `read` lets a guest read the files you put in `shared_cwd`, not anything your Linux user can read. A request with no path (a shell command, a web fetch, a subagent, most MCP tools), one with a path outside, any other tool, or one with no kind comes to your direct messages as an approval request that names the guest. In practice that makes `read`, `search` and `edit` the kinds that can run unasked; the others always ask. Nothing is ever allowed "always". The Claude Code channel and MCP clients get no automatic approvals: their permission requests aren't tied to one sender's turn. The agent says which kind each tool is, not the guest; but a guest can still talk the agent into things, so approve only kinds you'd be happy for anyone in that group to trigger through them. Kinds are broad: with claude-agent-acp, `other` covers every tool it can't classify, including **all MCP tools** the agent has; `think` includes starting subagents; `execute` runs commands. `read` and `search` are the cautious choices.
 
 ```bash
 hollerback guests add <number-or-aci> --tools read,search   # make someone a guest
@@ -594,7 +604,7 @@ agent:
 
 Or `discover: true` instead of `url` and `secret`: hollerback finds a `goose serve` run by your user and reads its port and secret from that process. With Goose Desktop open, that is Desktop's own server (preferred over others); it uses TLS with Goose's self-signed certificate, `~/.config/goose/tls/server.pem`, which hollerback trusts (`agent.tls_cert` names a different file). hollerback only uses a process that itself holds the listening socket, so the secret is never sent to anything else on that port. A wrong secret or an untrusted certificate is reported as an error that names the setting.
 
-**Conversations.** Each sender gets their own agent session. One turn runs at a time per sender: with `agent.busy: queue` (default) later messages wait their turn; with `cancel` a new message cancels the running turn. The agent's reply is sent as one Signal message, with Markdown headings, lists, code fences and links rewritten as plain text.
+**Conversations.** Each sender gets their own agent session. One turn runs at a time per sender: with `agent.busy: queue` (default) later messages wait their turn; with `cancel` a new message cancels the running turn. The agent's reply is sent as one Signal message: its final message only (the text after its last tool call, so narration such as "Let me check" isn't sent), without SDK notices (logged instead), and with Markdown headings, lists, code fences and links rewritten as plain text.
 
 **Your DM and everyone else's.** Your own DM with the gateway (the conversation with `access.owner`) and every other conversation (contacts' DMs, groups, guests' turns) get separate permission modes and working directories:
 
