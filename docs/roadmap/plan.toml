@@ -1583,3 +1583,6 @@ title = "Guest groups stay open for MCP/channel sends until the guest's message 
 
 [[backlog]]
 title = "The MCP server task's failure is only logged at shutdown (asyncio \"Task exception was never retrieved\"); log it when it happens and report it in status (found with mcp 2.3.0 in G6.7)"
+
+[[backlog]]
+title = "Install the owner host from the lock: uv export --frozen --no-dev to a constraints file, then uv tool install --constraints, so the host runs the versions the gate tested (uv tool install of a wheel ignores uv.lock; that is how mcp 2.3.0 got in, G6.7). Document in PROCESS.md. Owner: wait (2026-12-13)."
