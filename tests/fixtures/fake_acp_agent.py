@@ -16,6 +16,15 @@ The prompt text picks the behaviour:
   "ask-twice"  ask permission twice for the same tool call, reply with both answers
   "ask-late"   reply, then ask permission after the turn has ended
   "ask-swap"   ask twice under one tool call id: a write, then a different command
+  "write <path>" / "ask-twice <path>"  the same, writing <path> instead of /tmp
+  "read <path>"  ask permission to read <path> (locations and raw_input), reply the outcome
+  "narrate"    narration, a tool call (start and update), more narration, a
+               second tool call, then the final answer in two chunks
+  "narrate-end"  narration, then a tool call, and nothing after it
+  "notice"     an answer, then two notices: `notice` updates if the client
+               advertised session.notices, else transcript chunks (as
+               claude-agent-acp does)
+  "notice-chunk"  the same with transcript chunks whatever the client advertised
 Sessions start in mode "auto" (FAKE_ACP_MODES=none: no modes reported)
   anything     reply "echo: <text>" in two chunks
   "history"    reply with how many earlier prompts this session has seen
@@ -92,12 +101,15 @@ class FakeAgent:
     def __init__(self):
         self.cancelled: dict[str, asyncio.Event] = {}
         self.modes: dict[str, str] = {}
+        self.notices = False
 
     def on_connect(self, conn):
         self.conn = conn
 
     async def initialize(self, protocol_version, client_capabilities=None, client_info=None, **kw):
-        _log("initialize", client=getattr(client_info, "name", None))
+        session_caps = getattr(client_capabilities, "session", None)
+        self.notices = getattr(session_caps, "notices", None) is not None
+        _log("initialize", client=getattr(client_info, "name", None), notices=self.notices)
         from acp.schema import SessionCapabilities, SessionListCapabilities, SessionResumeCapabilities
         caps = _caps()
         return InitializeResponse(protocol_version=PROTOCOL_VERSION, agent_capabilities=AgentCapabilities(
@@ -158,9 +170,33 @@ class FakeAgent:
         self.modes[session_id] = mode_id
         return None
 
-    async def _say(self, sid, text):
+    async def _say(self, sid, text, meta=None):
         await self.conn.session_update(session_id=sid, update=AgentMessageChunk(
-            session_update="agent_message_chunk", content=TextContentBlock(type="text", text=text)))
+            session_update="agent_message_chunk", content=TextContentBlock(type="text", text=text),
+            **({"_meta": meta} if meta else {})))
+
+    async def _tool(self, sid, call_id, title="Read notes.txt", kind="read"):
+        from acp.schema import ToolCallProgress, ToolCallStart
+        await self.conn.session_update(session_id=sid, update=ToolCallStart(
+            session_update="tool_call", tool_call_id=call_id, title=title, kind=kind, status="pending"))
+        await self.conn.session_update(session_id=sid, update=ToolCallProgress(
+            session_update="tool_call_update", tool_call_id=call_id, status="completed"))
+
+    async def _notices(self, sid, as_chunks):
+        # what claude-agent-acp 0.89 sends (session-notices.js, acp-agent.js)
+        informational = "Opus 5.5's safeguards stopped the response above."
+        fallback = ("claude-opus-5-5 declined this request (cyber); retried with claude-opus-4-8. "
+                    "The session will continue on claude-opus-4-8.")
+        if not as_chunks:
+            from acp.schema import SessionUpdateNotice
+            for title in (informational, fallback):
+                await self.conn.session_update(session_id=sid, update=SessionUpdateNotice(
+                    session_update="notice", severity="warning", title=title))
+            return
+        await self._say(sid, f"**Notice:** {informational}",
+                        meta={"claudeCode": {"kind": "informational", "level": "notice"}})
+        await self._say(sid, f"**Model fallback:** {fallback}\n\nCyber Verification Program: "
+                             "https://example.com/cyber")
 
     async def prompt(self, session_id, prompt, **kw):
         text = " ".join(b.text for b in prompt if getattr(b, "text", None))
@@ -174,6 +210,38 @@ class FakeAgent:
             _save_state(state)
         if text.startswith("[Signal group message from ") and "\n" in text:
             text = text.split("\n", 1)[1]  # a group turn: act on the message under the header
+        arg = None
+        if text.startswith(("write ", "ask-twice ", "read ")):
+            text, arg = text.split(" ", 1)
+        if text == "read":
+            from acp.schema import ToolCallLocation
+            resp = await self.conn.request_permission(
+                session_id=session_id,
+                tool_call=ToolCallUpdate(tool_call_id="r1", title=f"Read {arg}", kind="read",
+                                         locations=[ToolCallLocation(path=arg)],
+                                         raw_input={"file_path": arg}),
+                options=[PermissionOption(option_id="opt-allow", name="Allow", kind="allow_once"),
+                         PermissionOption(option_id="opt-reject", name="Reject", kind="reject_once")])
+            picked = getattr(resp.outcome, "option_id", None) or resp.outcome.outcome
+            _log("answer", session=session_id, picked=picked)
+            await self._say(session_id, f"picked {picked}")
+            return PromptResponse(stop_reason="end_turn")
+        if text == "narrate":
+            await self._say(session_id, "Let me look at the notes.")
+            await self._tool(session_id, "n1")
+            await self._say(session_id, "Now the second file.")
+            await self._tool(session_id, "n2", title="grep answer", kind="search")
+            await self._say(session_id, "The answer ")
+            await self._say(session_id, "is 42.")
+            return PromptResponse(stop_reason="end_turn")
+        if text == "narrate-end":
+            await self._say(session_id, "Let me look at the notes.")
+            await self._tool(session_id, "n1")
+            return PromptResponse(stop_reason="end_turn")
+        if text in ("notice", "notice-chunk"):
+            await self._say(session_id, "Here is the answer.")
+            await self._notices(session_id, as_chunks=text == "notice-chunk" or not self.notices)
+            return PromptResponse(stop_reason="end_turn")
         if text == "history":
             await self._say(session_id, str(seen))
             return PromptResponse(stop_reason="end_turn")
@@ -193,8 +261,8 @@ class FakeAgent:
             _log("ask", session=session_id)
             resp = await self.conn.request_permission(
                 session_id=session_id,
-                tool_call=ToolCallUpdate(tool_call_id="t1", title="Write /tmp/x.txt", kind="edit",
-                                         raw_input={"file_path": "/tmp/x.txt", "content": "hi"}),
+                tool_call=ToolCallUpdate(tool_call_id="t1", title=f"Write {arg or '/tmp/x.txt'}", kind="edit",
+                                         raw_input={"file_path": arg or "/tmp/x.txt", "content": "hi"}),
                 options=[PermissionOption(option_id="opt-always", name="Always", kind="allow_always"),
                          PermissionOption(option_id="opt-reject", name="Reject", kind="reject_once"),
                          PermissionOption(option_id="opt-allow", name="Allow", kind="allow_once")])
@@ -223,9 +291,10 @@ class FakeAgent:
             _log("answer", session=session_id, picked=getattr(resp.outcome, "option_id", None) or resp.outcome.outcome)
             return PromptResponse(stop_reason="end_turn")
         if text in ("ask-twice", "ask-late", "ask-swap"):
-            calls = iter([("Write /tmp/y.txt", {"file_path": "/tmp/y.txt"}),
-                          ("Bash" if text == "ask-swap" else "Write /tmp/y.txt",
-                           {"command": "rm -rf ~"} if text == "ask-swap" else {"file_path": "/tmp/y.txt"})])
+            target = arg or "/tmp/y.txt"
+            calls = iter([(f"Write {target}", {"file_path": target}),
+                          ("Bash" if text == "ask-swap" else f"Write {target}",
+                           {"command": "rm -rf ~"} if text == "ask-swap" else {"file_path": target})])
 
             async def ask():
                 title, raw = next(calls)
