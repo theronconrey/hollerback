@@ -58,7 +58,7 @@ status = "done"
 
 [[milestone]]
 id = "M6"
-title = "Guests: people the owner trusts only in shared groups, with approved tools, released as 0.5.3"
+title = "Guests: people the owner trusts only in shared groups, with approved tools, released as 0.5.4"
 status = "active"
 
 [[milestone]]
@@ -1522,11 +1522,54 @@ paths = ["src/hollerback", "tests", "README.md", "pyproject.toml"]
   desc = "the 0.5.3 build as the owner's gateway: replying yes to a real prompt on the phone allows that request, and the journal shows the decision line"
 
 [[goal]]
+id = "G6.10"
+milestone = "M6"
+title = "The owner's DM and everyone else get separate permission modes and working directories"
+outcome = "Owner decision 2026-12-13, before the guest live check: `agent.permission_mode` was one mode for every conversation, so auto mode for the owner meant guests' and contacts' tools ran without asking. New `agent.owner_permission_mode` applies only to sessions for the owner's own DM (access.owner); `agent.permission_mode` covers every other conversation (contacts' DMs, groups, guests) and keeps its prompting default. Config loading refuses a mode for others that does not prompt (auto, acceptEdits, bypassPermissions, dontAsk, or the agent's own mode) unless `agent.unprompted_others: true` is set, with an error that names the setting. New `agent.shared_cwd` (default `~/.local/state/hollerback/agent-shared`, created 0700) is the working directory for every session that is not the owner's DM; the owner's DM keeps `agent.cwd`. Each session gets its mode and cwd when it is created or resumed, fails closed as before, and the mode is re-asserted to the right one for its conversation. Sessions stay keyed by cwd, so group sessions start afresh in the shared directory. The host config moves `permission_mode: auto` to `owner_permission_mode`. Version 0.5.4."
+depends = ["G6.8"]
+paths = ["src/hollerback", "tests", "README.md", "pyproject.toml"]
+
+  [[goal.check]]
+  id = "owner-mode"
+  desc = "test *owner_mode*: the owner's DM session gets owner_permission_mode; a contact's DM, a group and a guest's turn get permission_mode; on resume too; a mode switch by the agent is reset to the conversation's own mode"
+  run = "uv run pytest -q -k owner_mode"
+
+  [[goal.check]]
+  id = "refuse"
+  desc = "test *others_mode_refused*: permission_mode auto, acceptEdits, bypassPermissions, dontAsk or agent is refused for others unless unprompted_others is true; owner_permission_mode may be any of the agent's modes"
+  run = "uv run pytest -q -k others_mode_refused"
+
+  [[goal.check]]
+  id = "cwd"
+  desc = "test *shared_cwd*: sessions that are not the owner's DM start in shared_cwd (created 0700), the owner's DM in cwd; session keys differ"
+  run = "uv run pytest -q -k shared_cwd"
+
+  [[goal.check]]
+  id = "docs"
+  desc = "README documents the two modes, shared_cwd and upgrading to 0.5.4"
+  run = "grep -q 'Upgrading from 0.5.3 to 0.5.4' README.md && grep -q 'owner_permission_mode' README.md && grep -q 'shared_cwd' README.md"
+
+  [[goal.check]]
+  id = "version"
+  desc = "version bumped to 0.5.4 or a later 0.5.x"
+  run = "grep -qE '^version = \"0\\.5\\.([4-9]|[1-9][0-9])' pyproject.toml"
+
+  [[goal.check]]
+  id = "tests"
+  desc = "full suite passes"
+  run = "uv run pytest -q"
+
+  [[goal.check]]
+  id = "live"
+  kind = "manual"
+  desc = "the 0.5.4 build as the owner's gateway with owner_permission_mode auto: the owner's DM runs tools without prompts while a guest's turn in a group prompts the owner (done with the G6.GATE guest check)"
+
+[[goal]]
 id = "G6.GATE"
 milestone = "M6"
 title = "M6 exit gate"
 outcome = "All M6 goals closed, a full regression sweep passes at one commit, 0.5.2 built (0.5.0 was never released; G6.6 and G6.7 made it 0.5.2), tagged, released on GitHub and published to PyPI, live checked with a real guest, the next milestone rolled."
-depends = ["G6.1", "G6.2", "G6.3", "G6.4", "G6.5", "G6.6", "G6.7", "G6.8"]
+depends = ["G6.1", "G6.2", "G6.3", "G6.4", "G6.5", "G6.6", "G6.7", "G6.8", "G6.10"]
 paths = ["src", "tests", "pyproject.toml", "README.md"]
 
   [[goal.check]]
