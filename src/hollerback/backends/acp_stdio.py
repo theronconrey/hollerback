@@ -16,7 +16,6 @@ import contextlib
 import json
 import logging
 import os
-import re
 import stat
 from types import SimpleNamespace
 from importlib.metadata import version as _pkg_version
@@ -37,7 +36,7 @@ from acp.schema import (
 from ..config import path_contains
 from ..session_map import SessionStore
 from ..signal_lint import flatten_markdown
-from . import ALLOW_UNCACHED, PermissionCallback, PermissionRequest
+from . import AGENT_DECLINED_REPLY, ALLOW_UNCACHED, PermissionCallback, PermissionRequest
 
 log = logging.getLogger(__name__)
 
@@ -101,24 +100,25 @@ class _Client:
             if _is_notice_chunk(update):
                 # an SDK notice rendered as text: not the agent's answer
                 log.info("Dropped an agent notice from the reply (session %s)", session_id)
-                if chunks:
-                    cut.add(session_id)
+                self._backend._noticed.add(session_id)
                 return
             if session_id in cut:
-                # text after a tool call (or notice): a new message; the
-                # narration before it is not part of the reply
+                # text after a tool call: a new message; the narration before
+                # it is not part of the reply
                 cut.discard(session_id)
                 chunks.clear()
             chunks.append(text)
-        elif kind in ("tool_call", "tool_call_update", "notice"):
-            # the boundary between messages. Applied when more text comes, so
-            # a turn that ends on a tool call (or a late tool_call_update)
-            # keeps its last text rather than sending nothing
-            if kind == "notice":
-                log.info("Agent notice (%s): %s", getattr(update, "severity", None),
-                         str(getattr(update, "title", ""))[:200])
+        elif kind == "tool_call":
+            # a new tool call is the boundary between messages. Applied when
+            # more text comes, so a turn that ends on a tool call keeps its
+            # last text. tool_call_update and notices never cut: a late one
+            # may land in the middle of the answer
             if chunks:
                 cut.add(session_id)
+        elif kind == "notice":
+            self._backend._noticed.add(session_id)
+            log.info("Agent notice (%s): %s", getattr(update, "severity", None),
+                     str(getattr(update, "title", ""))[:200])
 
     async def request_permission(self, session_id, tool_call, options, **kwargs):
         return await self._backend._answer_permission(session_id, tool_call, options)
@@ -181,6 +181,7 @@ class AcpStdioBackend:
         self._conversation_of: dict[str, str] = {}  # session id -> conversation
         self._collecting: dict[str, list[str]] = {}  # session id -> chunks of the running turn
         self._cut_pending: set[str] = set()  # sessions whose next text starts a new message
+        self._noticed: set[str] = set()  # sessions whose running turn had an SDK notice
         # sessions whose turn was abandoned while the agent may still be at
         # work: never reopened, so a late request can't land in a later turn
         self._abandoned: set[str] = set()
@@ -410,6 +411,7 @@ class AcpStdioBackend:
         chunks: list[str] = []
         self._collecting[sid] = chunks
         self._cut_pending.discard(sid)
+        self._noticed.discard(sid)
         self._decided[sid] = {}
         self._cancel_requested.discard(sid)  # a new turn
         turn = asyncio.ensure_future(conn.prompt(
@@ -441,12 +443,19 @@ class AcpStdioBackend:
                             conversation)
             self._collecting.pop(sid, None)
             self._cut_pending.discard(sid)
+            noticed = sid in self._noticed
+            self._noticed.discard(sid)
             self._decided.pop(sid, None)
         if resp.stop_reason == "cancelled":
             return None
         reply = flatten_markdown("".join(chunks))
         if resp.stop_reason not in ("end_turn", None):
             log.info("Turn for %s ended with %s", conversation, resp.stop_reason)
+        if not reply.strip() and (noticed or resp.stop_reason == "refusal"):
+            # refused or blocked: the only output was a notice, which is not
+            # sent; say so rather than leave the sender waiting
+            log.info("Turn for %s produced only a notice; sending the declined reply", conversation)
+            return AGENT_DECLINED_REPLY
         return reply or None
 
     # ── persistence (G3.5) ───────────────────────────────────────────────────
@@ -740,19 +749,14 @@ def _tool_paths(tool_call) -> tuple[str, ...]:
     return tuple(dict.fromkeys(paths))
 
 
-# claude-agent-acp renders a notice as text when the client can't show notices:
-# informational ones carry _meta.claudeCode.kind, a model fallback only its label
-_FALLBACK_NOTICE = re.compile(r"\s*\*\*Model fallback:\*\* \S+ declined this request")
-
-
 def _is_notice_chunk(update) -> bool:
-    """An agent_message_chunk that is an SDK notice, not the agent's words."""
+    """An agent_message_chunk that is an SDK notice, not the agent's words.
+    hollerback advertises session.notices, so claude-agent-acp sends notices
+    as `notice` updates; an informational one rendered as text anyway carries
+    _meta.claudeCode.kind. Text is never matched: the model could write it."""
     meta = getattr(update, "field_meta", None)
     code = meta.get("claudeCode") if isinstance(meta, dict) else None
-    if isinstance(code, dict) and code.get("kind") == "informational":
-        return True
-    text = getattr(getattr(update, "content", None), "text", None)
-    return isinstance(text, str) and _FALLBACK_NOTICE.match(text) is not None
+    return isinstance(code, dict) and code.get("kind") == "informational"
 
 
 _FIRST_KEYS = ("command", "file_path", "path", "url", "pattern", "query")

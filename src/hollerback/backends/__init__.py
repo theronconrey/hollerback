@@ -27,6 +27,11 @@ class PermissionRequest:
     cwd: str | None = None  # the session's working directory: where relative paths resolve
 
 
+# the reply to a turn whose only output was an SDK notice (a refusal, a hook
+# that blocked it): the notice itself is never sent
+AGENT_DECLINED_REPLY = "Sorry, I can't help with that one."
+
+
 class _AllowUncached:
     """Allow this request once, but don't reuse the answer for a repeat of
     the same call: the next one must be decided afresh (a guest's automatic

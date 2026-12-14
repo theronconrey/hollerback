@@ -97,6 +97,36 @@ async def test_guest_scope_relative_without_cwd_or_no_shared_cwd_asks(tmp_path, 
         await finish(g, fake)
 
 
+async def test_guest_scope_only_read_and_search_run_unasked(tmp_path, shared):
+    # review F1, F2: an approved edit (or any kind but read and search) always
+    # asks: writing .claude/settings*.json would change every shared session
+    g, fake, asked = await scoped_gateway(
+        tmp_path, shared, tools="read,edit,delete,move,search,execute,think,fetch,other")
+    try:
+        for kind in ("edit", "delete", "move", "execute", "think", "fetch", "other"):
+            for path in (shared / ".claude" / "settings.local.json", shared / "x.txt"):
+                assert await g._ask_permission(req([str(path)], kind=kind, cwd=str(shared))) is False
+        assert len(asked) == 14 and all(r.requested_by == "guest cccccccc" for r in asked)
+        assert await g._ask_permission(req([str(shared / "a.txt")], cwd=str(shared))) is ALLOW_UNCACHED
+        assert await g._ask_permission(req(["sub"], kind="search", cwd=str(shared))) is ALLOW_UNCACHED
+        assert len(asked) == 14
+    finally:
+        await finish(g, fake)
+
+
+async def test_guest_scope_dot_paths_ask(tmp_path, shared):
+    g, fake, asked = await scoped_gateway(tmp_path, shared)
+    try:
+        for path in (".claude/x", str(shared / ".claude" / "x"), ".mcp.json", "sub/.git/config",
+                     "**/.env", ".hidden"):
+            assert await g._ask_permission(req([path], cwd=str(shared))) is False, path
+        assert len(asked) == 6
+        # a dot path that resolves to a plain one is judged by where it lands
+        assert await g._ask_permission(req(["./notes.txt"], cwd=str(shared))) is ALLOW_UNCACHED
+    finally:
+        await finish(g, fake)
+
+
 async def test_guest_scope_unlisted_kind_still_asks(tmp_path, shared):
     g, fake, asked = await scoped_gateway(tmp_path, shared, tools="read")
     try:
@@ -154,3 +184,11 @@ async def test_guest_scope_end_to_end(tmp_path, agent_log):  # noqa: F811
         assert "for guest cccccccc" in call.args[1]
     finally:
         await g._router.stop()
+
+
+def test_guest_scope_request_wording_names_unasked_kinds():
+    from hollerback.guest_requests import GuestRequests, Request
+    r = Request(code="abc123", aci=GUEST, number=None, name="Ann", group_id="g", group_name="F", expires=0.0)
+    assert "only read and search run without asking" in GuestRequests.prompt(r)
+    assert "asks you about everything else" in GuestRequests().describe(r, ("read", "edit"))
+    assert "asks you first" in GuestRequests().describe(r, ("edit",))

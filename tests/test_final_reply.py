@@ -8,6 +8,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from hollerback.backends import AGENT_DECLINED_REPLY
 from hollerback.backends.acp_stdio import AcpStdioBackend, _is_notice_chunk
 from test_guest_tools import CONTACT, GID, OWNER, build, gmsg, until
 
@@ -70,15 +71,28 @@ def test_final_reply_notice_chunk_detection():
     informational = {"claudeCode": {"kind": "informational", "level": "warning"}}
     assert _is_notice_chunk(chunk("**Warning:** anything", informational))
     assert _is_notice_chunk(chunk("plain text, but marked", informational))
-    assert _is_notice_chunk(chunk(
+    # text alone never makes a notice: the model could have written it (review F5)
+    assert not _is_notice_chunk(chunk(
         "**Model fallback:** claude-opus-5-5 declined this request (cyber); retried with x."))
-    assert _is_notice_chunk(chunk("\n**Model fallback:** a declined this request; retried with b."))
-    # the agent's own words are kept, even when they mention the same things
-    assert not _is_notice_chunk(chunk("**Model fallback:** is a heading I wrote"))
-    assert not _is_notice_chunk(chunk("The **Notice:** above is from the SDK."))
     assert not _is_notice_chunk(chunk("**Notice:** not marked as a notice"))
     assert not _is_notice_chunk(chunk("text", {"claudeCode": {"kind": "other"}}))
     assert not _is_notice_chunk(chunk("text", {"claudeCode": "informational"}))
+
+
+async def test_final_reply_late_tool_call_update_keeps_whole_answer(backend):
+    # review F3: only a new tool_call starts a new message
+    assert await asyncio.wait_for(backend.prompt("aci-1", "answer-update"), 30) == "The answer is 42."
+
+
+async def test_final_reply_only_notice_sends_declined_reply(backend):
+    # review F4: a refused or blocked turn whose only output is a notice
+    reply = await asyncio.wait_for(backend.prompt("aci-1", "notice-only"), 30)
+    assert reply == AGENT_DECLINED_REPLY
+    assert "declined this request" not in reply and "safeguards" not in reply
+
+
+async def test_final_reply_refusal_without_text_sends_declined_reply(backend):
+    assert await asyncio.wait_for(backend.prompt("aci-1", "refuse"), 30) == AGENT_DECLINED_REPLY
 
 
 async def test_final_reply_group_gets_only_answer(tmp_path, agent_log):

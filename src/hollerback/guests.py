@@ -29,6 +29,12 @@ log = logging.getLogger(__name__)
 # ACP ToolKind values a guest may be approved for. switch_mode is left out on
 # purpose: a guest must never change the session's permission mode.
 TOOL_KINDS = ("read", "edit", "delete", "move", "search", "execute", "think", "fetch", "other")
+# the approved kinds that may run without asking the owner (G6.11 review F1,
+# F2): reads and searches inside agent.shared_cwd, never under a dot-directory.
+# Writes are never automatic: an edit to the session's .claude/settings*.json,
+# .mcp.json or CLAUDE.md would change what the agent does for everyone. Every
+# other approved kind still asks the owner each time.
+UNASKED_KINDS = ("read", "search")
 
 _ACI = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
 

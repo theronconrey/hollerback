@@ -28,6 +28,7 @@ from .backends import ALLOW_UNCACHED
 from .agent_router import AgentRouter
 from .backends import AgentBackend
 from .signal_client import IncomingMessage, SignalClient
+from .guests import UNASKED_KINDS
 from .trust import TrustPolicy
 
 log = logging.getLogger(__name__)
@@ -632,8 +633,8 @@ class Gateway:
         """An agent's tool-use request. In a guest's turn, a tool whose kind is
         on that guest's approved list is allowed once without asking (the
         guest is re-checked now: still a guest, owner and guest still in the
-        group) if it names at least one path and every path is inside
-        agent.shared_cwd (G6.11). Everything else is put to the owner on
+        group) if the kind is read or search (UNASKED_KINDS) and it names at
+        least one path and every path is inside agent.shared_cwd (G6.11). Everything else is put to the owner on
         Signal, as before. Never 'always' (decisions/guests.md)."""
         import dataclasses
         conv = req.conversation
@@ -649,6 +650,7 @@ class Gateway:
                 log.error("Guest lookup failed, asking the owner: %s", e)
                 guest = None
             if (guest is not None and req.kind and req.kind in guest.tools
+                    and req.kind in UNASKED_KINDS
                     and await asyncio.to_thread(self._in_shared_cwd, req)):
                 log.info("Allowed %s tool once for guest %s in group %s (approved kind), without asking",
                          req.kind, sender, _quoted_name(self._group_names.get(gid)))
@@ -664,8 +666,10 @@ class Gateway:
     def _in_shared_cwd(self, req) -> bool:
         """The request names at least one path and each one, made absolute
         against the session's cwd and resolved (symlinks, ..), is
-        agent.shared_cwd or below it. False without a separate shared_cwd.
-        The paths are tool input: never logged."""
+        agent.shared_cwd or below it, with no part below it starting with "."
+        (.claude, .git, .mcp.json, ...: agent configuration and the like).
+        False without a separate shared_cwd. The paths are tool input: never
+        logged."""
         shared = getattr(self._agent_backend, "shared_cwd", None)
         if not shared or not req.paths:
             return False
@@ -680,7 +684,11 @@ class Gateway:
                     return False
                 path = os.path.join(req.cwd, path)
             try:
-                if not path_contains(shared, os.path.realpath(path)):
+                real = os.path.realpath(path)
+                if not path_contains(shared, real):
+                    return False
+                if any(part.startswith(".") for part in os.path.relpath(real, shared).split(os.sep)
+                       if part != "."):
                     return False
             except (OSError, ValueError):
                 return False

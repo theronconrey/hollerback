@@ -17,6 +17,7 @@ The prompt text picks the behaviour:
   "ask-late"   reply, then ask permission after the turn has ended
   "ask-swap"   ask twice under one tool call id: a write, then a different command
   "write <path>" / "ask-twice <path>"  the same, writing <path> instead of /tmp
+  "read-twice <path>"  ask-twice, as two reads of <path>
   "read <path>"  ask permission to read <path> (locations and raw_input), reply the outcome
   "narrate"    narration, a tool call (start and update), more narration, a
                second tool call, then the final answer in two chunks
@@ -24,7 +25,11 @@ The prompt text picks the behaviour:
   "notice"     an answer, then two notices: `notice` updates if the client
                advertised session.notices, else transcript chunks (as
                claude-agent-acp does)
-  "notice-chunk"  the same with transcript chunks whatever the client advertised
+  "notice-chunk"  the informational notice as a transcript chunk (with its
+               _meta) whatever the client advertised
+  "notice-only"  a notice and no text (a refused or hook-blocked turn)
+  "refuse"     no text, stop reason refusal
+  "answer-update"  the answer in two chunks with a late tool_call_update between
 Sessions start in mode "auto" (FAKE_ACP_MODES=none: no modes reported)
   anything     reply "echo: <text>" in two chunks
   "history"    reply with how many earlier prompts this session has seen
@@ -195,8 +200,6 @@ class FakeAgent:
             return
         await self._say(sid, f"**Notice:** {informational}",
                         meta={"claudeCode": {"kind": "informational", "level": "notice"}})
-        await self._say(sid, f"**Model fallback:** {fallback}\n\nCyber Verification Program: "
-                             "https://example.com/cyber")
 
     async def prompt(self, session_id, prompt, **kw):
         text = " ".join(b.text for b in prompt if getattr(b, "text", None))
@@ -211,7 +214,7 @@ class FakeAgent:
         if text.startswith("[Signal group message from ") and "\n" in text:
             text = text.split("\n", 1)[1]  # a group turn: act on the message under the header
         arg = None
-        if text.startswith(("write ", "ask-twice ", "read ")):
+        if text.startswith(("write ", "ask-twice ", "read-twice ", "read ")):
             text, arg = text.split(" ", 1)
         if text == "read":
             from acp.schema import ToolCallLocation
@@ -237,6 +240,19 @@ class FakeAgent:
         if text == "narrate-end":
             await self._say(session_id, "Let me look at the notes.")
             await self._tool(session_id, "n1")
+            return PromptResponse(stop_reason="end_turn")
+        if text == "notice-only":
+            await self._notices(session_id, as_chunks=not self.notices)
+            return PromptResponse(stop_reason="end_turn")
+        if text == "refuse":
+            return PromptResponse(stop_reason="refusal")
+        if text == "answer-update":
+            from acp.schema import ToolCallProgress
+            await self._tool(session_id, "u1")
+            await self._say(session_id, "The answer ")
+            await self.conn.session_update(session_id=session_id, update=ToolCallProgress(
+                session_update="tool_call_update", tool_call_id="u1", status="completed"))
+            await self._say(session_id, "is 42.")
             return PromptResponse(stop_reason="end_turn")
         if text in ("notice", "notice-chunk"):
             await self._say(session_id, "Here is the answer.")
@@ -290,7 +306,7 @@ class FakeAgent:
                          PermissionOption(option_id="opt-reject", name="Reject", kind="reject_once")])
             _log("answer", session=session_id, picked=getattr(resp.outcome, "option_id", None) or resp.outcome.outcome)
             return PromptResponse(stop_reason="end_turn")
-        if text in ("ask-twice", "ask-late", "ask-swap"):
+        if text in ("ask-twice", "read-twice", "ask-late", "ask-swap"):
             target = arg or "/tmp/y.txt"
             calls = iter([(f"Write {target}", {"file_path": target}),
                           ("Bash" if text == "ask-swap" else f"Write {target}",
@@ -300,7 +316,8 @@ class FakeAgent:
                 title, raw = next(calls)
                 resp = await self.conn.request_permission(
                     session_id=session_id,
-                    tool_call=ToolCallUpdate(tool_call_id="same-call", title=title, raw_input=raw, kind="edit"),
+                    tool_call=ToolCallUpdate(tool_call_id="same-call", title=title, raw_input=raw,
+                                             kind="read" if text == "read-twice" else "edit"),
                     options=[PermissionOption(option_id="opt-allow", name="Allow", kind="allow_once"),
                              PermissionOption(option_id="opt-reject", name="Reject", kind="reject_once")])
                 picked = getattr(resp.outcome, "option_id", None) or resp.outcome.outcome

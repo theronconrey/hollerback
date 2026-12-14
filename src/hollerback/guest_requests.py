@@ -19,7 +19,7 @@ import secrets
 import time
 from dataclasses import dataclass
 
-from .guests import TOOL_KINDS, parse_tools
+from .guests import TOOL_KINDS, UNASKED_KINDS, parse_tools
 
 REQUEST_TTL = 24 * 3600.0  # seconds before an unanswered request expires
 DECLINE_COOLDOWN = 7 * 24 * 3600.0  # seconds a declined person is not asked about again
@@ -146,8 +146,9 @@ class GuestRequests:
         return (f"Guest request: {who} mentioned the gateway in {where}, which you are in. "
                 f"They are not a contact or a guest, so they were not heard and got no reply.\n"
                 f'To make them a guest, reply "guest {r.code} read,search" with the tool kinds the '
-                f'agent may use for them without asking you, or "guest {r.code} none" to have every '
-                f"tool ask you. Kinds: {', '.join(TOOL_KINDS)}.\n"
+                f'agent may use for them, or "guest {r.code} none" to have every '
+                f"tool ask you. Kinds: {', '.join(TOOL_KINDS)}; only read and search run without "
+                f"asking, inside the agent's shared directory, and the others still ask you.\n"
                 f'Reply "no {r.code}" to decline (they won\'t be asked about for 7 days). '
                 f"This request expires in 24 hours.")
 
@@ -192,8 +193,10 @@ class GuestRequests:
 
     def describe(self, r: Request, tools: tuple[str, ...]) -> str:
         who = f'"{r.name}" ({r.aci[:8]})' if r.name else r.aci[:8]
-        allowed = (f"the agent may use {', '.join(tools)} tools for them without asking you"
-                   if tools else "every tool the agent wants for them asks you first")
+        unasked = [k for k in tools if k in UNASKED_KINDS]
+        allowed = (f"the agent may use {', '.join(unasked)} tools for them without asking you, "
+                   f"inside its shared directory, and asks you about everything else"
+                   if unasked else "every tool the agent wants for them asks you first")
         return (f"{who} is now a guest: heard when they mention the gateway in groups you are both "
                 f"in, never in direct messages; {allowed}. Change this with \"hollerback guests tools\" "
                 f"or remove them with \"hollerback guests remove\" (see \"hollerback guests list\").")
