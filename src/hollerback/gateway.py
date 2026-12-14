@@ -379,7 +379,8 @@ class Gateway:
                 # the owner answering a guest request: not buffered, so agents
                 # never see the code or the answer
                 pairing_reply = owner_reply or None
-            elif self._broker is not None and self._broker.take_verdict(aci, text, self._own_quote(msg)):
+            elif self._broker is not None and not self._quotes_someone_else(msg) \
+                    and self._broker.take_verdict(aci, text, msg.quote_id):
                 pass  # the owner answering a permission request: not buffered, not a new turn
             else:
                 await self._buffer.append(aci, number, text, msg.timestamp)
@@ -690,14 +691,12 @@ class Gateway:
         elif recipient.startswith("+") and (self._owner_number is None or recipient == self._owner_number):
             self._broker.note_owner_send(ts)
 
-    def _own_quote(self, msg) -> int | None:
-        """The quoted message's timestamp when the quote is of one of the
-        gateway's own messages (or its author is unknown), else None."""
+    def _quotes_someone_else(self, msg) -> bool:
+        """A reply to a message not sent by the gateway (in the owner's DM:
+        their own) is chat, never an answer to a permission request."""
         own = getattr(self._signal, "own_aci", None)
         author = getattr(msg, "quote_author", None)
-        if isinstance(author, str) and isinstance(own, str) and author.lower() != own.lower():
-            return None
-        return getattr(msg, "quote_id", None)
+        return isinstance(author, str) and isinstance(own, str) and author.lower() != own.lower()
 
     def _describe_sender(self, aci: str) -> str:
         """Who a conversation is with, for the owner's permission prompt."""

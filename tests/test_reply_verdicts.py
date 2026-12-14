@@ -283,17 +283,21 @@ async def test_reply_verdict_quoting_an_answered_prompt_or_notice_is_consumed(no
     await until(lambda: len(phone.texts) == 3)
 
 
-async def test_reply_verdict_quote_of_someone_elses_message_is_chat(tmp_path, no_grace):
-    # G6.8 review F5: the quote must be of the gateway's own message
-    g = Gateway(signal_account="+10000000000", pairing_path=tmp_path / "p.json", dm_policy="open",
-                agent_backend=MagicMock(), owner=OWNER, permission_timeout=30)
-    g._signal = MagicMock(own_aci="cccccccc-0000-4000-8000-000000000003")
-    ours = IncomingMessage(sender_aci=OWNER, sender_number=None, text="yes", timestamp=1,
-                           quote_author="CCCCCCCC-0000-4000-8000-000000000003", quote_id=5)
-    theirs = IncomingMessage(sender_aci=OWNER, sender_number=None, text="yes", timestamp=1,
-                             quote_author=OWNER, quote_id=5)
-    unknown = IncomingMessage(sender_aci=OWNER, sender_number=None, text="yes", timestamp=1, quote_id=5)
-    assert g._own_quote(ours) == 5 and g._own_quote(theirs) is None and g._own_quote(unknown) == 5
+async def test_reply_verdict_quote_of_someone_elses_message_is_chat(gw, no_grace):
+    # G6.8 review F5, F7: a reply to the owner's own message is chat, even
+    # with a request open; a reply to the gateway's message answers
+    gw._signal.own_aci = "cccccccc-0000-4000-8000-000000000003"
+    task = asyncio.create_task(gw._broker.ask(PermissionRequest(OWNER, "Write", "x")))
+    await until(lambda: gw._broker._pending and next(iter(gw._broker._pending.values())).sent_at)
+    await gw._handle(IncomingMessage(sender_aci=OWNER, sender_number=None, text="yes", timestamp=11,
+                                     quote_author=OWNER, quote_id=gw.phone.stamps[0]))
+    await asyncio.sleep(0.05)
+    assert not task.done()
+    assert await buffered(gw) == ["yes"]
+    await gw._handle(IncomingMessage(sender_aci=OWNER, sender_number=None, text="yes", timestamp=12,
+                                     quote_author="CCCCCCCC-0000-4000-8000-000000000003",
+                                     quote_id=gw.phone.stamps[0]))
+    assert await task is True
 
 
 async def test_bare_doubt_sends_to_a_number_count_unless_known_not_the_owner(tmp_path):
