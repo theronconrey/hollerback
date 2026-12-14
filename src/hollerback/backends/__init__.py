@@ -20,6 +20,20 @@ class PermissionRequest:
     description: str
     kind: str | None = None          # ACP ToolKind as the agent declared it (read, edit, ...)
     requested_by: str | None = None  # set by the gateway: who the turn is for, in a group
+    # the paths the tool call names (its locations, and path fields of its
+    # input) as the agent gave them, possibly relative; empty when it names
+    # none or has input (a shell command, say) no path can be held to
+    paths: tuple[str, ...] = ()
+    cwd: str | None = None  # the session's working directory: where relative paths resolve
+
+
+# the reply to a refused turn (stop reason refusal, or a warning/error notice
+# such as a model refusal fallback, and nothing else to send); notices are
+# never sent themselves
+AGENT_DECLINED_REPLY = "Sorry, I can't help with that one."
+# the reply to a turn whose only output was an informational notice (a hook
+# that blocked it, say): not a refusal
+AGENT_NO_ANSWER_REPLY = "Sorry, I don't have an answer to send for that one."
 
 
 class _AllowUncached:

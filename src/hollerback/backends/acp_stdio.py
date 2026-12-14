@@ -2,8 +2,9 @@
 
 One agent process serves every conversation; each conversation (the sender's
 ACI) gets its own ACP session, opened with session/new on its first message.
-A turn is one session/prompt; the agent_message_chunk text streamed during it
-is joined into one Signal reply. If the agent process exits, the running turns
+A turn is one session/prompt; its reply is the agent_message_chunk text
+streamed after its last tool call (narration before tool calls and SDK
+notices are not sent). If the agent process exits, the running turns
 fail and the next message starts a fresh process (sessions are not resumed
 until G3.5).
 """
@@ -24,8 +25,11 @@ from acp import PROTOCOL_VERSION, RequestError, spawn_agent_process
 from acp.schema import (
     AllowedOutcome,
     ClientCapabilities,
+    ClientSessionCapabilities,
+    CompactionCapabilities,
     DeniedOutcome,
     Implementation,
+    NoticeCapabilities,
     RequestPermissionResponse,
     TextContentBlock,
 )
@@ -33,7 +37,7 @@ from acp.schema import (
 from ..config import path_contains
 from ..session_map import SessionStore
 from ..signal_lint import flatten_markdown
-from . import ALLOW_UNCACHED, PermissionCallback, PermissionRequest
+from . import AGENT_DECLINED_REPLY, AGENT_NO_ANSWER_REPLY, ALLOW_UNCACHED, PermissionCallback, PermissionRequest
 
 log = logging.getLogger(__name__)
 
@@ -42,6 +46,11 @@ log = logging.getLogger(__name__)
 # "agent" keeps whatever mode the agent chose, unchecked.
 DEFAULT_PERMISSION_MODE = "default"
 KEEP_AGENT_MODE = "agent"
+# notice severities that drop chunks without message ids at once:
+# claude-agent-acp sends model_refusal_fallback as a "warning" notice;
+# informational ones (hook feedback, the same-model "safeguards stopped the
+# response above" retry at level notice) are "info"
+REFUSAL_SEVERITIES = ("warning", "error")
 REOPEN_TIMEOUT = 60.0  # seconds for session/list pages and session/resume or load
 REOPEN_ATTEMPTS = 3  # transient reopen failures in a row before a new session is used
 MAX_LIST_PAGES = 50
@@ -89,10 +98,58 @@ class _Client:
         chunks = self._backend._collecting.get(session_id)
         if chunks is None:
             return
+        cut = self._backend._cut_pending
+        ids = self._backend._chunk_ids.setdefault(session_id, [])
         if kind == "agent_message_chunk":
             text = getattr(getattr(update, "content", None), "text", None)
-            if text:
-                chunks.append(text)
+            if not text:
+                return
+            if _is_notice_chunk(update):
+                # an SDK notice rendered as text: not the agent's answer
+                log.info("Dropped an agent notice from the reply (session %s)", session_id)
+                self._backend._noticed.add(session_id)
+                self._backend._refused.add(session_id)  # as for a notice update (below)
+                return
+            if session_id in cut:
+                # text after a tool call: a new message; the narration before
+                # it is not part of the reply
+                cut.discard(session_id)
+                chunks.clear()
+                ids.clear()
+            chunks.append(text)
+            ids.append(getattr(update, "message_id", None))
+        elif kind == "tool_call":
+            # a new tool call is the boundary between messages. Applied when
+            # more text comes, so a turn that ends on a tool call keeps its
+            # last text. tool_call_update and notices never cut: a late one
+            # may land in the middle of the answer
+            if chunks:
+                cut.add(session_id)
+        elif kind == "notice":
+            self._backend._noticed.add(session_id)
+            severity = getattr(update, "severity", None)
+            log.info("Agent notice (%s): %s", severity, str(getattr(update, "title", ""))[:200])
+            # a notice may mean a response was stopped: claude-agent-acp's
+            # model_refusal_fallback (a "warning"), or the CLI's same-model
+            # retry ("<model>'s safeguards stopped the response above ·
+            # continuing once", informational at level notice, so "info").
+            # The stopped text must not be sent: with message ids, only the
+            # turn's last message is kept at the end (the notice may come
+            # before or after the retried answer; a notice inside one message
+            # cuts nothing). Without ids, a warning drops what was collected
+            # so far now; an info notice can't be told from hook feedback.
+            # The filter applies after ANY notice, info ones included: the
+            # same-model retry can't be told from hook feedback, and leaking
+            # a stopped partial is worse than trimming the rare answer that
+            # runs on into a second message after a notice (a max_tokens or
+            # Stop-hook continuation), which then loses its first part
+            self._backend._refused.add(session_id)
+            if severity in REFUSAL_SEVERITIES:
+                self._backend._declined.add(session_id)
+                if not any(ids):
+                    chunks.clear()
+                    ids.clear()
+                    cut.discard(session_id)
 
     async def request_permission(self, session_id, tool_call, options, **kwargs):
         return await self._backend._answer_permission(session_id, tool_call, options)
@@ -154,12 +211,23 @@ class AcpStdioBackend:
         self._sessions: dict[str, str] = {}       # conversation -> session id
         self._conversation_of: dict[str, str] = {}  # session id -> conversation
         self._collecting: dict[str, list[str]] = {}  # session id -> chunks of the running turn
+        self._cut_pending: set[str] = set()  # sessions whose next text starts a new message
+        self._noticed: set[str] = set()  # sessions whose running turn had an SDK notice
+        self._chunk_ids: dict[str, list[str | None]] = {}  # session id -> messageId of each chunk
+        self._refused: set[str] = set()  # sessions whose running turn had any notice: last message only
+        self._declined: set[str] = set()  # sessions whose running turn had a warning/error notice
         # sessions whose turn was abandoned while the agent may still be at
         # work: never reopened, so a late request can't land in a later turn
         self._abandoned: set[str] = set()
         self._lock = asyncio.Lock()  # (re)starting the process
 
     DEFAULT_MODE = DEFAULT_PERMISSION_MODE
+
+    @property
+    def shared_cwd(self) -> str | None:
+        """agent.shared_cwd, where every conversation but the owner's DM runs;
+        None when there is no separate one (everyone shares agent.cwd)."""
+        return self._shared_cwd if self._separate_cwd else None
 
     def _key(self, cwd: str) -> str:
         return json.dumps([self._namespace, self._command, cwd])
@@ -271,8 +339,16 @@ class AcpStdioBackend:
             conn, proc, exited = await self._open(stack)
             init = await asyncio.wait_for(conn.initialize(
                 protocol_version=PROTOCOL_VERSION,
-                # no fs or terminal: the agent uses its own tools on its own machine
-                client_capabilities=ClientCapabilities(),
+                # no fs or terminal: the agent uses its own tools on its own machine.
+                # notices: claude-agent-acp then sends its advisories (model
+                # fallback, safeguard stops) as `notice` updates, which are
+                # logged and never sent, instead of text in the reply.
+                # compaction: it reports context compaction as compaction_update
+                # (ignored) instead of a synthetic "Compact conversation"
+                # tool_call, which would cut the reply in two
+                client_capabilities=ClientCapabilities(
+                    session=ClientSessionCapabilities(notices=NoticeCapabilities(),
+                                                      compaction=CompactionCapabilities())),
                 client_info=Implementation(name="hollerback", version=_version())), 60)
         except BaseException:
             await stack.aclose()
@@ -372,6 +448,12 @@ class AcpStdioBackend:
             return None
         chunks: list[str] = []
         self._collecting[sid] = chunks
+        self._cut_pending.discard(sid)
+        self._noticed.discard(sid)
+        self._refused.discard(sid)
+        self._declined.discard(sid)
+        ids: list[str | None] = []
+        self._chunk_ids[sid] = ids
         self._decided[sid] = {}
         self._cancel_requested.discard(sid)  # a new turn
         turn = asyncio.ensure_future(conn.prompt(
@@ -402,12 +484,39 @@ class AcpStdioBackend:
                 log.warning("Turn for %s was abandoned; its agent session will not be reused",
                             conversation)
             self._collecting.pop(sid, None)
+            self._cut_pending.discard(sid)
+            noticed = sid in self._noticed
+            refused = sid in self._refused
+            declined = sid in self._declined
+            self._noticed.discard(sid)
+            self._refused.discard(sid)
+            self._declined.discard(sid)
+            ids = self._chunk_ids.pop(sid, ids)
             self._decided.pop(sid, None)
         if resp.stop_reason == "cancelled":
             return None
+        if resp.stop_reason == "refusal":
+            # stopped by a safeguard, not retried: whatever was streamed is
+            # what it objected to
+            log.info("Turn for %s was refused; sending the declined reply", conversation)
+            return AGENT_DECLINED_REPLY
+        if refused and len(ids) == len(chunks) and any(ids):
+            # a notice came, so a response may have been stopped and
+            # retried: only the last message
+            chunks = [c for c, i in zip(chunks, ids) if i == ids[-1]]
         reply = flatten_markdown("".join(chunks))
         if resp.stop_reason not in ("end_turn", None):
             log.info("Turn for %s ended with %s", conversation, resp.stop_reason)
+        if not reply.strip() and declined:
+            # a warning or error notice (a model refusal fallback) and nothing to send
+            log.info("Turn for %s produced only a refusal notice; sending the declined reply", conversation)
+            return AGENT_DECLINED_REPLY
+        if not reply.strip() and noticed:
+            # only an informational notice (a hook that blocked the turn, say),
+            # which is not sent: say so neutrally rather than leave the sender
+            # waiting, without claiming a refusal
+            log.info("Turn for %s produced only a notice; sending the no-answer reply", conversation)
+            return AGENT_NO_ANSWER_REPLY
         return reply or None
 
     # ── persistence (G3.5) ───────────────────────────────────────────────────
@@ -622,7 +731,8 @@ class AcpStdioBackend:
         elif self._ask_permission is not None and conversation is not None:
             ask = asyncio.ensure_future(self._ask_permission(PermissionRequest(
                 conversation=conversation, tool=tool, description=detail,
-                kind=_tool_kind(tool_call))))
+                kind=_tool_kind(tool_call), paths=_tool_paths(tool_call),
+                cwd=self._cwd_for(conversation))))
             self._asking.setdefault(session_id, set()).add(ask)
             try:
                 allowed = await ask
@@ -667,6 +777,47 @@ def _tool_kind(tool_call) -> str | None:
 
 def _tool_name(tool_call) -> str:
     return getattr(tool_call, "title", None) or getattr(tool_call, "name", None) or "a tool"
+
+
+# input fields that name a file or directory (claude-agent-acp's Read, Write,
+# Edit, NotebookEdit, Glob, Grep, LS; goose's tools), or a glob over them
+_PATH_KEYS = ("file_path", "notebook_path", "path", "pattern", "glob")
+# input fields whose effect no path describes: a request with one names no path
+_UNSCOPED_KEYS = ("command", "url", "cmd", "script")
+
+
+def _tool_paths(tool_call) -> tuple[str, ...]:
+    """The paths a tool call names: its ACP locations, then the path fields of
+    its raw input, as given (relative ones resolve against the session's cwd).
+    Empty when it names none, or its input is not a dict or holds a command
+    or URL (whose reach no path describes), or a path field isn't a string:
+    such a request can't be held to a directory. Never logged."""
+    paths: list[str] = []
+    for loc in getattr(tool_call, "locations", None) or ():
+        path = getattr(loc, "path", None)
+        if not isinstance(path, str):
+            return ()
+        paths.append(path)
+    raw = getattr(tool_call, "raw_input", None)
+    if raw is not None:
+        if not isinstance(raw, dict) or any(k in raw for k in _UNSCOPED_KEYS):
+            return ()
+        for key in _PATH_KEYS:
+            if key in raw:
+                if not isinstance(raw[key], str):
+                    return ()
+                paths.append(raw[key])
+    return tuple(dict.fromkeys(paths))
+
+
+def _is_notice_chunk(update) -> bool:
+    """An agent_message_chunk that is an SDK notice, not the agent's words.
+    hollerback advertises session.notices, so claude-agent-acp sends notices
+    as `notice` updates; an informational one rendered as text anyway carries
+    _meta.claudeCode.kind. Text is never matched: the model could write it."""
+    meta = getattr(update, "field_meta", None)
+    code = meta.get("claudeCode") if isinstance(meta, dict) else None
+    return isinstance(code, dict) and code.get("kind") == "informational"
 
 
 _FIRST_KEYS = ("command", "file_path", "path", "url", "pattern", "query")

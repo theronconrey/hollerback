@@ -156,7 +156,7 @@ def test_guest_cli_add_unresolvable_number_refused(tmp_path, monkeypatch):
 def test_guest_cli_add_by_aci_and_refusals(tmp_path):
     path = write_config(tmp_path)
     r = run(path, "add", GUEST, "--tools", "read,execute")
-    assert r.exit_code == 0 and "execute runs commands" in " ".join(r.output.split())  # warned
+    assert r.exit_code == 0 and "execute will still ask you every time" in " ".join(r.output.split())  # warned
     assert run(path, "add", OTHER, "--tools", "shell").exit_code == 1
     r = run(path, "add", OWNER.upper())
     assert r.exit_code == 1 and "owner" in r.output

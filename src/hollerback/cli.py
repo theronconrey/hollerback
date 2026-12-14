@@ -631,13 +631,15 @@ def _existing_guest(cfg: Config, store, who: str):
 
 
 def _warn_broad_kinds(tools) -> None:
-    broad = {"execute": "runs commands", "delete": "removes files",
-             "other": "covers every tool the agent can't classify, including all its MCP tools",
-             "think": "includes starting subagents"}
-    for kind, what in broad.items():
-        if kind in tools:
-            err_console.print(f"[yellow]Warning:[/yellow] {kind} {what}; anyone who can steer this "
-                              "guest's messages gets it without asking you.")
+    from .guests import UNASKED_KINDS
+    asking = [k for k in tools if k not in UNASKED_KINDS]
+    if asking:
+        err_console.print(
+            f"[yellow]Warning:[/yellow] {', '.join(asking)} will still ask you every time. Only "
+            f"{' and '.join(UNASKED_KINDS)} run without asking, and only for files inside "
+            "agent.shared_cwd (not under a dot-directory): an edit there could rewrite the "
+            "agent's own settings (.claude/, .mcp.json, CLAUDE.md) for everyone, and other kinds "
+            "(commands, web fetches, subagents, MCP tools) can't be held to a directory.")
 
 
 def _tools_or_exit(value: str):
@@ -677,8 +679,9 @@ def guests_list(ctx):
 
 @guests.command("add")
 @click.argument("who")
-@click.option("--tools", default="", help="Comma-separated tool kinds approved without asking, "
-              "e.g. read,search. Leave out to have every tool ask you.")
+@click.option("--tools", default="", help="Comma-separated tool kinds approved for them, e.g. "
+              "read,search. Only read and search run without asking (inside agent.shared_cwd); "
+              "other kinds still ask you. Leave out to have every tool ask you.")
 @click.pass_context
 def guests_add(ctx, who, tools):
     """Make WHO (a phone number or Signal ACI) a guest, or change their tools."""

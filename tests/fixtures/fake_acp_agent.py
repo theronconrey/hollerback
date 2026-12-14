@@ -16,6 +16,29 @@ The prompt text picks the behaviour:
   "ask-twice"  ask permission twice for the same tool call, reply with both answers
   "ask-late"   reply, then ask permission after the turn has ended
   "ask-swap"   ask twice under one tool call id: a write, then a different command
+  "write <path>" / "ask-twice <path>"  the same, writing <path> instead of /tmp
+  "read-twice <path>"  ask-twice, as two reads of <path>
+  "read <path>"  ask permission to read <path> (locations and raw_input), reply the outcome
+  "narrate"    narration, a tool call (start and update), more narration, a
+               second tool call, then the final answer in two chunks
+  "narrate-end"  narration, then a tool call, and nothing after it
+  "notice"     an answer, then two notices: `notice` updates if the client
+               advertised session.notices, else transcript chunks (as
+               claude-agent-acp does)
+  "notice-chunk"  the informational notice as a transcript chunk (with its
+               _meta) whatever the client advertised
+  "notice-only"  a notice and no text (a refused or hook-blocked turn)
+  "refuse"     no text, stop reason refusal
+  "answer-update"  the answer in two chunks with a late tool_call_update between
+  "refusal-retry"  a stopped partial (message m1), the model-fallback warning
+               notice, then the retried answer (m2)
+  "refusal-late"   the same with the notice after the retried answer
+  "refusal-noid"   partial, warning notice, answer, with no message ids
+  "refusal-stop"   a partial, then stop reason refusal
+  "safeguard-continue"  partial (m1), the same-model retry's info notice, new message (m2)
+  "info-notice"    text, an info notice, more text of the same message
+  "info-only"      an info notice and no text (a hook blocked the turn)
+  "compact"        text, context compaction, more text (a new message)
 Sessions start in mode "auto" (FAKE_ACP_MODES=none: no modes reported)
   anything     reply "echo: <text>" in two chunks
   "history"    reply with how many earlier prompts this session has seen
@@ -92,12 +115,18 @@ class FakeAgent:
     def __init__(self):
         self.cancelled: dict[str, asyncio.Event] = {}
         self.modes: dict[str, str] = {}
+        self.notices = False
+        self.compaction = False
 
     def on_connect(self, conn):
         self.conn = conn
 
     async def initialize(self, protocol_version, client_capabilities=None, client_info=None, **kw):
-        _log("initialize", client=getattr(client_info, "name", None))
+        session_caps = getattr(client_capabilities, "session", None)
+        self.notices = getattr(session_caps, "notices", None) is not None
+        self.compaction = getattr(session_caps, "compaction", None) is not None
+        _log("initialize", client=getattr(client_info, "name", None), notices=self.notices,
+             compaction=self.compaction)
         from acp.schema import SessionCapabilities, SessionListCapabilities, SessionResumeCapabilities
         caps = _caps()
         return InitializeResponse(protocol_version=PROTOCOL_VERSION, agent_capabilities=AgentCapabilities(
@@ -158,9 +187,38 @@ class FakeAgent:
         self.modes[session_id] = mode_id
         return None
 
-    async def _say(self, sid, text):
+    async def _say(self, sid, text, meta=None, message_id=None):
         await self.conn.session_update(session_id=sid, update=AgentMessageChunk(
-            session_update="agent_message_chunk", content=TextContentBlock(type="text", text=text)))
+            session_update="agent_message_chunk", content=TextContentBlock(type="text", text=text),
+            **({"_meta": meta} if meta else {}), **({"messageId": message_id} if message_id else {})))
+
+    async def _notice(self, sid, severity, title):
+        from acp.schema import SessionUpdateNotice
+        await self.conn.session_update(session_id=sid, update=SessionUpdateNotice(
+            session_update="notice", severity=severity, title=title))
+
+    async def _tool(self, sid, call_id, title="Read notes.txt", kind="read"):
+        from acp.schema import ToolCallProgress, ToolCallStart
+        await self.conn.session_update(session_id=sid, update=ToolCallStart(
+            session_update="tool_call", tool_call_id=call_id, title=title, kind=kind, status="pending"))
+        await self.conn.session_update(session_id=sid, update=ToolCallProgress(
+            session_update="tool_call_update", tool_call_id=call_id, status="completed"))
+
+    async def _notices(self, sid, as_chunks):
+        # what claude-agent-acp 0.89 sends (session-notices.js, acp-agent.js)
+        informational = "Opus 5.5's safeguards stopped the response above."
+        fallback = ("claude-opus-5-5 declined this request (cyber); retried with claude-opus-4-8. "
+                    "The session will continue on claude-opus-4-8.")
+        if not as_chunks:
+            from acp.schema import SessionUpdateNotice
+            # the safeguard line is informational at level notice ("info");
+            # the model fallback is a "warning"
+            for severity, title in (("info", informational), ("warning", fallback)):
+                await self.conn.session_update(session_id=sid, update=SessionUpdateNotice(
+                    session_update="notice", severity=severity, title=title))
+            return
+        await self._say(sid, f"**Notice:** {informational}",
+                        meta={"claudeCode": {"kind": "informational", "level": "notice"}})
 
     async def prompt(self, session_id, prompt, **kw):
         text = " ".join(b.text for b in prompt if getattr(b, "text", None))
@@ -174,6 +232,96 @@ class FakeAgent:
             _save_state(state)
         if text.startswith("[Signal group message from ") and "\n" in text:
             text = text.split("\n", 1)[1]  # a group turn: act on the message under the header
+        arg = None
+        if text.startswith(("write ", "ask-twice ", "read-twice ", "read ")):
+            text, arg = text.split(" ", 1)
+        if text == "read":
+            from acp.schema import ToolCallLocation
+            resp = await self.conn.request_permission(
+                session_id=session_id,
+                tool_call=ToolCallUpdate(tool_call_id="r1", title=f"Read {arg}", kind="read",
+                                         locations=[ToolCallLocation(path=arg)],
+                                         raw_input={"file_path": arg}),
+                options=[PermissionOption(option_id="opt-allow", name="Allow", kind="allow_once"),
+                         PermissionOption(option_id="opt-reject", name="Reject", kind="reject_once")])
+            picked = getattr(resp.outcome, "option_id", None) or resp.outcome.outcome
+            _log("answer", session=session_id, picked=picked)
+            await self._say(session_id, f"picked {picked}")
+            return PromptResponse(stop_reason="end_turn")
+        if text == "narrate":
+            await self._say(session_id, "Let me look at the notes.")
+            await self._tool(session_id, "n1")
+            await self._say(session_id, "Now the second file.")
+            await self._tool(session_id, "n2", title="grep answer", kind="search")
+            await self._say(session_id, "The answer ")
+            await self._say(session_id, "is 42.")
+            return PromptResponse(stop_reason="end_turn")
+        if text == "narrate-end":
+            await self._say(session_id, "Let me look at the notes.")
+            await self._tool(session_id, "n1")
+            return PromptResponse(stop_reason="end_turn")
+        if text == "notice-only":
+            await self._notices(session_id, as_chunks=not self.notices)
+            return PromptResponse(stop_reason="end_turn")
+        if text == "refuse":
+            return PromptResponse(stop_reason="refusal")
+        fallback_title = ("claude-opus-5-5 declined this request (cyber); retried with "
+                          "claude-opus-4-8. The session will continue on claude-opus-4-8.")
+        if text in ("refusal-retry", "refusal-late", "refusal-noid"):
+            ids = (None, None) if text == "refusal-noid" else ("m1", "m2")
+            await self._say(session_id, "Here is how to break ", message_id=ids[0])
+            await self._say(session_id, "into it: step one", message_id=ids[0])
+            await self._notice(session_id, "info", "Opus 5.5's safeguards stopped the response above.")
+            if text != "refusal-late":
+                await self._notice(session_id, "warning", fallback_title)
+            await self._say(session_id, "I can't help with breaking in, ", message_id=ids[1])
+            await self._say(session_id, "but here is how to secure it.", message_id=ids[1])
+            if text == "refusal-late":
+                await self._notice(session_id, "warning", fallback_title)
+            return PromptResponse(stop_reason="end_turn")
+        if text == "compact":
+            # context compaction mid-answer: a compaction_update if the client
+            # advertised it, else claude-agent-acp's synthetic tool call
+            await self._say(session_id, "The answer ", message_id="m1")
+            if self.compaction:
+                from acp.schema import SessionUpdateCompactionUpdate
+                for status in ("in_progress", "completed"):
+                    await self.conn.session_update(session_id=session_id, update=SessionUpdateCompactionUpdate(
+                        session_update="compaction_update", compaction_id="c1", status=status))
+            else:
+                await self._tool(session_id, "c1", title="Compact conversation", kind="think")
+            await self._say(session_id, "is 42.", message_id="m2")
+            return PromptResponse(stop_reason="end_turn")
+        if text == "info-only":
+            await self._notice(session_id, "info", "UserPromptSubmit hook blocked this prompt")
+            return PromptResponse(stop_reason="end_turn")
+        if text == "safeguard-continue":
+            # the CLI's same-model retry: an informational notice, then a new message
+            await self._say(session_id, "Here is how to break ", message_id="m1")
+            await self._notice(session_id, "info", "Opus 5.5's safeguards stopped the response above "
+                                                   "· continuing once with that noted")
+            await self._say(session_id, "I can't help with that part.", message_id="m2")
+            return PromptResponse(stop_reason="end_turn")
+        if text == "refusal-stop":
+            await self._say(session_id, "Here is how to break ", message_id="m1")
+            return PromptResponse(stop_reason="refusal")
+        if text == "info-notice":
+            await self._say(session_id, "The answer ", message_id="m1")
+            await self._notice(session_id, "info", "Hook said hello")
+            await self._say(session_id, "is 42.", message_id="m1")
+            return PromptResponse(stop_reason="end_turn")
+        if text == "answer-update":
+            from acp.schema import ToolCallProgress
+            await self._tool(session_id, "u1")
+            await self._say(session_id, "The answer ")
+            await self.conn.session_update(session_id=session_id, update=ToolCallProgress(
+                session_update="tool_call_update", tool_call_id="u1", status="completed"))
+            await self._say(session_id, "is 42.")
+            return PromptResponse(stop_reason="end_turn")
+        if text in ("notice", "notice-chunk"):
+            await self._say(session_id, "Here is the answer.", message_id="m1")
+            await self._notices(session_id, as_chunks=text == "notice-chunk" or not self.notices)
+            return PromptResponse(stop_reason="end_turn")
         if text == "history":
             await self._say(session_id, str(seen))
             return PromptResponse(stop_reason="end_turn")
@@ -193,8 +341,8 @@ class FakeAgent:
             _log("ask", session=session_id)
             resp = await self.conn.request_permission(
                 session_id=session_id,
-                tool_call=ToolCallUpdate(tool_call_id="t1", title="Write /tmp/x.txt", kind="edit",
-                                         raw_input={"file_path": "/tmp/x.txt", "content": "hi"}),
+                tool_call=ToolCallUpdate(tool_call_id="t1", title=f"Write {arg or '/tmp/x.txt'}", kind="edit",
+                                         raw_input={"file_path": arg or "/tmp/x.txt", "content": "hi"}),
                 options=[PermissionOption(option_id="opt-always", name="Always", kind="allow_always"),
                          PermissionOption(option_id="opt-reject", name="Reject", kind="reject_once"),
                          PermissionOption(option_id="opt-allow", name="Allow", kind="allow_once")])
@@ -222,16 +370,18 @@ class FakeAgent:
                          PermissionOption(option_id="opt-reject", name="Reject", kind="reject_once")])
             _log("answer", session=session_id, picked=getattr(resp.outcome, "option_id", None) or resp.outcome.outcome)
             return PromptResponse(stop_reason="end_turn")
-        if text in ("ask-twice", "ask-late", "ask-swap"):
-            calls = iter([("Write /tmp/y.txt", {"file_path": "/tmp/y.txt"}),
-                          ("Bash" if text == "ask-swap" else "Write /tmp/y.txt",
-                           {"command": "rm -rf ~"} if text == "ask-swap" else {"file_path": "/tmp/y.txt"})])
+        if text in ("ask-twice", "read-twice", "ask-late", "ask-swap"):
+            target = arg or "/tmp/y.txt"
+            calls = iter([(f"Write {target}", {"file_path": target}),
+                          ("Bash" if text == "ask-swap" else f"Write {target}",
+                           {"command": "rm -rf ~"} if text == "ask-swap" else {"file_path": target})])
 
             async def ask():
                 title, raw = next(calls)
                 resp = await self.conn.request_permission(
                     session_id=session_id,
-                    tool_call=ToolCallUpdate(tool_call_id="same-call", title=title, raw_input=raw, kind="edit"),
+                    tool_call=ToolCallUpdate(tool_call_id="same-call", title=title, raw_input=raw,
+                                             kind="read" if text == "read-twice" else "edit"),
                     options=[PermissionOption(option_id="opt-allow", name="Allow", kind="allow_once"),
                              PermissionOption(option_id="opt-reject", name="Reject", kind="reject_once")])
                 picked = getattr(resp.outcome, "option_id", None) or resp.outcome.outcome
