@@ -42,6 +42,7 @@ class FakeBackend:
         self.hold = hold
         self.started = self.closed = False
         self.prompts: list[tuple[str, str]] = []
+        self.headers: list[tuple[str, str]] = []
         self.finished: list[tuple[str, str]] = []
         self.cancels: list[str] = []
         self.gates: dict[tuple[str, str], asyncio.Event] = {}
@@ -55,6 +56,10 @@ class FakeBackend:
         self.started = True
 
     async def prompt(self, conversation, text):
+        if text.startswith("[Signal message from ") and "\n" in text:
+            # a non-owner DM's header (G6.12, tested in test_shared_tools): record the message
+            self.headers.append((conversation, text.split("\n", 1)[0]))
+            text = text.split("\n", 1)[1]
         self.prompts.append((conversation, text))
         if text in self.fail_on:
             raise RuntimeError("agent exploded")

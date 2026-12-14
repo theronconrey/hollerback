@@ -130,10 +130,20 @@ interactive sessions only. Decisions: `docs/roadmap/decisions/channel-spike.md`.
   agent) unless `agent.unprompted_others: true` (warned at load). Mode and cwd are
   per session at new/resume/load (`_mode_for`, `_cwd_for` in `acp_stdio.py`),
   re-asserted to the session's own mode.
+- Tools for others (G6.12): every non-owner session gets `_session_meta`
+  (`_meta.claudeCode.options`: `tools` = `SHARED_TOOLS`, `disallowedTools` =
+  `SHARED_DISALLOWED_TOOLS` (Agent/Task, SendMessage, TaskOutput/TaskStop,
+  Monitor, Workflow, Cron*, ScheduleWakeup, RemoteTrigger, worktrees), `env`
+  and `settings.env` (flag tier, above settings files) disabling background
+  Bash and cron) at new, resume and load; the owner's DM gets none. Non-owner
+  DMs go to the agent behind `dm_prompt` (never starting with "/": no slash
+  commands such as /list-agents); the owner's DM is unprefixed. A reopen that can't carry it (`REOPEN_RESTRICTS_TOOLS`) starts
+  fresh. goose: no-op.
 - Sessions persist per (gateway account, agent command, cwd) in
   `agent.sessions_file`, so the owner's DM and the shared sessions have
-  different keys (prune at start keeps both); resumed with session/resume or
-  session/load.
+  different keys (prune at start keeps both); the shared key ends with
+  `SHARED_SESSIONS_VERSION`, so 0.5.5-era shared sessions aren't resumed;
+  resumed with session/resume or session/load.
 - Discovery only uses a same-user `goose serve` that itself holds the
   listening socket; secrets are never logged (websockets' DEBUG handshake
   log is clamped).

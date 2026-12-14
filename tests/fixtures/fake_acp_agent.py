@@ -42,7 +42,8 @@ The prompt text picks the behaviour:
 Sessions start in mode "auto" (FAKE_ACP_MODES=none: no modes reported)
   anything     reply "echo: <text>" in two chunks
   "history"    reply with how many earlier prompts this session has seen
-Every request is appended to the file named by FAKE_ACP_LOG, if set.
+Every request is appended to the file named by FAKE_ACP_LOG, if set
+(session/new, load and resume with their _meta as "meta").
 With FAKE_ACP_STATE set, sessions persist in that JSON file across processes
 and the agent supports session/load, session/resume and session/list
 (FAKE_ACP_CAPS, comma-separated, narrows that: load, resume, list).
@@ -78,6 +79,12 @@ def _log(event, **kw):
     if path:
         with open(path, "a") as f:
             f.write(json.dumps({"event": event, "pid": os.getpid(), **kw}) + "\n")
+
+
+def _meta(kw):
+    # the request's _meta arrives as extra keyword arguments (the SDK spreads it)
+    known = {"mcp_servers", "additional_directories", "system_prompt", "config_options"}
+    return {k: v for k, v in kw.items() if k not in known} or None
 
 
 def _mode_names():
@@ -137,7 +144,7 @@ class FakeAgent:
 
     async def new_session(self, cwd, **kw):
         sid = f"session-{next(_ids)}" if not _state_path() else f"session-{uuid.uuid4().hex[:8]}"
-        _log("new_session", session=sid, cwd=cwd)
+        _log("new_session", session=sid, cwd=cwd, meta=_meta(kw))
         if _state_path():
             state = _load_state()
             state[sid] = {"cwd": cwd, "prompts": 0}
@@ -157,7 +164,7 @@ class FakeAgent:
     async def load_session(self, cwd, session_id, **kw):
         from acp import RequestError
         from acp.schema import LoadSessionResponse
-        _log("load_session", session=session_id, cwd=cwd)
+        _log("load_session", session=session_id, cwd=cwd, meta=_meta(kw))
         if session_id not in _load_state():
             raise RequestError.resource_not_found(session_id)
         # a real agent replays the conversation as session/update notifications
@@ -167,7 +174,7 @@ class FakeAgent:
     async def resume_session(self, session_id, cwd, **kw):
         from acp import RequestError
         from acp.schema import ResumeSessionResponse
-        _log("resume_session", session=session_id, cwd=cwd)
+        _log("resume_session", session=session_id, cwd=cwd, meta=_meta(kw))
         if os.environ.get("FAKE_ACP_RESUME") == "error":
             raise RequestError.internal_error({"detail": "temporarily unavailable"})
         if session_id not in _load_state():
@@ -230,8 +237,8 @@ class FakeAgent:
             seen = entry["prompts"]
             entry["prompts"] = seen + 1
             _save_state(state)
-        if text.startswith("[Signal group message from ") and "\n" in text:
-            text = text.split("\n", 1)[1]  # a group turn: act on the message under the header
+        if text.startswith(("[Signal group message from ", "[Signal message from ")) and "\n" in text:
+            text = text.split("\n", 1)[1]  # a group or contact turn: act on the message under the header
         arg = None
         if text.startswith(("write ", "ask-twice ", "read-twice ", "read ")):
             text, arg = text.split(" ", 1)

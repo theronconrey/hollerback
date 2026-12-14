@@ -293,7 +293,8 @@ async def test_shared_cwd_for_everyone_but_owner_dm(env):
         assert cwd == {owner_sid: str(env.cwd), contact_sid: str(env.shared), group_sid: str(env.shared)}
         keys = json.loads(env.store._path.read_text())["agents"]
         owner_key = json.dumps(["+10000000000", [sys.executable, FAKE], str(env.cwd)])
-        shared_key = json.dumps(["+10000000000", [sys.executable, FAKE], str(env.shared)])
+        # G6.12: the shared key carries a version marker
+        shared_key = json.dumps(["+10000000000", [sys.executable, FAKE], str(env.shared), "tools:shared-1"])
         assert owner_key != shared_key
         assert keys == {owner_key: {OWNER: owner_sid}, shared_key: {CONTACT: contact_sid, GROUP: group_sid}}
     finally:
@@ -309,6 +310,11 @@ async def test_shared_cwd_keys_survive_prune_and_old_owner_session_resumes(env):
     owner_sid = await turn(old, OWNER, "session")
     old_group_sid = await turn(old, GROUP, "session")
     await old.close()
+    # as 0.5.3 stored them: everything under the agent.cwd key
+    data = json.loads(env.store._path.read_text())
+    data["agents"] = {json.dumps(["+10000000000", [sys.executable, FAKE], str(env.cwd)]):
+                      {OWNER: owner_sid, GROUP: old_group_sid}}
+    env.store._path.write_text(json.dumps(data))
 
     b = env.backend()
     await b.start()
