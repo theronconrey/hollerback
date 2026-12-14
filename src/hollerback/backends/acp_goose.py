@@ -62,6 +62,13 @@ class AcpGooseBackend(AcpStdioBackend):
         self._tls_cert_configured = tls_cert is not None
         self._tls_cert = Path(tls_cert).expanduser() if tls_cert else GOOSE_TLS_CERT
 
+    def _session_meta(self, conversation: str) -> dict:
+        """Nothing (G6.12): the restricted tool set is claude-agent-acp's
+        _meta.claudeCode.options, which goose serve ignores, and goose has no
+        Task/Agent, SendMessage or cron tools of Claude Code's to take away.
+        Its shared sessions still resume, under the versioned shared key."""
+        return {}
+
     def _label(self) -> str:
         return f"goose serve at {self._target_url or self._url}"
 

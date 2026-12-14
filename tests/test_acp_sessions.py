@@ -149,7 +149,7 @@ async def test_acp_session_prune_missing(env):
         new = await turn(b, "aci-1", "session")
         assert new != old
         assert env.events("resume_session") == []  # pruned via session/list, not tried
-        assert env.store.get(b._agent_key, "aci-1") == new
+        assert env.store.get(b._key_for("aci-1"), "aci-1") == new
     finally:
         await b.close()
 
@@ -167,7 +167,7 @@ async def test_acp_session_prune_missing_without_list(env, monkeypatch):
     try:
         new = await turn(b, "aci-1", "session")
         assert new != old and len(env.events("resume_session")) == 1
-        assert env.store.get(b._agent_key, "aci-1") == new
+        assert env.store.get(b._key_for("aci-1"), "aci-1") == new
     finally:
         await b.close()
 
@@ -224,7 +224,7 @@ async def test_acp_session_resume_after_restart_mode_failure_starts_new(env, mon
         new = await turn(b, "aci-1", "session")
         assert new != old
         assert old not in {e.get("session") for e in env.events("prompt")[1:]}
-        assert env.store.get(b._agent_key, "aci-1") == new
+        assert env.store.get(b._key_for("aci-1"), "aci-1") == new
     finally:
         await b.close()
 
@@ -241,7 +241,7 @@ async def test_acp_session_resume_after_restart_transient_error_keeps_session(en
         for _ in range(REOPEN_ATTEMPTS - 1):
             with pytest.raises(RuntimeError, match="could not reopen"):
                 await turn(b, "aci-1", "session")
-            assert env.store.get(b._agent_key, "aci-1") == old
+            assert env.store.get(b._key_for("aci-1"), "aci-1") == old
         assert await turn(b, "aci-1", "session") != old  # gave up: a new session
     finally:
         await b.close()

@@ -51,6 +51,26 @@ KEEP_AGENT_MODE = "agent"
 # informational ones (hook feedback, the same-model "safeguards stopped the
 # response above" retry at level notice) are "info"
 REFUSAL_SEVERITIES = ("warning", "error")
+# G6.12: every session but the owner's DM (contacts' DMs, groups, guests'
+# turns) gets these tools only. claude-agent-acp reads
+# _meta.claudeCode.options of session/new, resume and load and passes them to
+# the Claude Agent SDK: `tools` is the set of built-in tools the session has,
+# so Agent/Task (subagents, background agents), SendMessage, TaskOutput,
+# TaskStop, Monitor, Workflow, Cron*, ScheduleWakeup, RemoteTrigger and the
+# worktree tools are not there; `disallowedTools` names them again in case a
+# tool is added outside the base set; the env switches off Bash's
+# run_in_background and the cron scheduler in that session's CLI.
+SHARED_TOOLS = ("Read", "Glob", "Grep", "Write", "Edit", "NotebookEdit", "Bash",
+                "WebFetch", "WebSearch", "TodoWrite")
+SHARED_DISALLOWED_TOOLS = ("Agent", "Task", "SendMessage", "TaskOutput", "TaskStop", "Monitor",
+                           "Workflow", "CronCreate", "CronDelete", "CronList", "ScheduleWakeup",
+                           "RemoteTrigger", "EnterWorktree", "ExitWorktree")
+SHARED_ENV = {"CLAUDE_CODE_DISABLE_BACKGROUND_TASKS": "1", "CLAUDE_CODE_DISABLE_CRON": "1"}
+# appended to the store key of the shared sessions: those stored by 0.5.5 or
+# earlier were made with every tool (and may hold a background agent), so
+# they are not resumed (and are pruned at start). The owner's DM key is
+# unchanged.
+SHARED_SESSIONS_VERSION = "tools:shared-1"
 REOPEN_TIMEOUT = 60.0  # seconds for session/list pages and session/resume or load
 REOPEN_ATTEMPTS = 3  # transient reopen failures in a row before a new session is used
 MAX_LIST_PAGES = 50
@@ -189,7 +209,7 @@ class AcpStdioBackend:
         # host from sharing a sender's session
         self._namespace = namespace
         self._agent_key = self._key(self._cwd)  # the owner's DM
-        self._shared_key = self._key(self._shared_cwd)  # everyone else
+        self._shared_key = self._key(self._shared_cwd, SHARED_SESSIONS_VERSION)  # everyone else
         self._can_load = self._can_resume = self._can_list = False
         self._listed_cache: dict[str, set[str]] = {}  # cwd -> the agent's session ids there
         self._wanted_mode: dict[str, str] = {}  # session id -> the mode it must stay in
@@ -222,6 +242,12 @@ class AcpStdioBackend:
         self._lock = asyncio.Lock()  # (re)starting the process
 
     DEFAULT_MODE = DEFAULT_PERMISSION_MODE
+    # whether session/resume and session/load carry _session_meta, as
+    # session/new does. claude-agent-acp rebuilds a reopened session from the
+    # request's _meta (createSession, also for a live session whose _meta
+    # changed), so they do. When False, a stored shared session is not
+    # reopened: a new one is started with the restricted tools.
+    REOPEN_RESTRICTS_TOOLS = True
 
     @property
     def shared_cwd(self) -> str | None:
@@ -229,8 +255,20 @@ class AcpStdioBackend:
         None when there is no separate one (everyone shares agent.cwd)."""
         return self._shared_cwd if self._separate_cwd else None
 
-    def _key(self, cwd: str) -> str:
-        return json.dumps([self._namespace, self._command, cwd])
+    def _key(self, cwd: str, *marker: str) -> str:
+        return json.dumps([self._namespace, self._command, cwd, *marker])
+
+    def _session_meta(self, conversation: str) -> dict:
+        """The _meta of session/new, resume and load for the conversation: the
+        owner's DM gets none (all the agent's tools); every other conversation
+        gets the restricted tool set (G6.12)."""
+        if self._is_owner_dm(conversation):
+            return {}
+        return {"claudeCode": {"options": {
+            "tools": list(SHARED_TOOLS),
+            "disallowedTools": list(SHARED_DISALLOWED_TOOLS),
+            "env": dict(SHARED_ENV),
+        }}}
 
     def _is_owner_dm(self, conversation: str) -> bool:
         # a DM's conversation is the sender's ACI; a group's is "group:<id>"
@@ -425,7 +463,7 @@ class AcpStdioBackend:
                     cwd = self._cwd_for(conversation)
                     if cwd == self._shared_cwd:
                         await asyncio.to_thread(self._make_shared_cwd)  # re-checked per new session
-                    resp = await conn.new_session(cwd=cwd)
+                    resp = await conn.new_session(cwd=cwd, **self._session_meta(conversation))
                     await self._set_mode(conn, resp, conversation)
                     sid = resp.session_id
                     await self._remember(conversation, sid)
@@ -572,6 +610,12 @@ class AcpStdioBackend:
             log.info("Agent can't resume sessions; starting a new one for %s", conversation)
             await self._forget(conversation, stored)
             return None
+        meta = self._session_meta(conversation)
+        if meta and not self.REOPEN_RESTRICTS_TOOLS:
+            log.info("Reopening session %s can't carry the restricted tools; starting a new one for %s",
+                     stored, conversation)
+            await self._forget(conversation, stored)
+            return None
         cwd = self._cwd_for(conversation)
         if cwd == self._shared_cwd:
             # checked again before every reopen; a failure fails this turn and
@@ -583,9 +627,9 @@ class AcpStdioBackend:
                 await self._forget(conversation, stored)
                 return None
             if self._can_resume:
-                call = conn.resume_session(session_id=stored, cwd=cwd)
+                call = conn.resume_session(session_id=stored, cwd=cwd, **meta)
             else:
-                call = conn.load_session(cwd=cwd, session_id=stored)
+                call = conn.load_session(cwd=cwd, session_id=stored, **meta)
             resp = await asyncio.wait_for(call, REOPEN_TIMEOUT)
         except CONNECTION_ERRORS:
             raise
