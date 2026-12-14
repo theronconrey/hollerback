@@ -8,7 +8,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from hollerback.backends import AGENT_DECLINED_REPLY
+from hollerback.backends import AGENT_DECLINED_REPLY, AGENT_NO_ANSWER_REPLY
 from hollerback.backends.acp_stdio import AcpStdioBackend, _is_notice_chunk
 from test_guest_tools import CONTACT, GID, OWNER, build, gmsg, until
 
@@ -103,6 +103,17 @@ async def test_final_reply_safeguard_continue_drops_stopped_message(backend):
     # the CLI's same-model retry is an info notice; the new message replaces the stopped one
     assert await asyncio.wait_for(backend.prompt("aci-1", "safeguard-continue"), 30) == \
         "I can't help with that part."
+
+
+async def test_final_reply_compaction_does_not_cut(backend, agent_log):
+    # review F7: compaction is advertised, so it isn't a synthetic tool call
+    assert await asyncio.wait_for(backend.prompt("aci-1", "compact"), 30) == "The answer is 42."
+    assert agent_log("initialize")[0]["compaction"] is True
+
+
+async def test_final_reply_info_notice_only_sends_neutral_reply(backend):
+    # review F8: an informational notice alone is not a refusal
+    assert await asyncio.wait_for(backend.prompt("aci-1", "info-only"), 30) == AGENT_NO_ANSWER_REPLY
 
 
 async def test_final_reply_refusal_stop_never_sends_partial(backend):

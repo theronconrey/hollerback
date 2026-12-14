@@ -37,6 +37,8 @@ The prompt text picks the behaviour:
   "refusal-stop"   a partial, then stop reason refusal
   "safeguard-continue"  partial (m1), the same-model retry's info notice, new message (m2)
   "info-notice"    text, an info notice, more text of the same message
+  "info-only"      an info notice and no text (a hook blocked the turn)
+  "compact"        text, context compaction, more text (a new message)
 Sessions start in mode "auto" (FAKE_ACP_MODES=none: no modes reported)
   anything     reply "echo: <text>" in two chunks
   "history"    reply with how many earlier prompts this session has seen
@@ -114,6 +116,7 @@ class FakeAgent:
         self.cancelled: dict[str, asyncio.Event] = {}
         self.modes: dict[str, str] = {}
         self.notices = False
+        self.compaction = False
 
     def on_connect(self, conn):
         self.conn = conn
@@ -121,7 +124,9 @@ class FakeAgent:
     async def initialize(self, protocol_version, client_capabilities=None, client_info=None, **kw):
         session_caps = getattr(client_capabilities, "session", None)
         self.notices = getattr(session_caps, "notices", None) is not None
-        _log("initialize", client=getattr(client_info, "name", None), notices=self.notices)
+        self.compaction = getattr(session_caps, "compaction", None) is not None
+        _log("initialize", client=getattr(client_info, "name", None), notices=self.notices,
+             compaction=self.compaction)
         from acp.schema import SessionCapabilities, SessionListCapabilities, SessionResumeCapabilities
         caps = _caps()
         return InitializeResponse(protocol_version=PROTOCOL_VERSION, agent_capabilities=AgentCapabilities(
@@ -273,6 +278,22 @@ class FakeAgent:
             await self._say(session_id, "but here is how to secure it.", message_id=ids[1])
             if text == "refusal-late":
                 await self._notice(session_id, "warning", fallback_title)
+            return PromptResponse(stop_reason="end_turn")
+        if text == "compact":
+            # context compaction mid-answer: a compaction_update if the client
+            # advertised it, else claude-agent-acp's synthetic tool call
+            await self._say(session_id, "The answer ", message_id="m1")
+            if self.compaction:
+                from acp.schema import SessionUpdateCompactionUpdate
+                for status in ("in_progress", "completed"):
+                    await self.conn.session_update(session_id=session_id, update=SessionUpdateCompactionUpdate(
+                        session_update="compaction_update", compaction_id="c1", status=status))
+            else:
+                await self._tool(session_id, "c1", title="Compact conversation", kind="think")
+            await self._say(session_id, "is 42.", message_id="m2")
+            return PromptResponse(stop_reason="end_turn")
+        if text == "info-only":
+            await self._notice(session_id, "info", "UserPromptSubmit hook blocked this prompt")
             return PromptResponse(stop_reason="end_turn")
         if text == "safeguard-continue":
             # the CLI's same-model retry: an informational notice, then a new message

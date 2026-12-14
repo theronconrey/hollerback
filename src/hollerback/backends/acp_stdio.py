@@ -26,6 +26,7 @@ from acp.schema import (
     AllowedOutcome,
     ClientCapabilities,
     ClientSessionCapabilities,
+    CompactionCapabilities,
     DeniedOutcome,
     Implementation,
     NoticeCapabilities,
@@ -36,7 +37,7 @@ from acp.schema import (
 from ..config import path_contains
 from ..session_map import SessionStore
 from ..signal_lint import flatten_markdown
-from . import AGENT_DECLINED_REPLY, ALLOW_UNCACHED, PermissionCallback, PermissionRequest
+from . import AGENT_DECLINED_REPLY, AGENT_NO_ANSWER_REPLY, ALLOW_UNCACHED, PermissionCallback, PermissionRequest
 
 log = logging.getLogger(__name__)
 
@@ -136,9 +137,15 @@ class _Client:
             # turn's last message is kept at the end (the notice may come
             # before or after the retried answer; a notice inside one message
             # cuts nothing). Without ids, a warning drops what was collected
-            # so far now; an info notice can't be told from hook feedback
+            # so far now; an info notice can't be told from hook feedback.
+            # The filter applies after ANY notice, info ones included: the
+            # same-model retry can't be told from hook feedback, and leaking
+            # a stopped partial is worse than trimming the rare answer that
+            # runs on into a second message after a notice (a max_tokens or
+            # Stop-hook continuation), which then loses its first part
             self._backend._refused.add(session_id)
             if severity in REFUSAL_SEVERITIES:
+                self._backend._declined.add(session_id)
                 if not any(ids):
                     chunks.clear()
                     ids.clear()
@@ -207,7 +214,8 @@ class AcpStdioBackend:
         self._cut_pending: set[str] = set()  # sessions whose next text starts a new message
         self._noticed: set[str] = set()  # sessions whose running turn had an SDK notice
         self._chunk_ids: dict[str, list[str | None]] = {}  # session id -> messageId of each chunk
-        self._refused: set[str] = set()  # sessions whose running turn had a refusal notice
+        self._refused: set[str] = set()  # sessions whose running turn had any notice: last message only
+        self._declined: set[str] = set()  # sessions whose running turn had a warning/error notice
         # sessions whose turn was abandoned while the agent may still be at
         # work: never reopened, so a late request can't land in a later turn
         self._abandoned: set[str] = set()
@@ -334,9 +342,13 @@ class AcpStdioBackend:
                 # no fs or terminal: the agent uses its own tools on its own machine.
                 # notices: claude-agent-acp then sends its advisories (model
                 # fallback, safeguard stops) as `notice` updates, which are
-                # logged and never sent, instead of text in the reply
+                # logged and never sent, instead of text in the reply.
+                # compaction: it reports context compaction as compaction_update
+                # (ignored) instead of a synthetic "Compact conversation"
+                # tool_call, which would cut the reply in two
                 client_capabilities=ClientCapabilities(
-                    session=ClientSessionCapabilities(notices=NoticeCapabilities())),
+                    session=ClientSessionCapabilities(notices=NoticeCapabilities(),
+                                                      compaction=CompactionCapabilities())),
                 client_info=Implementation(name="hollerback", version=_version())), 60)
         except BaseException:
             await stack.aclose()
@@ -439,6 +451,7 @@ class AcpStdioBackend:
         self._cut_pending.discard(sid)
         self._noticed.discard(sid)
         self._refused.discard(sid)
+        self._declined.discard(sid)
         ids: list[str | None] = []
         self._chunk_ids[sid] = ids
         self._decided[sid] = {}
@@ -474,8 +487,10 @@ class AcpStdioBackend:
             self._cut_pending.discard(sid)
             noticed = sid in self._noticed
             refused = sid in self._refused
+            declined = sid in self._declined
             self._noticed.discard(sid)
             self._refused.discard(sid)
+            self._declined.discard(sid)
             ids = self._chunk_ids.pop(sid, ids)
             self._decided.pop(sid, None)
         if resp.stop_reason == "cancelled":
@@ -492,11 +507,16 @@ class AcpStdioBackend:
         reply = flatten_markdown("".join(chunks))
         if resp.stop_reason not in ("end_turn", None):
             log.info("Turn for %s ended with %s", conversation, resp.stop_reason)
-        if not reply.strip() and noticed:
-            # refused or blocked: the only output was a notice, which is not
-            # sent; say so rather than leave the sender waiting
-            log.info("Turn for %s produced only a notice; sending the declined reply", conversation)
+        if not reply.strip() and declined:
+            # a warning or error notice (a model refusal fallback) and nothing to send
+            log.info("Turn for %s produced only a refusal notice; sending the declined reply", conversation)
             return AGENT_DECLINED_REPLY
+        if not reply.strip() and noticed:
+            # only an informational notice (a hook that blocked the turn, say),
+            # which is not sent: say so neutrally rather than leave the sender
+            # waiting, without claiming a refusal
+            log.info("Turn for %s produced only a notice; sending the no-answer reply", conversation)
+            return AGENT_NO_ANSWER_REPLY
         return reply or None
 
     # ── persistence (G3.5) ───────────────────────────────────────────────────

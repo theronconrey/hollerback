@@ -27,9 +27,13 @@ class PermissionRequest:
     cwd: str | None = None  # the session's working directory: where relative paths resolve
 
 
-# the reply to a turn whose only output was an SDK notice (a refusal, a hook
-# that blocked it): the notice itself is never sent
+# the reply to a refused turn (stop reason refusal, or a warning/error notice
+# such as a model refusal fallback, and nothing else to send); notices are
+# never sent themselves
 AGENT_DECLINED_REPLY = "Sorry, I can't help with that one."
+# the reply to a turn whose only output was an informational notice (a hook
+# that blocked it, say): not a refusal
+AGENT_NO_ANSWER_REPLY = "Sorry, I don't have an answer to send for that one."
 
 
 class _AllowUncached:
