@@ -35,6 +35,7 @@ The prompt text picks the behaviour:
   "refusal-late"   the same with the notice after the retried answer
   "refusal-noid"   partial, warning notice, answer, with no message ids
   "refusal-stop"   a partial, then stop reason refusal
+  "safeguard-continue"  partial (m1), the same-model retry's info notice, new message (m2)
   "info-notice"    text, an info notice, more text of the same message
 Sessions start in mode "auto" (FAKE_ACP_MODES=none: no modes reported)
   anything     reply "echo: <text>" in two chunks
@@ -272,6 +273,13 @@ class FakeAgent:
             await self._say(session_id, "but here is how to secure it.", message_id=ids[1])
             if text == "refusal-late":
                 await self._notice(session_id, "warning", fallback_title)
+            return PromptResponse(stop_reason="end_turn")
+        if text == "safeguard-continue":
+            # the CLI's same-model retry: an informational notice, then a new message
+            await self._say(session_id, "Here is how to break ", message_id="m1")
+            await self._notice(session_id, "info", "Opus 5.5's safeguards stopped the response above "
+                                                   "· continuing once with that noted")
+            await self._say(session_id, "I can't help with that part.", message_id="m2")
             return PromptResponse(stop_reason="end_turn")
         if text == "refusal-stop":
             await self._say(session_id, "Here is how to break ", message_id="m1")

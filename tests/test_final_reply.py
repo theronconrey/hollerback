@@ -99,6 +99,12 @@ async def test_final_reply_refusal_notice_discards_stopped_partial(backend, prom
     assert reply == "I can't help with breaking in, but here is how to secure it."
 
 
+async def test_final_reply_safeguard_continue_drops_stopped_message(backend):
+    # the CLI's same-model retry is an info notice; the new message replaces the stopped one
+    assert await asyncio.wait_for(backend.prompt("aci-1", "safeguard-continue"), 30) == \
+        "I can't help with that part."
+
+
 async def test_final_reply_refusal_stop_never_sends_partial(backend):
     assert await asyncio.wait_for(backend.prompt("aci-1", "refusal-stop"), 30) == AGENT_DECLINED_REPLY
 

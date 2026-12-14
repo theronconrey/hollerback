@@ -45,9 +45,10 @@ log = logging.getLogger(__name__)
 # "agent" keeps whatever mode the agent chose, unchecked.
 DEFAULT_PERMISSION_MODE = "default"
 KEEP_AGENT_MODE = "agent"
-# notice severities that mean a response was stopped: claude-agent-acp sends
-# model_refusal_fallback as a "warning" notice; informational ones (hook
-# feedback, the safeguard's own "stopped" line at level notice) are "info"
+# notice severities that drop chunks without message ids at once:
+# claude-agent-acp sends model_refusal_fallback as a "warning" notice;
+# informational ones (hook feedback, the same-model "safeguards stopped the
+# response above" retry at level notice) are "info"
 REFUSAL_SEVERITIES = ("warning", "error")
 REOPEN_TIMEOUT = 60.0  # seconds for session/list pages and session/resume or load
 REOPEN_ATTEMPTS = 3  # transient reopen failures in a row before a new session is used
@@ -106,6 +107,7 @@ class _Client:
                 # an SDK notice rendered as text: not the agent's answer
                 log.info("Dropped an agent notice from the reply (session %s)", session_id)
                 self._backend._noticed.add(session_id)
+                self._backend._refused.add(session_id)  # as for a notice update (below)
                 return
             if session_id in cut:
                 # text after a tool call: a new message; the narration before
@@ -126,14 +128,17 @@ class _Client:
             self._backend._noticed.add(session_id)
             severity = getattr(update, "severity", None)
             log.info("Agent notice (%s): %s", severity, str(getattr(update, "title", ""))[:200])
+            # a notice may mean a response was stopped: claude-agent-acp's
+            # model_refusal_fallback (a "warning"), or the CLI's same-model
+            # retry ("<model>'s safeguards stopped the response above ·
+            # continuing once", informational at level notice, so "info").
+            # The stopped text must not be sent: with message ids, only the
+            # turn's last message is kept at the end (the notice may come
+            # before or after the retried answer; a notice inside one message
+            # cuts nothing). Without ids, a warning drops what was collected
+            # so far now; an info notice can't be told from hook feedback
+            self._backend._refused.add(session_id)
             if severity in REFUSAL_SEVERITIES:
-                # claude-agent-acp's model_refusal_fallback notice (always a
-                # warning): a response was stopped, and the text it stopped
-                # must not be sent. With message ids, only the turn's last
-                # message is kept at the end (the notice may come before or
-                # after the retried answer); without them, what was collected
-                # so far is dropped now
-                self._backend._refused.add(session_id)
                 if not any(ids):
                     chunks.clear()
                     ids.clear()
@@ -481,7 +486,8 @@ class AcpStdioBackend:
             log.info("Turn for %s was refused; sending the declined reply", conversation)
             return AGENT_DECLINED_REPLY
         if refused and len(ids) == len(chunks) and any(ids):
-            # a response was stopped and retried: only the last message
+            # a notice came, so a response may have been stopped and
+            # retried: only the last message
             chunks = [c for c, i in zip(chunks, ids) if i == ids[-1]]
         reply = flatten_markdown("".join(chunks))
         if resp.stop_reason not in ("end_turn", None):
