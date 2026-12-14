@@ -5,8 +5,9 @@ sends access.owner a Signal message with a short code; "yes <code>" or
 "no <code>" from the owner's ACI answers it. A bare "yes" or "no" answers it
 too while it is the only open request and was sent at least BARE_GRACE
 seconds ago; with more than one open, or one just sent, the owner is asked
-for the code instead (G6.6). Anyone else's reply is ordinary chat. No answer within the timeout counts as no; a turn cancelled while it
-waits gets no answer at all (the backend tells the agent "cancelled").
+for the code instead (G6.6). Anyone else's reply is ordinary chat. No
+answer within the timeout counts as no; a turn cancelled while it waits
+gets no answer at all (the backend tells the agent "cancelled").
 """
 
 from __future__ import annotations
