@@ -15,7 +15,7 @@ import contextlib
 import logging
 from pathlib import Path
 
-from .config import SIGNAL_CLI_REMOTE_WARNING, is_loopback_host
+from .config import SIGNAL_CLI_REMOTE_WARNING, is_loopback_host, path_contains
 from .dedup import MessageDeduplicator
 from .message_buffer import MessageBuffer
 from .pairing import (
@@ -136,6 +136,7 @@ class Gateway:
         self._signal_cli_port = signal_cli_port
 
         # optional: an agent answers trusted messages (M3); None leaves that to MCP clients
+        self._agent_backend = agent_backend
         self._router = AgentRouter(agent_backend, self._send_agent_reply, agent_busy,
                                    is_allowed=self._agent_sender_trusted) \
             if agent_backend is not None else None
@@ -631,8 +632,9 @@ class Gateway:
         """An agent's tool-use request. In a guest's turn, a tool whose kind is
         on that guest's approved list is allowed once without asking (the
         guest is re-checked now: still a guest, owner and guest still in the
-        group). Everything else is put to the owner on Signal, as before.
-        Never 'always' (decisions/guests.md)."""
+        group) if it names at least one path and every path is inside
+        agent.shared_cwd (G6.11). Everything else is put to the owner on
+        Signal, as before. Never 'always' (decisions/guests.md)."""
         import dataclasses
         conv = req.conversation
         sender = self._router.turn_sender(conv) if self._router is not None else None
@@ -646,7 +648,8 @@ class Gateway:
             except Exception as e:
                 log.error("Guest lookup failed, asking the owner: %s", e)
                 guest = None
-            if guest is not None and req.kind and req.kind in guest.tools:
+            if (guest is not None and req.kind and req.kind in guest.tools
+                    and await asyncio.to_thread(self._in_shared_cwd, req)):
                 log.info("Allowed %s tool once for guest %s in group %s (approved kind), without asking",
                          req.kind, sender, _quoted_name(self._group_names.get(gid)))
                 return ALLOW_UNCACHED  # a repeat of this call is checked again
@@ -657,6 +660,31 @@ class Gateway:
             return await self._broker.ask(dataclasses.replace(
                 req, requested_by=f"{sender[:8]}, who is no longer heard in this group"))
         return await self._broker.ask(req)
+
+    def _in_shared_cwd(self, req) -> bool:
+        """The request names at least one path and each one, made absolute
+        against the session's cwd and resolved (symlinks, ..), is
+        agent.shared_cwd or below it. False without a separate shared_cwd.
+        The paths are tool input: never logged."""
+        shared = getattr(self._agent_backend, "shared_cwd", None)
+        if not shared or not req.paths:
+            return False
+        import os
+        shared = os.path.realpath(shared)
+        for path in req.paths:
+            if not isinstance(path, str) or not path or "\0" in path:
+                return False
+            path = os.path.expanduser(path)
+            if not os.path.isabs(path):
+                if not req.cwd or not os.path.isabs(req.cwd):
+                    return False
+                path = os.path.join(req.cwd, path)
+            try:
+                if not path_contains(shared, os.path.realpath(path)):
+                    return False
+            except (OSError, ValueError):
+                return False
+        return True
 
     async def _send_agent_reply(self, conversation: str, text: str) -> None:
         if conversation.startswith(GROUP_PREFIX):

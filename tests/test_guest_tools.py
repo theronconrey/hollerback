@@ -76,19 +76,22 @@ def build(tmp_path, backend, tools="edit", trusted=()):
     return g, store
 
 
-def real_backend(tmp_path):
-    return AcpStdioBackend([sys.executable, FAKE], cwd=tmp_path, inherit_env=["FAKE_ACP_LOG"])
+def real_backend(tmp_path, shared=None):
+    # shared: agent.shared_cwd, where a guest's approved tools may run unasked (G6.11)
+    return AcpStdioBackend([sys.executable, FAKE], cwd=tmp_path, inherit_env=["FAKE_ACP_LOG"],
+                           shared_cwd=shared)
 
 
 # ── automatic allow ──────────────────────────────────────────────────────────
 
 async def test_guest_tool_auto_allowed_once_without_prompt(tmp_path, agent_log, caplog):
     import logging
-    g, _ = build(tmp_path, real_backend(tmp_path), tools="read,edit")
+    shared = tmp_path / "shared"
+    g, _ = build(tmp_path, real_backend(tmp_path, shared), tools="read,edit")
     await asyncio.wait_for(g._router.start(), 30)
     try:
         with caplog.at_level(logging.INFO, logger="hollerback.gateway"):
-            await g._handle(gmsg(GUEST, "write", 1))
+            await g._handle(gmsg(GUEST, f"write {shared / 'x.txt'}", 1))
             await until(lambda: agent_log("answer"))
         assert agent_log("answer")[0]["picked"] == "opt-allow"  # allow_once, never "always"
         g._signal.send.assert_not_called()  # no prompt to the owner
@@ -160,14 +163,16 @@ async def test_guest_tool_ask_missing_kind_or_contact_or_owner(tmp_path):
 
 async def test_guest_tool_ask_guest_removed_mid_turn(tmp_path):
     fake = FakeBackend(hold=True)
+    fake.shared_cwd = str(tmp_path)
     g, store = build(tmp_path, fake, tools="edit")
     asked = broker_spy(g)
     await running_turn(g, fake, GUEST)
     conv = GROUP_PREFIX + GID
-    assert await g._ask_permission(PermissionRequest(conv, "W", "", kind="edit")) is ALLOW_UNCACHED
+    inside = (str(tmp_path / "w.txt"),)
+    assert await g._ask_permission(PermissionRequest(conv, "W", "", kind="edit", paths=inside)) is ALLOW_UNCACHED
     assert asked == []
     store.remove(GUEST)
-    assert await g._ask_permission(PermissionRequest(conv, "W", "", kind="edit")) is False
+    assert await g._ask_permission(PermissionRequest(conv, "W", "", kind="edit", paths=inside)) is False
     [req] = asked
     assert "no longer heard" in req.requested_by
     for gate in fake.gates.values():
@@ -264,11 +269,12 @@ async def test_guest_tool_ask_after_turn_ended(tmp_path):
 async def test_guest_tool_auto_repeat_is_checked_again(tmp_path, agent_log, caplog):
     # F5: the backend doesn't reuse an automatic allow for a repeat of the call
     import logging
-    g, _ = build(tmp_path, real_backend(tmp_path), tools="edit")
+    shared = tmp_path / "shared"
+    g, _ = build(tmp_path, real_backend(tmp_path, shared), tools="edit")
     await asyncio.wait_for(g._router.start(), 30)
     try:
         with caplog.at_level(logging.INFO, logger="hollerback.gateway"):
-            await g._handle(gmsg(GUEST, "ask-twice", 1))
+            await g._handle(gmsg(GUEST, f"ask-twice {shared / 'y.txt'}", 1))
             await until(lambda: len(agent_log("answer")) == 2)
         assert [a["picked"] for a in agent_log("answer")] == ["opt-allow", "opt-allow"]
         assert sum("Allowed edit tool once for guest" in r.getMessage() for r in caplog.records) == 2

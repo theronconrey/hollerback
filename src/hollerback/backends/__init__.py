@@ -20,6 +20,11 @@ class PermissionRequest:
     description: str
     kind: str | None = None          # ACP ToolKind as the agent declared it (read, edit, ...)
     requested_by: str | None = None  # set by the gateway: who the turn is for, in a group
+    # the paths the tool call names (its locations, and path fields of its
+    # input) as the agent gave them, possibly relative; empty when it names
+    # none or has input (a shell command, say) no path can be held to
+    paths: tuple[str, ...] = ()
+    cwd: str | None = None  # the session's working directory: where relative paths resolve
 
 
 class _AllowUncached:

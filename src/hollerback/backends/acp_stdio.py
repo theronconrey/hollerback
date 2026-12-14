@@ -2,8 +2,9 @@
 
 One agent process serves every conversation; each conversation (the sender's
 ACI) gets its own ACP session, opened with session/new on its first message.
-A turn is one session/prompt; the agent_message_chunk text streamed during it
-is joined into one Signal reply. If the agent process exits, the running turns
+A turn is one session/prompt; its reply is the agent_message_chunk text
+streamed after its last tool call (narration before tool calls and SDK
+notices are not sent). If the agent process exits, the running turns
 fail and the next message starts a fresh process (sessions are not resumed
 until G3.5).
 """
@@ -15,6 +16,7 @@ import contextlib
 import json
 import logging
 import os
+import re
 import stat
 from types import SimpleNamespace
 from importlib.metadata import version as _pkg_version
@@ -24,8 +26,10 @@ from acp import PROTOCOL_VERSION, RequestError, spawn_agent_process
 from acp.schema import (
     AllowedOutcome,
     ClientCapabilities,
+    ClientSessionCapabilities,
     DeniedOutcome,
     Implementation,
+    NoticeCapabilities,
     RequestPermissionResponse,
     TextContentBlock,
 )
@@ -89,10 +93,32 @@ class _Client:
         chunks = self._backend._collecting.get(session_id)
         if chunks is None:
             return
+        cut = self._backend._cut_pending
         if kind == "agent_message_chunk":
             text = getattr(getattr(update, "content", None), "text", None)
-            if text:
-                chunks.append(text)
+            if not text:
+                return
+            if _is_notice_chunk(update):
+                # an SDK notice rendered as text: not the agent's answer
+                log.info("Dropped an agent notice from the reply (session %s)", session_id)
+                if chunks:
+                    cut.add(session_id)
+                return
+            if session_id in cut:
+                # text after a tool call (or notice): a new message; the
+                # narration before it is not part of the reply
+                cut.discard(session_id)
+                chunks.clear()
+            chunks.append(text)
+        elif kind in ("tool_call", "tool_call_update", "notice"):
+            # the boundary between messages. Applied when more text comes, so
+            # a turn that ends on a tool call (or a late tool_call_update)
+            # keeps its last text rather than sending nothing
+            if kind == "notice":
+                log.info("Agent notice (%s): %s", getattr(update, "severity", None),
+                         str(getattr(update, "title", ""))[:200])
+            if chunks:
+                cut.add(session_id)
 
     async def request_permission(self, session_id, tool_call, options, **kwargs):
         return await self._backend._answer_permission(session_id, tool_call, options)
@@ -154,12 +180,19 @@ class AcpStdioBackend:
         self._sessions: dict[str, str] = {}       # conversation -> session id
         self._conversation_of: dict[str, str] = {}  # session id -> conversation
         self._collecting: dict[str, list[str]] = {}  # session id -> chunks of the running turn
+        self._cut_pending: set[str] = set()  # sessions whose next text starts a new message
         # sessions whose turn was abandoned while the agent may still be at
         # work: never reopened, so a late request can't land in a later turn
         self._abandoned: set[str] = set()
         self._lock = asyncio.Lock()  # (re)starting the process
 
     DEFAULT_MODE = DEFAULT_PERMISSION_MODE
+
+    @property
+    def shared_cwd(self) -> str | None:
+        """agent.shared_cwd, where every conversation but the owner's DM runs;
+        None when there is no separate one (everyone shares agent.cwd)."""
+        return self._shared_cwd if self._separate_cwd else None
 
     def _key(self, cwd: str) -> str:
         return json.dumps([self._namespace, self._command, cwd])
@@ -271,8 +304,12 @@ class AcpStdioBackend:
             conn, proc, exited = await self._open(stack)
             init = await asyncio.wait_for(conn.initialize(
                 protocol_version=PROTOCOL_VERSION,
-                # no fs or terminal: the agent uses its own tools on its own machine
-                client_capabilities=ClientCapabilities(),
+                # no fs or terminal: the agent uses its own tools on its own machine.
+                # notices: claude-agent-acp then sends its advisories (model
+                # fallback, safeguard stops) as `notice` updates, which are
+                # logged and never sent, instead of text in the reply
+                client_capabilities=ClientCapabilities(
+                    session=ClientSessionCapabilities(notices=NoticeCapabilities())),
                 client_info=Implementation(name="hollerback", version=_version())), 60)
         except BaseException:
             await stack.aclose()
@@ -372,6 +409,7 @@ class AcpStdioBackend:
             return None
         chunks: list[str] = []
         self._collecting[sid] = chunks
+        self._cut_pending.discard(sid)
         self._decided[sid] = {}
         self._cancel_requested.discard(sid)  # a new turn
         turn = asyncio.ensure_future(conn.prompt(
@@ -402,6 +440,7 @@ class AcpStdioBackend:
                 log.warning("Turn for %s was abandoned; its agent session will not be reused",
                             conversation)
             self._collecting.pop(sid, None)
+            self._cut_pending.discard(sid)
             self._decided.pop(sid, None)
         if resp.stop_reason == "cancelled":
             return None
@@ -622,7 +661,8 @@ class AcpStdioBackend:
         elif self._ask_permission is not None and conversation is not None:
             ask = asyncio.ensure_future(self._ask_permission(PermissionRequest(
                 conversation=conversation, tool=tool, description=detail,
-                kind=_tool_kind(tool_call))))
+                kind=_tool_kind(tool_call), paths=_tool_paths(tool_call),
+                cwd=self._cwd_for(conversation))))
             self._asking.setdefault(session_id, set()).add(ask)
             try:
                 allowed = await ask
@@ -667,6 +707,52 @@ def _tool_kind(tool_call) -> str | None:
 
 def _tool_name(tool_call) -> str:
     return getattr(tool_call, "title", None) or getattr(tool_call, "name", None) or "a tool"
+
+
+# input fields that name a file or directory (claude-agent-acp's Read, Write,
+# Edit, NotebookEdit, Glob, Grep, LS; goose's tools), or a glob over them
+_PATH_KEYS = ("file_path", "notebook_path", "path", "pattern", "glob")
+# input fields whose effect no path describes: a request with one names no path
+_UNSCOPED_KEYS = ("command", "url", "cmd", "script")
+
+
+def _tool_paths(tool_call) -> tuple[str, ...]:
+    """The paths a tool call names: its ACP locations, then the path fields of
+    its raw input, as given (relative ones resolve against the session's cwd).
+    Empty when it names none, or its input is not a dict or holds a command
+    or URL (whose reach no path describes), or a path field isn't a string:
+    such a request can't be held to a directory. Never logged."""
+    paths: list[str] = []
+    for loc in getattr(tool_call, "locations", None) or ():
+        path = getattr(loc, "path", None)
+        if not isinstance(path, str):
+            return ()
+        paths.append(path)
+    raw = getattr(tool_call, "raw_input", None)
+    if raw is not None:
+        if not isinstance(raw, dict) or any(k in raw for k in _UNSCOPED_KEYS):
+            return ()
+        for key in _PATH_KEYS:
+            if key in raw:
+                if not isinstance(raw[key], str):
+                    return ()
+                paths.append(raw[key])
+    return tuple(dict.fromkeys(paths))
+
+
+# claude-agent-acp renders a notice as text when the client can't show notices:
+# informational ones carry _meta.claudeCode.kind, a model fallback only its label
+_FALLBACK_NOTICE = re.compile(r"\s*\*\*Model fallback:\*\* \S+ declined this request")
+
+
+def _is_notice_chunk(update) -> bool:
+    """An agent_message_chunk that is an SDK notice, not the agent's words."""
+    meta = getattr(update, "field_meta", None)
+    code = meta.get("claudeCode") if isinstance(meta, dict) else None
+    if isinstance(code, dict) and code.get("kind") == "informational":
+        return True
+    text = getattr(getattr(update, "content", None), "text", None)
+    return isinstance(text, str) and _FALLBACK_NOTICE.match(text) is not None
 
 
 _FIRST_KEYS = ("command", "file_path", "path", "url", "pattern", "query")
