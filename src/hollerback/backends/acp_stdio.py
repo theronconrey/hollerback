@@ -30,6 +30,7 @@ from acp.schema import (
     TextContentBlock,
 )
 
+from ..config import path_contains
 from ..session_map import SessionStore
 from ..signal_lint import flatten_markdown
 from . import ALLOW_UNCACHED, PermissionCallback, PermissionRequest
@@ -192,9 +193,11 @@ class AcpStdioBackend:
         path = Path(self._shared_cwd)
         if not path.is_absolute():
             raise SharedCwdError(f"agent.shared_cwd {path} must be an absolute path")
-        if os.path.abspath(path) == os.path.abspath(self._cwd):
+        if path_contains(str(path), self._cwd):
+            what = "is" if os.path.abspath(path) == os.path.abspath(self._cwd) else "contains"
             raise SharedCwdError(
-                f"agent.shared_cwd {path} is agent.cwd (the owner's directory); others' sessions need their own")
+                f"agent.shared_cwd {path} {what} agent.cwd (the owner's directory); "
+                "others' sessions need their own")
         path.parent.mkdir(parents=True, exist_ok=True)
         try:
             path.mkdir(mode=0o700)
@@ -212,8 +215,12 @@ class AcpStdioBackend:
             raise SharedCwdError(
                 f"agent.shared_cwd {path} is open to group or others (mode "
                 f"{stat.S_IMODE(st.st_mode):o}); run chmod 700 on it, or pick another directory")
-        if os.path.exists(self._cwd) and os.path.samefile(path, self._cwd):
-            raise SharedCwdError(f"agent.shared_cwd {path} is agent.cwd; others' sessions need their own")
+        # the same again on real paths: no symlink along either path may put
+        # agent.cwd inside shared_cwd
+        if os.path.exists(self._cwd) and (os.path.samefile(path, self._cwd)
+                                          or path_contains(os.path.realpath(path), os.path.realpath(self._cwd))):
+            raise SharedCwdError(
+                f"agent.shared_cwd {path} is or contains agent.cwd; others' sessions need their own")
 
     # ── lifecycle ────────────────────────────────────────────────────────────
 

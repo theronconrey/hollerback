@@ -405,6 +405,12 @@ def _log_file(value) -> Path | None:
 UNPROMPTED_MODES = ("auto", "acceptEdits", "bypassPermissions", "dontAsk", "smart_approve", "agent")
 
 
+def path_contains(outer: str, inner: str) -> bool:
+    """inner is outer or below it, comparing absolute normalised paths."""
+    outer, inner = os.path.abspath(outer), os.path.abspath(inner)
+    return os.path.commonpath([outer, inner]) == outer
+
+
 def _mode(ag: dict, key: str, backend: str) -> str | None:
     mode = ag.get(key)
     if backend == "acp-goose" and mode == "default":
@@ -464,10 +470,13 @@ def _agent(ag: dict) -> AgentConfig:
         # against its own directory, which is agent.cwd
         raise ValueError(f"agent.shared_cwd must be an absolute path (or start with ~), got {shared_cwd!r}")
     shared_path = os.path.abspath(os.path.expanduser(shared_cwd)) if shared_cwd else str(_STATE / "agent-shared")
-    if shared_path == os.path.abspath(os.path.expanduser(cwd or "~")):
+    owner_path = os.path.abspath(os.path.expanduser(cwd or "~"))
+    if path_contains(shared_path, owner_path):
+        what = "is" if shared_path == owner_path else "contains"
         raise ValueError(
-            f"agent.shared_cwd {shared_cwd or shared_path!r} is the owner's directory (agent.cwd, "
-            "or your home when agent.cwd is unset); others' sessions need a directory of their own")
+            f"agent.shared_cwd {shared_cwd or shared_path!r} {what} the owner's directory (agent.cwd, "
+            "or your home when agent.cwd is unset); others' sessions need a directory of their own, "
+            "outside it or inside it")
     timeout = ag.get("permission_timeout", 300)
     if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not 10 <= timeout <= 3600:
         raise ValueError(f"agent.permission_timeout must be 10-3600 seconds, got {timeout!r}")

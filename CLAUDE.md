@@ -121,7 +121,8 @@ interactive sessions only. Decisions: `docs/roadmap/decisions/channel-spike.md`.
   mode) and `agent.cwd`; every other conversation (contacts' DMs, `group:<id>`,
   guests' turns) gets `agent.permission_mode` and `agent.shared_cwd` (default
   `~/.local/state/hollerback/agent-shared`, made 0700; must be absolute and
-  not agent.cwd's path (home if unset), refused at load and in the backend; an
+  must not be or contain agent.cwd (home if unset; `path_contains`, also on
+  real paths), refused at load and in the backend, inside it is fine; an
   existing one that is a symlink, not a dir, not ours, mode beyond 0700 or
   agent.cwd is refused, never chmodded: `_make_shared_cwd`, at start and
   before each new or reopened shared session). Config refuses a mode for others that doesn't ask

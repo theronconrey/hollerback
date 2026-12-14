@@ -4,6 +4,7 @@ agent.unprompted_others, agent.shared_cwd)."""
 
 import asyncio
 import json
+import os
 import stat
 import sys
 from pathlib import Path
@@ -469,6 +470,63 @@ async def test_shared_cwd_checked_before_resume(env):
         assert env.events("resume_session") == []
         assert env.store.get(b._shared_key, GROUP) == group_sid  # kept, not forgotten
         assert await turn(b, OWNER, "session") == owner_sid  # the owner's DM still resumes
+    finally:
+        await b.close()
+
+
+def test_shared_cwd_containing_cwd_refused_at_load(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    work = {"cwd": "~/agent-work"}
+    for shared in ("~", "~/", str(tmp_path), "/", f"{tmp_path}/agent-work/.."):
+        with pytest.raises(ValueError, match="agent.shared_cwd .* contains the owner's directory"):
+            load_config(write_config(tmp_path, {**work, "shared_cwd": shared}))
+    # inside agent.cwd, or a sibling sharing a name prefix, is fine
+    for shared in ("~/agent-work/shared", "~/agent-work-shared", "~/other"):
+        assert load_config(write_config(tmp_path, {**work, "shared_cwd": shared})).agent.shared_cwd == \
+            Path(os.path.expanduser(shared))
+    # cwd unset: the default shared_cwd under home is allowed
+    assert load_config(write_config(tmp_path, {})).agent.cwd is None
+
+
+async def test_shared_cwd_containing_cwd_refused_in_backend(env):
+    from hollerback.backends.acp_stdio import SharedCwdError
+    env.cwd.mkdir()
+    env.cwd.parent.chmod(0o700)
+    b = AcpStdioBackend([sys.executable, FAKE], cwd=env.cwd, inherit_env=ENV, owner=OWNER,
+                        shared_cwd=env.cwd.parent, session_store=env.store)
+    try:
+        with pytest.raises(SharedCwdError, match="contains agent.cwd"):
+            await b.start()
+    finally:
+        await b.close()
+
+
+async def test_shared_cwd_containing_cwd_through_symlink_refused(tmp_path, env):
+    # agent.cwd named through a symlink that leads into shared_cwd
+    from hollerback.backends.acp_stdio import SharedCwdError
+    shared = tmp_path / "shared"
+    (shared / "repo").mkdir(parents=True)
+    shared.chmod(0o700)
+    (tmp_path / "repo-link").symlink_to(shared / "repo")
+    b = AcpStdioBackend([sys.executable, FAKE], cwd=tmp_path / "repo-link", inherit_env=ENV, owner=OWNER,
+                        shared_cwd=shared, session_store=env.store)
+    try:
+        with pytest.raises(SharedCwdError, match="is or contains agent.cwd"):
+            await b.start()
+    finally:
+        await b.close()
+
+
+async def test_shared_cwd_inside_cwd_allowed(env):
+    env.cwd.mkdir()
+    inner = env.cwd / "shared"
+    b = AcpStdioBackend([sys.executable, FAKE], cwd=env.cwd, inherit_env=ENV, owner=OWNER,
+                        shared_cwd=inner, session_store=env.store)
+    await b.start()
+    try:
+        await turn(b, GROUP, "mode")
+        assert [e["cwd"] for e in env.events("new_session")] == [str(inner)]
+        assert stat.S_IMODE(inner.stat().st_mode) == 0o700
     finally:
         await b.close()
 
