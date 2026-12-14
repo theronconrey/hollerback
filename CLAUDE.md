@@ -137,8 +137,10 @@ interactive sessions only. Decisions: `docs/roadmap/decisions/channel-spike.md`.
 - Typing indicator (G8.1): `AgentRouter` takes a `typing(conversation, on)`
   callback (`Gateway._send_typing`: DM by ACI, group by groupId, signal-cli
   `sendTyping`, `stop` to clear). Started after the turn's trust check,
-  refreshed every `TYPING_INTERVAL` (10 s), stopped once however the turn
-  ends; failures and timeouts (`TYPING_TIMEOUT`) are logged at DEBUG only.
+  refreshed every `TYPING_INTERVAL` (10 s) after re-checking `is_allowed`
+  (stops at once if that fails), stopped once however the turn ends (a
+  refresh in flight is cancelled, so at most one `TYPING_TIMEOUT` call);
+  failures and timeouts are logged at DEBUG only.
   `agent.typing: false` passes no callback.
 - Discovery only uses a same-user `goose serve` that itself holds the
   listening socket; secrets are never logged (websockets' DEBUG handshake

@@ -48,6 +48,14 @@ class _Conversation:
     superseded: asyncio.Event = field(default_factory=asyncio.Event)
 
 
+@dataclass
+class _Typing:
+    """One turn's typing indicator: the refresh task, and whether it has
+    found the sender untrusted and sent the stop itself."""
+    task: asyncio.Task | None = None
+    revoked: bool = False
+
+
 class AgentRouter:
     def __init__(self, backend: AgentBackend, send_reply: SendReply, busy: str = "queue",
                  is_allowed: IsAllowed = _always, typing: Typing | None = None):
@@ -129,7 +137,7 @@ class AgentRouter:
         if c.superseded.is_set():
             return  # a newer message replaced this one before it started
         c.sender = sender
-        typing = self._start_typing(conversation)
+        typing = self._start_typing(conversation, sender)
         try:
             c.turn = asyncio.create_task(self._backend.prompt(conversation, text),
                                          name=f"agent-turn-{conversation}")
@@ -156,35 +164,50 @@ class AgentRouter:
                 log.info("Not sending agent reply to %s: no longer trusted", conversation)
         finally:
             if typing is not None:
-                await self._stop_typing(conversation, *typing)
+                await self._stop_typing(conversation, typing)
 
     # ── typing indicator ─────────────────────────────────────────────────────
 
-    def _start_typing(self, conversation: str) -> tuple[asyncio.Task, asyncio.Event] | None:
+    def _start_typing(self, conversation: str, sender: str) -> _Typing | None:
         """Start the refresh task for a turn that is about to run. Its first
         call goes out before the turn's first step (tasks start in order)."""
         if self._typing is None:
             return None
-        done = asyncio.Event()
-        task = asyncio.create_task(self._typing_loop(conversation, done),
-                                   name=f"agent-typing-{conversation}")
-        return task, done
+        t = _Typing()
+        t.task = asyncio.create_task(self._typing_loop(conversation, sender, t),
+                                     name=f"agent-typing-{conversation}")
+        return t
 
-    async def _typing_loop(self, conversation: str, done: asyncio.Event) -> None:
+    async def _typing_loop(self, conversation: str, sender: str, t: _Typing) -> None:
+        # the turn's own trust check has just passed; each refresh after the
+        # first re-checks it, so a sender (or group) revoked mid-turn stops
+        # seeing the indicator before the turn ends
+        await self._typing_call(conversation, True)
         while True:
-            await self._typing_call(conversation, True)
+            await asyncio.sleep(TYPING_INTERVAL)
             try:
-                await asyncio.wait_for(done.wait(), TYPING_INTERVAL)
-                return
+                allowed = await asyncio.wait_for(self._allowed(conversation, sender), TYPING_TIMEOUT)
             except asyncio.TimeoutError:
-                continue
+                allowed = False
+            if not allowed:
+                log.debug("Typing indicator for %s stopped: no longer trusted", conversation)
+                t.revoked = True
+                await self._typing_call(conversation, False)
+                return
+            await self._typing_call(conversation, True)
 
-    async def _stop_typing(self, conversation: str, task: asyncio.Task, done: asyncio.Event) -> None:
-        # let a refresh in flight finish (each call is bounded), so the stop
-        # is always the last typing message of the turn
-        done.set()
-        await asyncio.wait({task})
-        await self._typing_call(conversation, False)
+    async def _stop_typing(self, conversation: str, t: _Typing) -> None:
+        """Clear the indicator once. A refresh in flight is cancelled rather
+        than waited for, so this takes at most one call (TYPING_TIMEOUT)."""
+        if t.revoked:
+            # the loop is sending (or has sent) the stop itself; that is the
+            # one call this waits for
+            await asyncio.wait({t.task})
+            return
+        t.task.cancel()
+        await asyncio.wait({t.task})
+        if not t.revoked:
+            await self._typing_call(conversation, False)
 
     async def _typing_call(self, conversation: str, on: bool) -> None:
         try:

@@ -370,3 +370,100 @@ async def test_typing_indicator_signal_client_error_raises():
     with pytest.raises(ValueError):
         await c.send_typing(recipient=CONV, group_id=GID)
     await c.close()
+
+
+# ── review round 1 ───────────────────────────────────────────────────────────
+
+async def test_typing_indicator_revoked_mid_turn_stops_refreshing():
+    fake, typing = FakeBackend(hold=True), Typing()
+    trusted = {"yes": True}
+
+    async def allowed(conv, sender):
+        return trusted["yes"]
+
+    r, replies = router(fake, typing, allowed=allowed)
+    r.submit(CONV, "long")
+    await until(lambda: typing.kinds().count("start") >= 2)
+    trusted["yes"] = False
+    await until(lambda: "stop" in typing.kinds())
+    n = len(typing.kinds())
+    await asyncio.sleep(0.15)  # several intervals: no more refreshes
+    assert len(typing.kinds()) == n and typing.kinds()[-1] == "stop"
+    fake.release(CONV, "long")
+    await until(lambda: fake.finished)
+    await asyncio.sleep(0.05)
+    assert typing.kinds().count("stop") == 1  # not sent again at turn end
+    assert replies == []
+    await r.stop()
+
+
+async def test_typing_indicator_slow_trust_check_stops_refreshing(monkeypatch):
+    monkeypatch.setattr(agent_router, "TYPING_TIMEOUT", 0.05)
+    fake, typing = FakeBackend(hold=True), Typing()
+    calls = {"n": 0}
+
+    async def allowed(conv, sender):
+        calls["n"] += 1
+        if calls["n"] > 1:  # the turn's own check passes; refresh checks hang
+            await asyncio.Event().wait()
+        return True
+
+    r, _ = router(fake, typing, allowed=allowed)
+    r.submit(CONV, "long")
+    await until(lambda: "stop" in typing.kinds())
+    assert typing.kinds() == ["start", "stop"]
+    await r.stop()
+
+
+async def test_typing_indicator_stop_does_not_wait_for_hung_refresh(monkeypatch):
+    # a refresh stuck in signal-cli is cancelled; the turn ends within one stop call
+    monkeypatch.setattr(agent_router, "TYPING_TIMEOUT", 0.5)
+    fake = FakeBackend(hold=True)
+    calls = []
+
+    async def typing(conv, on):
+        calls.append(on)
+        if on and len(calls) > 1:
+            await asyncio.Event().wait()  # the refresh hangs
+
+    r = AgentRouter(fake, AsyncMock(), typing=typing)
+    r.submit(CONV, "long")
+    await until(lambda: len(calls) >= 2)
+    loop = asyncio.get_running_loop()
+    t0 = loop.time()
+    fake.release(CONV, "long")
+    await until(lambda: False in calls)
+    assert loop.time() - t0 < 0.3  # not the refresh's 0.5 s timeout first
+    assert calls[-1] is False and calls.count(False) == 1
+
+
+async def test_typing_indicator_gateway_none_for_guest_dm(tmp_path):
+    from test_guest_tools import GUEST, build, dm
+    g, _ = build(tmp_path, FakeBackend())
+    g._signal.send_typing = AsyncMock()
+    await g._handle(dm(GUEST, "hello", 1))
+    await until(lambda: g._signal.send.call_args_list)  # the guest DM notice
+    await asyncio.sleep(0.1)
+    g._signal.send_typing.assert_not_called()
+    await g._router.stop()
+
+
+async def test_typing_indicator_gateway_none_for_unheard_group_message(tmp_path):
+    from hollerback.signal_client import IncomingMessage
+    from test_guest_tools import CONTACT, build
+    from test_guest_tools import GID as TGID
+    g, _ = build(tmp_path, FakeBackend(), trusted=[TGID])
+    g._signal.send_typing = AsyncMock()
+    # not addressed to the gateway
+    await g._handle(IncomingMessage(sender_aci=CONTACT, sender_number=None, text="just chatting",
+                                    timestamp=1, group_id=TGID, group_name="Family"))
+    # addressed, but from a stranger in a group the owner isn't in
+    stranger = "dddddddd-0000-4000-8000-000000000004"
+    other = "b3RoZXItZ3JvdXAtbm90LXRydXN0ZWQtMDAwMDAwMDA="
+    await g._handle(IncomingMessage(sender_aci=stranger, sender_number=None, text="￼ hi", timestamp=2,
+                                    group_id=other, group_name="Other",
+                                    mentions=(g._signal.own_aci,), mention_spans=(g._signal.own_aci,)))
+    await asyncio.sleep(0.1)
+    g._signal.send_typing.assert_not_called()
+    g._signal.send_group.assert_not_called()
+    await g._router.stop()
