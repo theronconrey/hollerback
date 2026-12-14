@@ -58,7 +58,7 @@ status = "done"
 
 [[milestone]]
 id = "M6"
-title = "Guests: people the owner trusts only in shared groups, with approved tools, released as 0.5.5"
+title = "Guests: people the owner trusts only in shared groups, with approved tools, released as 0.5.6"
 status = "active"
 
 [[milestone]]
@@ -1603,11 +1603,49 @@ paths = ["src/hollerback", "tests", "README.md", "pyproject.toml"]
   desc = "the 0.5.5 build as the owner's gateway: a real guest's read inside the shared directory runs without a prompt and their group replies carry only the answer (done with the G6.GATE guest check)"
 
 [[goal]]
+id = "G6.12"
+milestone = "M6"
+title = "Sessions other than the owner's DM can't start, resume or message background agents"
+outcome = "Found in the 2026-12-14 live guest test: the Testing group's session held a background agent the owner had started there; during the guest's turn the agent resumed it with SendMessage (no permission request), its tool calls prompted the owner, and the group replies mentioned the owner's work and a path in the owner's home. Non-owner sessions (contacts' DMs, groups, guests' turns) are created and resumed with agent-spawning, agent-messaging and background/scheduling tools unavailable to the agent (claude-agent-acp: Task/Agent, SendMessage, TaskOutput/TaskStop, Monitor, Workflow, CronCreate/CronDelete, ScheduleWakeup, RemoteTrigger, EnterWorktree, background Bash; passed as the session's disallowed or allowed tool set, not by prompt). If the agent can't be given that restriction on resume, a stored shared session is not resumed and starts fresh. Shared sessions stored by 0.5.5 or earlier are not resumed. The owner's DM is unchanged. Version 0.5.6."
+depends = ["G6.11"]
+paths = ["src/hollerback", "tests", "README.md", "pyproject.toml"]
+
+  [[goal.check]]
+  id = "restricted"
+  desc = "test *shared_tools*: a contact's DM, a group and a guest's turn get the restricted tool set at new_session and on resume/load; the owner's DM does not; a resume that can't carry it starts a new session"
+  run = "uv run pytest -q -k shared_tools"
+
+  [[goal.check]]
+  id = "fresh"
+  desc = "test *shared_fresh*: shared sessions stored by an older version are not resumed; the owner's DM session is"
+  run = "uv run pytest -q -k shared_fresh"
+
+  [[goal.check]]
+  id = "docs"
+  desc = "README documents the restricted tools and upgrading to 0.5.6"
+  run = "grep -q 'Upgrading from 0.5.5 to 0.5.6' README.md"
+
+  [[goal.check]]
+  id = "version"
+  desc = "version bumped to 0.5.6 or a later 0.5.x"
+  run = "grep -qE '^version = \"0\\.5\\.([6-9]|[1-9][0-9])' pyproject.toml"
+
+  [[goal.check]]
+  id = "tests"
+  desc = "full suite passes"
+  run = "uv run pytest -q"
+
+  [[goal.check]]
+  id = "live"
+  kind = "manual"
+  desc = "the 0.5.6 build as the owner's gateway: in a group session, the agent reports the background-agent tools are unavailable (e.g. asked to start a subagent), while the owner's DM still has them"
+
+[[goal]]
 id = "G6.GATE"
 milestone = "M6"
 title = "M6 exit gate"
 outcome = "All M6 goals closed, a full regression sweep passes at one commit, 0.5.2 built (0.5.0 was never released; G6.6 and G6.7 made it 0.5.2), tagged, released on GitHub and published to PyPI, live checked with a real guest, the next milestone rolled."
-depends = ["G6.1", "G6.2", "G6.3", "G6.4", "G6.5", "G6.6", "G6.7", "G6.8", "G6.10", "G6.11"]
+depends = ["G6.1", "G6.2", "G6.3", "G6.4", "G6.5", "G6.6", "G6.7", "G6.8", "G6.10", "G6.11", "G6.12"]
 paths = ["src", "tests", "pyproject.toml", "README.md"]
 
   [[goal.check]]
