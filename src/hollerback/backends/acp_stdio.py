@@ -59,9 +59,15 @@ REFUSAL_SEVERITIES = ("warning", "error")
 # TaskStop, Monitor, Workflow, Cron*, ScheduleWakeup, RemoteTrigger and the
 # worktree tools are not there; `disallowedTools` names them again in case a
 # tool is added outside the base set; the env switches off Bash's
-# run_in_background and the cron scheduler in that session's CLI.
+# run_in_background and the cron scheduler in that session's CLI, both as the
+# process env and as `settings.env`: the SDK's flag-settings tier, which
+# Claude Code applies above user, project and local settings files (their
+# env is applied after the process env, so a settings file could otherwise
+# turn them back on). TaskCreate/TaskGet/TaskList/TaskUpdate are this Claude
+# Code's todo list (TodoWrite is gone): they edit the session's own task list
+# and start nothing.
 SHARED_TOOLS = ("Read", "Glob", "Grep", "Write", "Edit", "NotebookEdit", "Bash",
-                "WebFetch", "WebSearch", "TodoWrite")
+                "WebFetch", "WebSearch", "TaskCreate", "TaskGet", "TaskList", "TaskUpdate")
 SHARED_DISALLOWED_TOOLS = ("Agent", "Task", "SendMessage", "TaskOutput", "TaskStop", "Monitor",
                            "Workflow", "CronCreate", "CronDelete", "CronList", "ScheduleWakeup",
                            "RemoteTrigger", "EnterWorktree", "ExitWorktree")
@@ -268,6 +274,7 @@ class AcpStdioBackend:
             "tools": list(SHARED_TOOLS),
             "disallowedTools": list(SHARED_DISALLOWED_TOOLS),
             "env": dict(SHARED_ENV),
+            "settings": {"env": dict(SHARED_ENV)},
         }}}
 
     def _is_owner_dm(self, conversation: str) -> bool:

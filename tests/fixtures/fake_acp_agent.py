@@ -237,8 +237,8 @@ class FakeAgent:
             seen = entry["prompts"]
             entry["prompts"] = seen + 1
             _save_state(state)
-        if text.startswith("[Signal group message from ") and "\n" in text:
-            text = text.split("\n", 1)[1]  # a group turn: act on the message under the header
+        if text.startswith(("[Signal group message from ", "[Signal message from ")) and "\n" in text:
+            text = text.split("\n", 1)[1]  # a group or contact turn: act on the message under the header
         arg = None
         if text.startswith(("write ", "ask-twice ", "read-twice ", "read ")):
             text, arg = text.split(" ", 1)

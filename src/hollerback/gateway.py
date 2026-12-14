@@ -62,6 +62,14 @@ def group_prompt(who: str, text: str) -> str:
             f"which may include people the gateway does not trust.]\n{text}")
 
 
+def dm_prompt(aci: str, text: str) -> str:
+    """What the agent sees for a DM from anyone but the owner (G6.12): who
+    sent it, first, so no such text starts with "/" and runs as one of the
+    agent's slash commands (claude-agent-acp's /list-agents would list the
+    owner's other sessions)."""
+    return f"[Signal message from a contact ({aci[:8]}), not the gateway owner.]\n{text}"
+
+
 class Gateway:
     def __init__(
         self,
@@ -391,7 +399,8 @@ class Gateway:
                 elif self._router is not None:
                     # under the intake lock: turns queue in arrival order
                     self._agent_numbers[aci] = number
-                    self._router.submit(aci, text)
+                    is_owner = bool(self._owner and aci.lower() == self._owner)
+                    self._router.submit(aci, text if is_owner else dm_prompt(aci, text))
 
         # reply to the account, not the number: numbers can be reassigned
         try:

@@ -134,8 +134,10 @@ interactive sessions only. Decisions: `docs/roadmap/decisions/channel-spike.md`.
   (`_meta.claudeCode.options`: `tools` = `SHARED_TOOLS`, `disallowedTools` =
   `SHARED_DISALLOWED_TOOLS` (Agent/Task, SendMessage, TaskOutput/TaskStop,
   Monitor, Workflow, Cron*, ScheduleWakeup, RemoteTrigger, worktrees), `env`
-  disabling background Bash and cron) at new, resume and load; the owner's DM
-  gets none. A reopen that can't carry it (`REOPEN_RESTRICTS_TOOLS`) starts
+  and `settings.env` (flag tier, above settings files) disabling background
+  Bash and cron) at new, resume and load; the owner's DM gets none. Non-owner
+  DMs go to the agent behind `dm_prompt` (never starting with "/": no slash
+  commands such as /list-agents); the owner's DM is unprefixed. A reopen that can't carry it (`REOPEN_RESTRICTS_TOOLS`) starts
   fresh. goose: no-op.
 - Sessions persist per (gateway account, agent command, cwd) in
   `agent.sessions_file`, so the owner's DM and the shared sessions have

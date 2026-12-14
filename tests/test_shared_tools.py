@@ -16,7 +16,7 @@ from hollerback.backends.acp_stdio import (
     SHARED_TOOLS,
     AcpStdioBackend,
 )
-from test_guest_tools import CONTACT, GUEST, OWNER, build, gmsg, until
+from test_guest_tools import CONTACT, GUEST, OWNER, build, dm, gmsg, until
 from test_owner_mode import ENV, FAKE, GROUP, env, turn  # noqa: F401 (env is a fixture)
 
 NS = "+10000000000"
@@ -28,16 +28,18 @@ BACKGROUND = ("Agent", "Task", "SendMessage", "TaskOutput", "TaskStop", "Monitor
 def restricted(meta):
     """The restriction as claude-agent-acp reads it: _meta.claudeCode.options."""
     opts = (meta or {}).get("claudeCode", {}).get("options", {})
-    return opts.get("tools"), opts.get("disallowedTools"), opts.get("env")
+    return opts.get("tools"), opts.get("disallowedTools"), opts.get("env"), opts.get("settings")
 
 
 def assert_restricted(meta):
-    tools, disallowed, envs = restricted(meta)
+    tools, disallowed, envs, settings = restricted(meta)
     assert tools == list(SHARED_TOOLS)
     assert not set(BACKGROUND) & set(tools)
     assert set(BACKGROUND) <= set(disallowed)
     assert envs == SHARED_ENV
     assert envs["CLAUDE_CODE_DISABLE_BACKGROUND_TASKS"] == "1" and envs["CLAUDE_CODE_DISABLE_CRON"] == "1"
+    # also in the flag-settings tier, above settings files in shared_cwd/.claude and ~/.claude
+    assert settings == {"env": SHARED_ENV}
 
 
 def by_session(events):
@@ -48,6 +50,9 @@ def by_session(events):
 
 def test_shared_tools_list():
     assert {"Read", "Glob", "Grep", "Write", "Edit", "Bash", "WebFetch", "WebSearch"} <= set(SHARED_TOOLS)
+    # claude-agent-acp 0.89.1's todo list; it has no TodoWrite
+    assert {"TaskCreate", "TaskGet", "TaskList", "TaskUpdate"} <= set(SHARED_TOOLS)
+    assert "TodoWrite" not in SHARED_TOOLS
     assert not set(BACKGROUND) & set(SHARED_TOOLS)
     assert set(BACKGROUND) <= set(SHARED_DISALLOWED_TOOLS)
 
@@ -118,6 +123,25 @@ async def test_shared_tools_guest_turn(tmp_path, env):
         [new] = env.events("new_session")
         assert new["cwd"] == str(env.shared)
         assert_restricted(new["meta"])
+    finally:
+        await g._router.stop()
+
+
+async def test_shared_tools_contact_dm_cannot_run_slash_commands(tmp_path, env):
+    # a contact's DM reaches its shared session behind a prefix, so it never
+    # starts with "/" (claude-agent-acp would run /list-agents and send back
+    # the owner's other sessions); the owner's DM is passed through as is
+    g, _ = build(tmp_path, env.backend(), tools="read")
+    await asyncio.wait_for(g._router.start(), 30)
+    try:
+        await g._handle(dm(CONTACT, "/list-agents", 1))
+        await g._handle(dm(OWNER, "/model", 2))
+        await until(lambda: len(env.events("prompt")) >= 2)
+        texts = {e["text"] for e in env.events("prompt")}
+        assert "/model" in texts
+        [contact] = [t for t in texts if t != "/model"]
+        assert contact == f"[Signal message from a contact ({CONTACT[:8]}), not the gateway owner.]\n/list-agents"
+        assert not contact.startswith("/")
     finally:
         await g._router.stop()
 
