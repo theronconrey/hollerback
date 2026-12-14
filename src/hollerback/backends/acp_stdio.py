@@ -15,6 +15,7 @@ import contextlib
 import json
 import logging
 import os
+import stat
 from types import SimpleNamespace
 from importlib.metadata import version as _pkg_version
 from pathlib import Path
@@ -63,6 +64,10 @@ def _connection_errors() -> tuple[type[BaseException], ...]:
 
 
 CONNECTION_ERRORS = _connection_errors()
+
+
+class SharedCwdError(RuntimeError):
+    """agent.shared_cwd is not a private directory of this user's: not used."""
 
 
 class PermissionModeError(RuntimeError):
@@ -117,6 +122,9 @@ class AcpStdioBackend:
         self._owner_permission_mode = owner_permission_mode or self.DEFAULT_MODE
         # no shared_cwd (tests, embedders): everyone shares cwd as before
         self._shared_cwd = str(Path(shared_cwd).expanduser()) if shared_cwd else self._cwd
+        # compared without following symlinks: a shared_cwd that is a symlink
+        # (to agent.cwd, say) is still checked, and refused, at start
+        self._separate_cwd = os.path.abspath(self._shared_cwd) != os.path.abspath(self._cwd)
         # sessions outlive this process: keyed by agent command and directory
         self._store = session_store
         # the namespace (the gateway's Signal account) keeps two gateways on one
@@ -174,9 +182,35 @@ class AcpStdioBackend:
         return self._agent_key if self._is_owner_dm(conversation) else self._shared_key
 
     def _make_shared_cwd(self) -> None:
-        """shared_cwd is created 0700 when missing; an existing one is left as it is."""
-        if self._shared_cwd != self._cwd:
-            Path(self._shared_cwd).mkdir(mode=0o700, parents=True, exist_ok=True)
+        """shared_cwd is created 0700 when missing. An existing one must be a
+        real directory (not a symlink), not agent.cwd, owned by this user and
+        mode 0700 (nothing for group or others), or SharedCwdError is raised:
+        it is refused, never chmodded, so no other directory of the user's
+        changes mode."""
+        if not self._separate_cwd:
+            return
+        path = Path(self._shared_cwd)
+        if not path.is_absolute():
+            raise SharedCwdError(f"agent.shared_cwd {path} must be an absolute path")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            path.mkdir(mode=0o700)
+            os.chmod(path, 0o700)  # whatever the umask
+        except FileExistsError:
+            pass
+        st = os.lstat(path)
+        if stat.S_ISLNK(st.st_mode):
+            raise SharedCwdError(f"agent.shared_cwd {path} is a symlink; use a real directory")
+        if not stat.S_ISDIR(st.st_mode):
+            raise SharedCwdError(f"agent.shared_cwd {path} is not a directory")
+        if st.st_uid != os.getuid():
+            raise SharedCwdError(f"agent.shared_cwd {path} is not owned by this user (uid {os.getuid()})")
+        if stat.S_IMODE(st.st_mode) & 0o077:
+            raise SharedCwdError(
+                f"agent.shared_cwd {path} is open to group or others (mode "
+                f"{stat.S_IMODE(st.st_mode):o}); run chmod 700 on it, or pick another directory")
+        if os.path.exists(self._cwd) and os.path.samefile(path, self._cwd):
+            raise SharedCwdError(f"agent.shared_cwd {path} is agent.cwd; others' sessions need their own")
 
     # ── lifecycle ────────────────────────────────────────────────────────────
 
@@ -303,8 +337,8 @@ class AcpStdioBackend:
                 sid = await self._reopen(conn, conversation)
                 if sid is None:
                     cwd = self._cwd_for(conversation)
-                    if cwd != self._cwd:
-                        await asyncio.to_thread(self._make_shared_cwd)  # removed since start
+                    if cwd == self._shared_cwd:
+                        await asyncio.to_thread(self._make_shared_cwd)  # re-checked per new session
                     resp = await conn.new_session(cwd=cwd)
                     await self._set_mode(conn, resp, conversation)
                     sid = resp.session_id

@@ -219,7 +219,8 @@ def test_owner_mode_wired_through_cli(tmp_path):
 
 # ── refusing a mode for others that doesn't prompt ───────────────────────────
 
-@pytest.mark.parametrize("mode", ["auto", "acceptEdits", "bypassPermissions", "dontAsk", "agent"])
+@pytest.mark.parametrize("mode", ["auto", "acceptEdits", "bypassPermissions", "dontAsk", "smart_approve",
+                                  "agent"])
 def test_others_mode_refused(tmp_path, mode):
     with pytest.raises(ValueError, match="agent.permission_mode") as e:
         load_config(write_config(tmp_path, {"permission_mode": mode}))
@@ -228,13 +229,34 @@ def test_others_mode_refused(tmp_path, mode):
     assert cfg.agent.permission_mode == mode and cfg.agent.unprompted_others is True
 
 
-def test_others_mode_refused_for_goose_auto(tmp_path):
+@pytest.mark.parametrize("mode", ["auto", "smart_approve"])
+def test_others_mode_refused_for_goose(tmp_path, mode):
+    # smart_approve: goose's classifier runs "read-only" tools (any file read) unasked
+    goose = {"backend": "acp-goose", "url": "ws://127.0.0.1:3284/acp", "permission_mode": mode}
     with pytest.raises(ValueError, match="agent.permission_mode"):
-        load_config(write_config(tmp_path, {"backend": "acp-goose", "url": "ws://127.0.0.1:3284/acp",
-                                            "permission_mode": "auto"}))
+        load_config(write_config(tmp_path, goose))
+    assert load_config(write_config(tmp_path, {**goose, "unprompted_others": True})).agent.permission_mode == mode
+    assert load_config(write_config(tmp_path, {**goose, "permission_mode": None,
+                                               "owner_permission_mode": mode})).agent.owner_permission_mode == mode
 
 
-@pytest.mark.parametrize("mode", ["default", "auto", "acceptEdits", "bypassPermissions", "dontAsk", "agent"])
+def test_others_mode_refused_warnings(tmp_path, caplog):
+    import logging
+    with caplog.at_level(logging.WARNING, logger="hollerback.config"):
+        load_config(write_config(tmp_path, {"permission_mode": "auto", "unprompted_others": True}))
+    assert any("unprompted_others is true" in r.getMessage() for r in caplog.records)
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="hollerback.config"):
+        load_config(write_config(tmp_path, {"owner_permission_mode": "auto"}, owner=None))
+    assert any("access.owner is not" in r.getMessage() for r in caplog.records)
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="hollerback.config"):
+        load_config(write_config(tmp_path, {"owner_permission_mode": "auto"}))
+    assert caplog.records == []
+
+
+@pytest.mark.parametrize("mode", ["default", "auto", "acceptEdits", "bypassPermissions", "dontAsk",
+                                  "smart_approve", "agent"])
 def test_others_mode_refused_not_for_owner_mode(tmp_path, mode):
     cfg = load_config(write_config(tmp_path, {"owner_permission_mode": mode}))
     assert cfg.agent.owner_permission_mode == mode
@@ -242,7 +264,7 @@ def test_others_mode_refused_not_for_owner_mode(tmp_path, mode):
 
 
 def test_others_mode_refused_prompting_modes_load(tmp_path):
-    for mode in ("default", "approve", "smart_approve", None):
+    for mode in ("default", "approve", None):
         assert load_config(write_config(tmp_path, {"permission_mode": mode})).agent.permission_mode == mode
 
 
@@ -318,14 +340,81 @@ async def test_shared_cwd_resumes_and_lists_in_its_own_directory(env):
 
 
 async def test_shared_cwd_existing_directory_kept(env):
-    env.shared.mkdir(parents=True, mode=0o750)
+    env.shared.mkdir(parents=True)
+    env.shared.chmod(0o700)
     (env.shared / "notes").write_text("x")
     b = env.backend()
     await b.start()
     try:
         assert (env.shared / "notes").read_text() == "x"
+        assert stat.S_IMODE(env.shared.stat().st_mode) == 0o700
     finally:
         await b.close()
+
+
+def _unsafe_shared(env, kind):
+    env.cwd.mkdir(exist_ok=True)
+    env.shared.parent.mkdir(parents=True, exist_ok=True)
+    if kind == "symlink":
+        env.shared.symlink_to(env.cwd)  # e.g. to the owner's repo
+    elif kind == "dangling":
+        env.shared.symlink_to(env.shared.parent / "nowhere")
+    elif kind == "file":
+        env.shared.write_text("x")
+    else:
+        env.shared.mkdir()
+        env.shared.chmod(kind)
+
+
+@pytest.mark.parametrize("kind,match", [("symlink", "symlink"), ("dangling", "symlink"),
+                                        ("file", "not a directory"), (0o750, "chmod 700"),
+                                        (0o777, "chmod 700"), (0o701, "chmod 700")])
+async def test_shared_cwd_unsafe_refused_at_start(env, kind, match):
+    from hollerback.backends.acp_stdio import SharedCwdError
+    _unsafe_shared(env, kind)
+    b = env.backend()
+    try:
+        with pytest.raises(SharedCwdError, match="agent.shared_cwd") as e:
+            await b.start()
+        assert match in str(e.value)
+        assert env.events("new_session") == []
+        if isinstance(kind, int):
+            assert stat.S_IMODE(env.shared.stat().st_mode) == kind  # refused, not chmodded
+    finally:
+        await b.close()
+
+
+async def test_shared_cwd_other_owner_refused(env, monkeypatch):
+    from hollerback.backends import acp_stdio
+    env.shared.mkdir(parents=True)
+    env.shared.chmod(0o700)
+    real = acp_stdio.os.getuid()
+    monkeypatch.setattr(acp_stdio.os, "getuid", lambda: real + 1)
+    with pytest.raises(acp_stdio.SharedCwdError, match="not owned by this user"):
+        await env.backend().start()
+
+
+async def test_shared_cwd_replaced_after_start_refused_for_new_session(env):
+    # checked again before each new shared session, not only at start
+    from hollerback.backends.acp_stdio import SharedCwdError
+    b = env.backend()
+    await b.start()
+    try:
+        env.shared.rmdir()
+        env.shared.symlink_to(env.cwd)
+        with pytest.raises(SharedCwdError, match="symlink"):
+            await turn(b, GROUP, "mode")
+        assert env.events("new_session") == []
+        assert await turn(b, OWNER, "mode") == "acceptEdits"  # the owner's DM is unaffected
+    finally:
+        await b.close()
+
+
+def test_shared_cwd_relative_refused(tmp_path):
+    with pytest.raises(ValueError, match="agent.shared_cwd must be an absolute path"):
+        load_config(write_config(tmp_path, {"shared_cwd": "agent-shared"}))
+    with pytest.raises(ValueError, match="agent.shared_cwd must be an absolute path"):
+        load_config(write_config(tmp_path, {"shared_cwd": "./x/../y"}))
 
 
 def test_shared_cwd_config_default_and_expanded(tmp_path, monkeypatch):

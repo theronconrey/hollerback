@@ -338,7 +338,7 @@ def load_config(path: Path = DEFAULT_CONFIG_PATH) -> Config:
                 f"mcp.agents key for {a.name!r} must be a string of at least 16 characters "
                 "(quote it in config.yaml; hollerback setup generates one)")
 
-    return Config(
+    config = Config(
         daemon=DaemonConfig(
             account=d.get("account", ""),
             signal_cli_host=normalize_signal_cli_host(d.get("signal_cli_host")),
@@ -373,6 +373,11 @@ def load_config(path: Path = DEFAULT_CONFIG_PATH) -> Config:
         agent=_agent(ag),
         home_conversation=raw.get("home_conversation"),
     )
+    if config.agent.owner_permission_mode is not None and config.access.owner is None:
+        logging.getLogger(__name__).warning(
+            "agent.owner_permission_mode is set but access.owner is not, so it is unused: "
+            "every conversation gets agent.permission_mode")
+    return config
 
 
 # Earlier `hollerback setup` runs saved this path although nothing wrote to
@@ -393,10 +398,11 @@ def _log_file(value) -> Path | None:
     return path
 
 
-# session modes that never ask before using tools (claude-agent-acp's auto,
-# acceptEdits, bypassPermissions, dontAsk; goose's auto), and "agent", which
-# keeps whatever mode the agent picks
-UNPROMPTED_MODES = ("auto", "acceptEdits", "bypassPermissions", "dontAsk", "agent")
+# session modes that don't ask before every tool use (claude-agent-acp's auto,
+# acceptEdits, bypassPermissions, dontAsk; goose's auto, and smart_approve,
+# whose own classifier runs tools it judges read-only, e.g. reading any file,
+# unasked), and "agent", which keeps whatever mode the agent picks
+UNPROMPTED_MODES = ("auto", "acceptEdits", "bypassPermissions", "dontAsk", "smart_approve", "agent")
 
 
 def _mode(ag: dict, key: str, backend: str) -> str | None:
@@ -442,13 +448,21 @@ def _agent(ag: dict) -> AgentConfig:
         raise ValueError(f"agent.unprompted_others must be true or false, got {unprompted!r}")
     if mode in UNPROMPTED_MODES and not unprompted:
         raise ValueError(
-            f"agent.permission_mode {mode!r} does not ask before using tools, and it covers every "
+            f"agent.permission_mode {mode!r} does not ask before every tool use, and it covers every "
             "conversation but the owner's own DM (contacts, groups, guests). Set the owner's mode "
             "with agent.owner_permission_mode instead, or set agent.unprompted_others: true to "
             "let everyone else's tools run unasked.")
+    if unprompted:
+        logging.getLogger(__name__).warning(
+            "agent.unprompted_others is true: contacts', groups' and guests' agent turns may "
+            "run tools without asking the owner (agent.permission_mode %r)", mode)
     shared_cwd = ag.get("shared_cwd")
     if shared_cwd is not None and (not isinstance(shared_cwd, str) or not shared_cwd):
         raise ValueError(f"agent.shared_cwd must be a path, got {shared_cwd!r}")
+    if shared_cwd is not None and not Path(os.path.expanduser(shared_cwd)).is_absolute():
+        # ACP needs an absolute cwd; an agent could resolve a relative one
+        # against its own directory, which is agent.cwd
+        raise ValueError(f"agent.shared_cwd must be an absolute path (or start with ~), got {shared_cwd!r}")
     timeout = ag.get("permission_timeout", 300)
     if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not 10 <= timeout <= 3600:
         raise ValueError(f"agent.permission_timeout must be 10-3600 seconds, got {timeout!r}")
