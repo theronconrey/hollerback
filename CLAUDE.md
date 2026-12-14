@@ -97,9 +97,11 @@ interactive sessions only. Decisions: `docs/roadmap/decisions/channel-spike.md`.
 - Tool use: each session is put in a prompting mode (`default` for
   claude-agent-acp, `approve` for goose) and fails closed if it can't be.
   `session/request_permission` goes to `access.owner` on Signal with a code;
-  only the owner's `yes/no <code>` counts (a bare `yes`/`no` from the owner's
-  DM too, only while exactly one request is open and its prompt went out
-  `BARE_GRACE` s ago, G6.6); timeout or no owner means no; an
+  only the owner's DM answers count: a Signal reply quoting the prompt
+  (G6.8), `yes/no <code>`, or a bare `yes`/`no` only while it can't mean
+  anything else (one request open, `BARE_GRACE` s old, no lapse or answer
+  since, nothing else sent to the owner since; G6.6, G6.8); answers are not
+  buffered and every decision is logged; timeout or no owner means no; an
   allow is `allow_once`, never "always"; requests outside a running turn are
   cancelled; an identical repeat in the same turn reuses the answer.
 - Sessions persist per (gateway account, agent command, cwd) in

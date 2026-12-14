@@ -1,18 +1,24 @@
 """Answer an agent backend's permission requests from the owner's phone (M3).
 
 The gateway owns one broker. When an agent asks to use a tool, the broker
-sends access.owner a Signal message with a short code; "yes <code>" or
-"no <code>" from the owner's ACI answers it. A bare "yes" or "no" answers it
-too while it is the only open request and was sent at least BARE_GRACE
-seconds ago; with more than one open, or one just sent, the owner is asked
-for the code instead (G6.6). Anyone else's reply is ordinary chat. No
-answer within the timeout counts as no; a turn cancelled while it waits
-gets no answer at all (the backend tells the agent "cancelled").
+sends access.owner a Signal message with a short code. The owner answers by
+replying "yes" or "no" to that prompt (a Signal reply: the quote names the
+prompt), or with "yes <code>"/"no <code>". A bare "yes"/"no" without a quote
+answers only when nothing could make it mean another request: it is the only
+open one, its prompt went out at least BARE_GRACE seconds ago, no request
+lapsed in the last LAPSE_WINDOW seconds, none was answered since, and nothing
+else was sent to the owner's DM since (G6.6, G6.8). Otherwise the owner gets
+a notice and nothing is decided. Anyone else's reply is ordinary chat. No
+answer within the timeout counts as no; a turn cancelled while it waits gets
+no answer at all (the backend tells the agent "cancelled"). Every decision is
+logged at INFO with the request's code, tool kind and conversation, never its
+input.
 """
 
 from __future__ import annotations
 
 import asyncio
+import collections
 import logging
 import re
 import secrets
@@ -31,12 +37,15 @@ MAX_PENDING = 100
 DETAIL_LIMIT = 1200  # characters of tool input shown; longer input is marked as cut
 CLOSED_MEMORY = 3600.0  # seconds a timed-out or withdrawn code is still recognised
 MAX_CLOSED = 200
-BARE_GRACE = 2.0  # seconds a new prompt must have been out before a bare yes/no answers it
+BARE_GRACE = 2.0  # seconds a prompt must have been out before an unquoted yes/no answers it
+LAPSE_WINDOW = 60.0  # seconds after a request lapses in which an unquoted yes/no decides nothing
+OWNER_SENDS_KEPT = 100  # recent sends to the owner's DM remembered for the bare-answer check
 _ALPHABET = "abcdefghijkmnopqrstuvwxyz"  # no "l": reads like 1 and I
 _VERDICT = re.compile(r"\s*(y|yes|n|no)\s+([a-km-z]{5})\s*", re.IGNORECASE)
 _BARE = re.compile(r"\s*(y|yes|n|no)[.!]?\s*", re.IGNORECASE)
 
-SendToOwner = Callable[[str, str], Awaitable[None]]
+# send(owner, text) -> the sent message's Signal timestamp (0 or None if unknown)
+SendToOwner = Callable[[str, str], Awaitable["int | None"]]
 DescribeSender = Callable[[str], str]
 
 
@@ -44,12 +53,18 @@ def _default_describe(conversation: str) -> str:
     return "a contact"
 
 
+def _ts(value) -> int | None:
+    return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else None
+
+
 @dataclass
 class _Pending:
     conversation: str
     answer: asyncio.Future
     tool: str = "a tool"
+    kind: str = "unknown"
     sent_at: float | None = None  # monotonic time the prompt went out; None while sending
+    sent_ts: int | None = None  # the prompt's Signal timestamp, matched against reply quotes
 
 
 class PermissionBroker:
@@ -63,11 +78,26 @@ class PermissionBroker:
         self._pending: dict[str, _Pending] = {}
         # codes that timed out or were withdrawn: a late answer gets told so
         self._closed: dict[str, tuple[str, float]] = {}
+        self._closed_ts: dict[int, str] = {}  # prompt timestamp -> closed code
+        self._last_lapsed: tuple[float, str] | None = None  # (monotonic time, code) of the last timeout or withdrawal
+        self._last_answered: float | None = None  # monotonic time of the last answer
+        # (monotonic time, timestamp) of messages sent to the owner's DM by
+        # anyone (agent replies, MCP sends, notices), and the timestamps of
+        # the broker's own prompts and notices among them
+        self._owner_sends: collections.deque[tuple[float, int]] = collections.deque(maxlen=OWNER_SENDS_KEPT)
+        self._own_ts: collections.deque[int] = collections.deque(maxlen=2 * OWNER_SENDS_KEPT)
         self._notices: set[asyncio.Task] = set()
 
     @property
     def enabled(self) -> bool:
         return self._owner is not None
+
+    def note_owner_send(self, ts) -> None:
+        """Something was sent to the owner's DM (called for every send there,
+        including the broker's own). An unquoted yes/no after another message
+        might answer that message instead, so it decides nothing (F3)."""
+        if (ts := _ts(ts)) is not None:
+            self._owner_sends.append((time.monotonic(), ts))
 
     def _new_code(self) -> str:
         while True:
@@ -80,47 +110,63 @@ class PermissionBroker:
         """Ask the owner. True allow, False deny (no owner, timeout, send
         failure). If the asking task is cancelled the request is withdrawn."""
         if self._owner is None:
-            log.info("No access.owner set: denying %s for %s", req.tool, req.conversation)
+            log.info("No access.owner set: denying %s for %s", req.kind or "a", req.conversation)
             return False
         while len(self._pending) >= MAX_PENDING:  # drop the oldest as a denial
             oldest = next(iter(self._pending))
             p = self._pending.pop(oldest)
             if not p.answer.done():
                 p.answer.set_result(False)
-            self._close(oldest, "was dropped because too many requests were open")
+            self._close(oldest, "was dropped because too many requests were open", p)
+            self._log_decision(oldest, p, False, "dropped")
         code = self._new_code()
         answer: asyncio.Future = asyncio.get_running_loop().create_future()
         alone = not self._open_codes()
-        self._pending[code] = p = _Pending(req.conversation, answer, _one_line(req.tool, 100) or "a tool")
+        self._pending[code] = p = _Pending(req.conversation, answer, _one_line(req.tool, 100) or "a tool",
+                                           req.kind or "unknown")
         try:
-            await self._send(self._owner, self._prompt_text(req, code, alone))
+            ts = await self._send(self._owner, self._prompt_text(req, code, alone))
         except Exception as e:
             log.warning("Could not send a permission request to the owner: %s", e)
             self._pending.pop(code, None)
+            self._log_decision(code, p, False, "send failed")
             return False
         p.sent_at = time.monotonic()
-        outcome = "timed out"
+        p.sent_ts = _ts(ts)
+        if p.sent_ts is not None:
+            self._own_ts.append(p.sent_ts)
+        outcome, how = "timed out", "timeout"
         try:
             return await asyncio.wait_for(asyncio.shield(answer), self._timeout)
         except asyncio.TimeoutError:
             if answer.done():  # the verdict landed as the timeout fired
                 return answer.result()
-            log.info("Permission request %s timed out: denied", code)
             return False
         except asyncio.CancelledError:
-            outcome = "was withdrawn because the agent's turn ended"
+            outcome, how = "was withdrawn because the agent's turn ended", "withdrawn"
             raise
         finally:
             if self._pending.pop(code, None) is not None and not answer.done():
-                self._close(code, outcome)
+                self._close(code, outcome, p)
+                self._log_decision(code, p, False if how == "timeout" else None, how)
 
-    def _close(self, code: str, how: str) -> None:
+    def _log_decision(self, code: str, p: _Pending, allowed: bool | None, how: str) -> None:
+        # kind and conversation only: the tool's title and input can hold secrets
+        result = "allowed" if allowed else "denied" if allowed is False else "no answer"
+        log.info("Permission request %s (%s tool, %s): %s (%s)", code, p.kind, p.conversation[:16], result, how)
+
+    def _close(self, code: str, how: str, p: _Pending | None = None) -> None:
         now = time.monotonic()
+        self._last_lapsed = (now, code)
         for k in [k for k, (_, t) in self._closed.items() if t <= now]:
             del self._closed[k]
         while len(self._closed) >= MAX_CLOSED:
             del self._closed[next(iter(self._closed))]
         self._closed[code] = (how, now + CLOSED_MEMORY)
+        live = set(self._closed)
+        self._closed_ts = {t: c for t, c in self._closed_ts.items() if c in live}
+        if p is not None and p.sent_ts is not None:
+            self._closed_ts[p.sent_ts] = code
 
     def _open_codes(self) -> list[str]:
         return [c for c, p in self._pending.items() if not p.answer.done()]
@@ -137,7 +183,7 @@ class PermissionBroker:
         if alone:
             answer = f"Reply yes to allow or no to deny (request {code})."
         else:
-            answer = (f'Reply "yes {code}" to allow or "no {code}" to deny: '
+            answer = (f"Reply yes or no to this message (request {code}): "
                       "more than one request is open.")
         if req.requested_by:
             who = f"{who}, for {_one_line(req.requested_by, 60)}"
@@ -148,17 +194,26 @@ class PermissionBroker:
                     f"shown here, so you may want to deny it.\n{answer}")
         return text
 
-    def take_verdict(self, aci: str, text: str) -> bool:
-        """Apply the owner's "yes <code>"/"no <code>", or a bare "yes"/"no",
-        to a pending request. True when the message was taken as an answer
-        (consumed, not passed to the agent)."""
+    def take_verdict(self, aci: str, text: str, quote_ts: int | None = None) -> bool:
+        """Apply the owner's answer to a pending request: a "yes"/"no" sent as
+        a reply quoting the prompt (quote_ts is the quoted message's
+        timestamp), "yes <code>"/"no <code>", or a bare "yes"/"no". True when
+        the message was taken as an answer (consumed: not buffered, not passed
+        to the agent)."""
         if self._owner is None or aci.lower() != self._owner:
             return False
         m = _VERDICT.fullmatch(text)
+        if m:
+            return self._answer_code(m.group(2).lower(), m.group(1), "code")
+        m = _BARE.fullmatch(text)
         if not m:
-            return self._take_bare(text)
-        code = m.group(2).lower()
-        p = self._pending.pop(code, None)
+            return False
+        if _ts(quote_ts) is not None:
+            return self._take_quoted(quote_ts, m.group(1))
+        return self._take_bare(m.group(1))
+
+    def _answer_code(self, code: str, word: str, how: str) -> bool:
+        p = self._pending.get(code)
         if p is None or p.answer.done():
             closed = self._closed.pop(code, None)
             if closed is None or closed[1] <= time.monotonic():
@@ -167,33 +222,65 @@ class PermissionBroker:
             self._notify(f"Request {code} {closed[0]}, so nothing was approved. "
                          "The agent was told no.")
             return True
-        p.answer.set_result(m.group(1).lower().startswith("y"))
+        self._pending.pop(code)
+        allowed = word.lower().startswith("y")
+        p.answer.set_result(allowed)
+        self._last_answered = time.monotonic()
+        self._log_decision(code, p, allowed, how)
         return True
 
-    def _take_bare(self, text: str) -> bool:
-        """A bare yes/no: it answers the only open request once that prompt
-        has been out BARE_GRACE seconds. With none open it is ordinary chat."""
-        m = _BARE.fullmatch(text)
-        if not m:
-            return False
+    def _take_quoted(self, quote_ts: int, word: str) -> bool:
+        """A yes/no sent as a reply answers the prompt it quotes. A reply to
+        any other message is ordinary chat."""
+        for code, p in self._pending.items():
+            if p.sent_ts == quote_ts and not p.answer.done():
+                return self._answer_code(code, word, "reply")
+        code = self._closed_ts.get(quote_ts)
+        if code is not None:
+            return self._answer_code(code, word, "reply")  # tells the owner it lapsed
+        return False
+
+    def _take_bare(self, word: str) -> bool:
+        """An unquoted yes/no answers the only open request, unless it could
+        have been meant for something else."""
+        now = time.monotonic()
+        lapsed = self._last_lapsed if self._last_lapsed and now - self._last_lapsed[0] < LAPSE_WINDOW else None
         codes = self._open_codes()
         if not codes:
-            return False
+            if lapsed is None:
+                return False  # ordinary chat
+            # F4: most likely an answer to the request that just ended
+            self._notify(f"No request is waiting for an answer: request {lapsed[1]} has ended, "
+                         "so nothing was approved.")
+            return True
         if len(codes) > 1:
             listed = "; ".join(f"{c} ({self._pending[c].tool})" for c in codes)
-            self._notify(f"{len(codes)} requests are open, so nothing was decided. "
-                         f'Reply "yes <code>" or "no <code>" for each: {listed}.')
+            self._notify(f"{len(codes)} requests are open, so nothing was decided. Reply yes or no "
+                         f"to the request you mean: {listed}.")
             return True
-        p = self._pending[codes[0]]
-        if p.sent_at is None or time.monotonic() - p.sent_at < BARE_GRACE:
-            # it may have crossed a prompt still on its way: don't guess
-            self._notify(f"A new request ({codes[0]}, {p.tool}) was just sent, so nothing "
-                         f'was decided. Reply "yes {codes[0]}" or "no {codes[0]}".')
+        code = codes[0]
+        p = self._pending[code]
+        doubt = None
+        if p.sent_at is None or now - p.sent_at < BARE_GRACE:
+            doubt = "was just sent"  # the answer may have crossed it on the way
+        elif lapsed is not None:
+            doubt = "came right after another request ended unanswered"
+        elif self._last_answered is not None and self._last_answered >= p.sent_at:
+            doubt = "was sent before your last answer"
+        elif any(when >= p.sent_at - 1.0 and ts not in self._own_ts for when, ts in self._owner_sends):
+            doubt = "is not the last message you got"
+        if doubt:
+            self._notify(f"Request {code} ({p.tool}) {doubt}, so nothing was decided. Reply yes or no "
+                         f'to it, or send "yes {code}" or "no {code}".')
             return True
-        p.answer.set_result(m.group(1).lower().startswith("y"))
-        return True
+        return self._answer_code(code, word, "bare")
 
     def _notify(self, text: str) -> None:
         notice = asyncio.ensure_future(self._send(self._owner, text))
         self._notices.add(notice)
-        notice.add_done_callback(self._notices.discard)
+
+        def done(task: asyncio.Task) -> None:
+            self._notices.discard(task)
+            if not task.cancelled() and task.exception() is None and (ts := _ts(task.result())) is not None:
+                self._own_ts.append(ts)
+        notice.add_done_callback(done)
