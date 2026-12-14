@@ -83,6 +83,7 @@ def _build_gateway(cfg: Config, acct: str, config_path: Path | None = None):
         signal_cli_port=cfg.daemon.signal_cli_port,
         agent_backend=build_backend(cfg.agent, namespace=acct, owner=cfg.access.owner),
         agent_busy=cfg.agent.busy,
+        agent_typing=cfg.agent.typing,
         owner=cfg.access.owner,
         permission_timeout=cfg.agent.permission_timeout,
         trusted_groups=TrustedGroups(config_path, cfg.access.trusted_groups),
