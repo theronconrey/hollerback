@@ -16,7 +16,10 @@ import textwrap
 import unittest
 from pathlib import Path
 
-_GATE_PATH = Path(__file__).resolve().parents[1] / "scripts" / "gate.py"
+# tests/gate_mutants.py points this at a mutated copy of gate.py
+_GATE_PATH = Path(
+    os.environ.get("GATE_PY_UNDER_TEST") or Path(__file__).resolve().parents[1] / "scripts" / "gate.py"
+)
 _spec = importlib.util.spec_from_file_location("gate", _GATE_PATH)
 gate = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(gate)
