@@ -81,8 +81,12 @@ SHARED_DISALLOWED_TOOLS = ("Agent", "Task", "SendMessage", "TaskOutput", "TaskSt
 # agent-frontmatter servers), settings.disableClaudeAiConnectors (true in any
 # settings source wins, and it also stops a claudeai-proxy server passed
 # explicitly) and mcp__* in disallowedTools.
+# G8.7 review F9: auto-memory (~/.claude/projects/<cwd>/memory/MEMORY.md) loads
+# even with settingSources [], and any approved command could plant one for
+# another conversation: CLAUDE_CODE_DISABLE_AUTO_MEMORY, and autoMemoryEnabled
+# false in the flag settings
 SHARED_ENV = {"CLAUDE_CODE_DISABLE_BACKGROUND_TASKS": "1", "CLAUDE_CODE_DISABLE_CRON": "1",
-              "ENABLE_CLAUDEAI_MCP_SERVERS": "0"}
+              "ENABLE_CLAUDEAI_MCP_SERVERS": "0", "CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1"}
 # appended to the store key of the shared sessions, and bumped when what they
 # may use shrinks: tools:shared-1 (0.5.6) sessions were made with the owner's
 # connectors and MCP servers, those stored by 0.5.5 or earlier with every
@@ -333,7 +337,7 @@ class AcpStdioBackend:
             "env": dict(SHARED_ENV),
             # ours last: the CLAUDE_MODEL_CONFIG fragment can't replace them
             "settings": {**self._model_settings, "env": dict(SHARED_ENV),
-                         "disableClaudeAiConnectors": True,
+                         "disableClaudeAiConnectors": True, "autoMemoryEnabled": False,
                          "permissions": {"deny": self._dot_deny(self._cwd_for(conversation))
                                          + self._root_deny(self._deny_roots)}},
         }}}

@@ -187,7 +187,10 @@ interactive sessions only. Decisions: `docs/roadmap/decisions/channel-spike.md`.
   non-owner sessions get Read/Edit deny rules for the sandbox home. Every
   non-owner session (sandboxed or not) gets `settingSources: []`
   (`NON_OWNER_SETTING_SOURCES`): no settings files or CLAUDE.md, only the
-  flag settings; so the G8.4 wide-settings start-up warning is not run. Login:
+  flag settings; so the G8.4 wide-settings start-up warning is not run.
+  Auto-memory loads even then (review F9): `CLAUDE_CODE_DISABLE_AUTO_MEMORY=1`
+  is in `SHARED_ENV` and `autoMemoryEnabled: false` in the flag settings, and
+  `reset_agent_config` removes `.claude/projects/*/memory` (no symlinks). Login:
   `agent.shared_api_key_file` (regular, ours, no group/other bits, one line)
   as `ANTHROPIC_API_KEY` in env only, never argv or logs; or
   `agent.shared_login: owner` copies only `.credentials.json` (0600, warned

@@ -335,6 +335,47 @@ RESET_IN_HOME = ("CLAUDE.md", "CLAUDE.local.md", ".mcp.json")
 SANDBOX_SETTINGS = {"$comment": "Written by hollerback at every start (G8.7); edits are discarded."}
 
 
+def _clear_memory(claude_fd: int, sandbox_home) -> list[str]:
+    """Review F9: remove every projects/<dir>/memory (auto-memory, MEMORY.md)
+    below the sandbox's .claude, relative to directory fds; a symlink at
+    projects, a project directory or memory refuses the start."""
+    removed = []
+    try:
+        st = os.stat("projects", dir_fd=claude_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return removed
+    if stat.S_ISLNK(st.st_mode):
+        raise SandboxError(f"{sandbox_home}/.claude/projects is a symlink; remove it")
+    if not stat.S_ISDIR(st.st_mode):
+        raise SandboxError(f"{sandbox_home}/.claude/projects is not a directory; remove it")
+    projects_fd = _open_dir(claude_fd, "projects", f"{sandbox_home}/.claude/projects")
+    try:
+        for name in os.listdir(projects_fd):
+            st = os.stat(name, dir_fd=projects_fd, follow_symlinks=False)
+            if stat.S_ISLNK(st.st_mode):
+                raise SandboxError(f"{sandbox_home}/.claude/projects/{name} is a symlink; remove it")
+            if not stat.S_ISDIR(st.st_mode):
+                continue
+            proj_fd = _open_dir(projects_fd, name, f"{sandbox_home}/.claude/projects/{name}")
+            try:
+                try:
+                    mst = os.stat("memory", dir_fd=proj_fd, follow_symlinks=False)
+                except FileNotFoundError:
+                    continue
+                if stat.S_ISLNK(mst.st_mode):
+                    raise SandboxError(f"{sandbox_home}/.claude/projects/{name}/memory is a symlink; remove it")
+                if stat.S_ISDIR(mst.st_mode):
+                    shutil.rmtree("memory", dir_fd=proj_fd)
+                else:
+                    os.unlink("memory", dir_fd=proj_fd)
+                removed.append(f".claude/projects/{name}/memory")
+            finally:
+                os.close(proj_fd)
+    finally:
+        os.close(projects_fd)
+    return removed
+
+
 def reset_agent_config(sandbox_home: str | Path) -> list[str]:
     """Remove the agent configuration a sandboxed session could have planted
     in the shared sandbox home (CLAUDE.md, agents, commands, skills, plugins,
@@ -363,6 +404,7 @@ def reset_agent_config(sandbox_home: str | Path) -> list[str]:
                         os.unlink(name, dir_fd=fd)
                     if name != "settings.json":
                         removed.append(base + name)
+            removed += _clear_memory(claude_fd, sandbox_home)
             fd = os.open("settings.json", os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
                          0o600, dir_fd=claude_fd)
             with os.fdopen(fd, "w") as f:
