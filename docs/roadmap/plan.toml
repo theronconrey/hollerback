@@ -68,7 +68,7 @@ status = "parked"
 
 [[milestone]]
 id = "M8"
-title = "Progress on Signal: the owner can tell a working agent from a hung one"
+title = "Progress on Signal and hardening"
 status = "active"
 
 # ============================================================== M0
@@ -1722,6 +1722,18 @@ draft = true
 # in parallel with M6's release on a worktree branch (PROCESS.md).
 
 [[goal]]
+id = "G8.0"
+milestone = "M8"
+title = "Detail M8"
+outcome = "Owner agreed 2026-12-15 (rolling M6): M8 is progress on Signal plus hardening, in this order: G8.1 typing indicator (done, shipped in 0.5.6), G8.2 gate hardening, G8.3 no connectors outside the owner's DM, G8.4 per-conversation directories, G8.5 per-person modes, G8.6 progress notes and a status reply, G8.7 sandbox for non-owner sessions, G8.GATE. This goal turns the drafts into goals with checks before each is started."
+paths = ["docs/roadmap/plan.toml"]
+
+  [[goal.check]]
+  id = "lint"
+  desc = "M8 has no draft goals left"
+  run = "python3 scripts/gate.py lint --no-drafts-in M8"
+
+[[goal]]
 id = "G8.1"
 milestone = "M8"
 title = "Signal typing indicator while an agent turn runs"
@@ -1747,6 +1759,55 @@ paths = ["src/hollerback", "tests", "README.md"]
   id = "live"
   kind = "manual"
   desc = "on the owner's phone: 'typing...' shows in the DM during a long agent turn and clears when the reply arrives"
+
+[[goal]]
+id = "G8.2"
+milestone = "M8"
+title = "Gate hardening"
+outcome = "The 11 findings validated 2026-12-13 against hollerback's own scripts/gate.py and tests/test_gate.py: every core rule has a self-test that fails when the rule is removed (no review not blocking, manual checks, check/review/attest freshness, fresh() ancestry, clean tree in review/attest/close, expect_exit and its staleness, --base ancestry, lint errors, dropped goals, severity); lint validates paths (a list of strings matching the tree), expect_exit and timeout; review and every command report malformed findings files and plan.toml cleanly; reviewer names compared case- and space-insensitively; identifier redaction covers every stored field and the output tail; a check timeout kills its process group; the bare 10-11 digit pattern no longer flags timestamps; test hygiene."
+draft = true
+
+[[goal]]
+id = "G8.3"
+milestone = "M8"
+title = "No connectors outside the owner's DM"
+outcome = "Non-owner sessions load no MCP servers or claude.ai connectors (per-session option via _meta.claudeCode.options), so they can't use or mention the owner's Gmail, Calendar, Drive or Docs; live check in a group."
+draft = true
+
+[[goal]]
+id = "G8.4"
+milestone = "M8"
+title = "Each non-owner conversation gets its own directory"
+outcome = "Every non-owner conversation (contact DM, group) gets its own directory under agent.shared_cwd, so one conversation can't read what another wrote, with a hollerback-owned deny rule for dot paths; guests' scope follows the conversation's directory."
+draft = true
+
+[[goal]]
+id = "G8.5"
+milestone = "M8"
+title = "The owner's turns in a group get the owner's mode when everyone else there is trusted"
+outcome = "Per-person modes: in a group whose current members are only the owner and paired contacts (no guests, no strangers), the owner's turns switch the session to owner_permission_mode for that turn and back afterwards; anywhere else the group keeps the prompting mode. Decision record on the prompt-injection trade-off."
+draft = true
+
+[[goal]]
+id = "G8.6"
+milestone = "M8"
+title = "Progress notes and a status reply"
+outcome = "During a long turn the sender gets a short note after N seconds and when a tool prompt is waiting on the owner; a `status` DM from the owner is answered by the gateway itself (running turns, open permission requests, queue lengths) without involving the agent."
+draft = true
+
+[[goal]]
+id = "G8.7"
+milestone = "M8"
+title = "Sandbox the agent for non-owner sessions"
+outcome = "The backlog item: a second agent process for non-owner conversations inside a sandbox that sees only its directory, not the owner's home, keys or gateway state; refuses to start if the sandbox can't be set up; decision record; live test that a guest's approved read can't see the owner's home."
+draft = true
+
+[[goal]]
+id = "G8.GATE"
+milestone = "M8"
+title = "M8 exit gate"
+outcome = "All M8 goals closed, regression sweep, release built from the lock (backlog item), tagged and published, live checked, next milestone rolled."
+draft = true
 
 # ============================================================== backlog
 # Not scheduled. Promote into a milestone when rolling the plan.
