@@ -208,12 +208,29 @@ class AcpStdioBackend:
                  namespace: str = "",
                  owner: str | None = None,
                  owner_permission_mode: str | None = None,
-                 shared_cwd: str | Path | None = None):
+                 shared_cwd: str | Path | None = None,
+                 serves: str = "all",
+                 spawn: list[str] | None = None,
+                 env: dict[str, str] | None = None,
+                 process_cwd: str | None = None,
+                 shared_marker: tuple[str, ...] = (),
+                 unsandboxed_warning: str | None = None):
         if not command:
             raise ValueError("agent.command is required for agent.backend acp-stdio")
         self._command = [str(Path(command[0]).expanduser()), *command[1:]]
         self._cwd = str(Path(cwd).expanduser()) if cwd else str(Path.home())
-        self._env = {k: os.environ[k] for k in (inherit_env or []) if k in os.environ}
+        self._env = dict(env) if env is not None else \
+            {k: os.environ[k] for k in (inherit_env or []) if k in os.environ}
+        # G8.7: "all" conversations (agent.sandbox none, goose), the "owner"'s
+        # DM only, or every conversation but it ("others": the sandboxed
+        # agent). spawn: the full command line actually run (bwrap ... --
+        # agent.command); the store keys keep using agent.command
+        if serves not in ("all", "owner", "others"):
+            raise ValueError(f"serves must be all, owner or others, got {serves!r}")
+        self._serves = serves
+        self._spawn_argv = list(spawn) if spawn else None
+        self._process_cwd = process_cwd
+        self._unsandboxed_warning = unsandboxed_warning
         # sending options.settings replaces the settings claude-agent-acp would
         # build from CLAUDE_MODEL_CONFIG, so the restricted sessions carry them
         self._model_settings = _model_config_settings(self._env.get("CLAUDE_MODEL_CONFIG"))
@@ -236,7 +253,8 @@ class AcpStdioBackend:
         # host from sharing a sender's session
         self._namespace = namespace
         self._agent_key = self._key(self._cwd)  # the owner's DM
-        self._shared_key = self._key(self._shared_cwd, SHARED_SESSIONS_VERSION)  # everyone else
+        self._shared_key = self._key(self._shared_cwd, SHARED_SESSIONS_VERSION, *shared_marker)  # everyone else
+        self._keep_keys: set[str] = set()  # another backend's keys in the same store (G8.7)
         self._can_load = self._can_resume = self._can_list = False
         self._listed_cache: dict[str, set[str]] = {}  # cwd -> the agent's session ids there
         self._wanted_mode: dict[str, str] = {}  # session id -> the mode it must stay in
@@ -466,10 +484,26 @@ class AcpStdioBackend:
     # settingSources user, project, local); goose serve doesn't
     LOADS_CLAUDE_SETTINGS = True
 
+    def store_keys(self) -> set[str]:
+        """The session store keys this backend uses: the owner's DM's and the others'."""
+        return {self._agent_key, self._shared_key}
+
+    def keep_keys(self, keys) -> None:
+        """Keys of another backend sharing the session store: not pruned."""
+        self._keep_keys |= set(keys)
+
+    def _check_serves(self, conversation: str) -> None:
+        owner = self._is_owner_dm(conversation)
+        if (self._serves == "owner" and not owner) or (self._serves == "others" and owner):
+            raise RuntimeError(f"this agent ({self._serves}) does not serve that conversation")
+
     async def start(self) -> None:
-        await asyncio.to_thread(self._make_shared_cwd)
-        if self.LOADS_CLAUDE_SETTINGS and self._separate_cwd:
-            await asyncio.to_thread(self._warn_wide_settings)
+        if self._unsandboxed_warning:
+            log.warning(self._unsandboxed_warning)
+        if self._serves != "owner":
+            await asyncio.to_thread(self._make_shared_cwd)
+            if self.LOADS_CLAUDE_SETTINGS and self._separate_cwd:
+                await asyncio.to_thread(self._warn_wide_settings)
         await self._prune_stale_sessions()
         async with self._lock:
             await self._spawn()
@@ -487,7 +521,7 @@ class AcpStdioBackend:
                 return False
         try:
             dropped = await asyncio.to_thread(
-                self._store.prune, {self._agent_key, self._shared_key}, ours)
+                self._store.prune, {self._agent_key, self._shared_key, *self._keep_keys}, ours)
         except OSError as e:
             log.warning("Could not prune old agent sessions: %s", e)
             return
@@ -497,16 +531,17 @@ class AcpStdioBackend:
     async def _open(self, stack: contextlib.AsyncExitStack):
         """Connect to the agent: (connection, process or None, exited event).
         The stdio backend spawns agent.command; subclasses connect elsewhere."""
+        argv = self._spawn_argv or self._command
         conn, proc = await stack.enter_async_context(spawn_agent_process(
-            _Client(self), self._command[0], *self._command[1:],
-            env=self._env, cwd=self._cwd))
+            _Client(self), argv[0], *argv[1:],
+            env=self._env, cwd=self._process_cwd or self._cwd))
         exited = asyncio.Event()
         self._watch = [asyncio.create_task(self._wait_exit(proc, exited)),
                        asyncio.create_task(self._drain_stderr(proc))]
         return conn, proc, exited
 
     def _label(self) -> str:
-        return self._command[0]
+        return self._command[0] + (" (in the bubblewrap sandbox)" if self._spawn_argv else "")
 
     async def _spawn(self) -> None:
         await self._teardown()
@@ -615,6 +650,7 @@ class AcpStdioBackend:
         # cleared before anything awaits: a cancel from here on (while the agent
         # starts or the session opens) belongs to this turn
         self._cancel_before_start.discard(conversation)
+        self._check_serves(conversation)
         conn, exited = await self._ensure_running()
         sid = await self._session(conn, exited, conversation)
         if conversation in self._cancel_before_start:
