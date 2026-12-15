@@ -1789,3 +1789,6 @@ title = "Owner request 2026-12-13, candidate for the next milestone: sandbox the
 
 [[backlog]]
 title = "Found by the G6.11 rehearsal 2026-12-13: claude-agent-acp's default mode reads anything inside a session's cwd without asking, so every non-owner conversation (contacts, groups, guests) can read whatever is in the one shared agent.shared_cwd, dot-directories included, and what one conversation writes there (with the owner's approval) the others can read. Give each non-owner conversation its own directory under shared_cwd (group:<id> and contact ACIs, hashed), and consider a hollerback-owned settings file with deny rules for dot paths in each. Goes with the sandbox item."
+
+[[backlog]]
+title = "Found in the G6.12 live check 2026-12-14: non-owner sessions still load the owner's claude.ai connectors (Gmail, Calendar, Drive, Docs); their tools ask the owner, but the agent tells groups about them ('connectors aren't authorized'), which is noise and leaks what the owner has connected. Give non-owner sessions no MCP servers or connectors (per-session option such as strictMcpConfig / empty mcpServers via _meta.claudeCode.options), with a live check. Goes with the sandbox item."
