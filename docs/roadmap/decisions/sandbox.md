@@ -41,7 +41,15 @@ gateway's own state.
    internet and the LAN work; the host's loopback does not. The self-test
    checks that a throwaway listener on 127.0.0.1 can't be reached, directly
    or through the gateway address, and that names resolve. Neither tool can
-   limit the network to some hosts; the README says so.
+   limit the network to some hosts; the README says so. Round 2 (F8): pasta
+   runs `--ipv4-only`, since over IPv6 the host's link-local address reached
+   services on `[::]` without the firewall (the host has no IPv6 default
+   route; on a host that needs IPv6 for the API this is to be revisited); the
+   self-test also probes every host address against a dual-stack listener.
+   F7: bwrap `--cap-drop ALL` (pasta's child is uid 0 with CAP_SYS_ADMIN and
+   CAP_NET_ADMIN in its user namespace), checked by the self-test. F6: the
+   root is remounted read-only, and non-owner sessions get
+   `settingSources: []` (no settings files, no CLAUDE.md from any ancestor).
 6. **Fail closed, but keep the owner's DM.** `agent.sandbox: bwrap` (default)
    or `none`. At start the gateway runs a self-test sandbox and checks it
    can't see the owner's home. If bubblewrap is missing or the test fails,

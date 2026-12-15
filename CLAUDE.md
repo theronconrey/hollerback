@@ -171,7 +171,8 @@ interactive sessions only. Decisions: `docs/roadmap/decisions/channel-spike.md`.
   resolv.conf's target, the agent's npm package and node via `plan_agent`; rw
   `agent.shared_cwd` and `agent.sandbox_home` at their real paths; tmpfs /tmp,
   --unshare-pid/ipc/uts, --new-session, --die-with-parent) inside
-  `setpriv --pdeathsig KILL -- pasta --config-net -t none -u none -T none -U none
+  `--cap-drop ALL` and `--remount-ro /` (review F7, F6), inside
+  `setpriv --pdeathsig KILL -- pasta --config-net --ipv4-only -t none -u none -T none -U none
   --map-host-loopback none --no-map-gw --dns-forward 169.254.1.53 --dns-host <ns>`
   (review F1: no host loopback, e.g. signal-cli's 8080; never pasta's defaults),
   with our resolv.conf bound over the system's. pasta and setpriv are required
@@ -183,13 +184,17 @@ interactive sessions only. Decisions: `docs/roadmap/decisions/channel-spike.md`.
   the sandbox home's .claude config (CLAUDE.md, agents, commands, skills,
   plugins, hooks, MCP files; settings.json rewritten), refusing symlinks; all
   gateway file ops there use dir fds with O_NOFOLLOW (review F2), and
-  non-owner sessions get Read/Edit deny rules for the sandbox home. Login:
+  non-owner sessions get Read/Edit deny rules for the sandbox home. Every
+  non-owner session (sandboxed or not) gets `settingSources: []`
+  (`NON_OWNER_SETTING_SOURCES`): no settings files or CLAUDE.md, only the
+  flag settings; so the G8.4 wide-settings start-up warning is not run. Login:
   `agent.shared_api_key_file` (regular, ours, no group/other bits, one line)
   as `ANTHROPIC_API_KEY` in env only, never argv or logs; or
   `agent.shared_login: owner` copies only `.credentials.json` (0600, warned
   every start; removed when back on the key). `self_test` (canary in the
-  owner's home invisible, shared_cwd writable, a 127.0.0.1 listener and the
-  gateway address unreachable, DNS resolving) runs every start; bwrap/pasta
+  owner's home invisible, shared_cwd writable, CapEff 0, a dual-stack listener
+  unreachable via 127.0.0.1, ::1, the gateway and every host address, DNS
+  resolving) runs every start; bwrap/pasta
   missing, bad login, failed test or agent start failure: others get
   `SANDBOX_UNAVAILABLE_REPLY` with no turn, logged once; owner's DM works.
   `agent.sandbox: none` = one process as before, WARNING every start. acp-goose
