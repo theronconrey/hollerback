@@ -1765,7 +1765,7 @@ id = "G8.2"
 milestone = "M8"
 title = "Gate hardening"
 outcome = "The 11 findings validated 2026-12-13 against hollerback's own gate tool. (1) Every core rule has a self-test that fails when the rule is removed: a mutation script applies each removal to a copy of gate.py and requires the self-tests to fail (no review not blocking; manual checks not required; check, review and attest freshness; fresh() without the ancestor test; clean tree in review, attest and close; expect_exit ignored and a changed expect_exit not stale; review --base ancestry; lint errors for duplicate goal, unknown milestone, cmd check without run; a dropped goal checked; severity not validated). (2) lint rejects `paths` that is not a list of strings or matches nothing tracked, and a non-integer expect_exit or a non-positive-number timeout. (3) A findings file that isn't a JSON list of objects, invalid TOML, or a [goal]/[milestone] written as a single table gives a clean error (exit 2), never a traceback. (4) Reviewer and checker names are compared case- and whitespace-insensitively. (5) Identifier redaction covers every stored field: finding file/ref/any key, --method, --by, attest --by, and the stored output tail of a check. (6) A check that times out has its whole process group killed. (7) The bare 10-11 digit pattern no longer flags Unix timestamps or 32-bit maxima, still flags E.164 numbers. (8) Test hygiene: no fixed temp names, GATE_ACTOR restored. Review base ancestry (F5) and G0.2's lint paths (F11) are documented as known limits in PROCESS.md."
-depends = ["G8.0"]
+depends = ["G8.1"]
 paths = ["scripts/gate.py", "tests/test_gate.py", "tests/gate_mutants.py", "docs/roadmap/PROCESS.md"]
 
   [[goal.check]]
