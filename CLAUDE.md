@@ -138,11 +138,15 @@ interactive sessions only. Decisions: `docs/roadmap/decisions/channel-spike.md`.
   Bash and cron) at new, resume and load; the owner's DM gets none. Non-owner
   DMs go to the agent behind `dm_prompt` (never starting with "/": no slash
   commands such as /list-agents); the owner's DM is unprefixed. A reopen that can't carry it (`REOPEN_RESTRICTS_TOOLS`) starts
-  fresh. goose: no-op.
+  fresh. goose: no-op. G8.3 adds no MCP servers or connectors: `strictMcpConfig`,
+  `mcpServers: {}`, `ENABLE_CLAUDEAI_MCP_SERVERS=0` in `env` and
+  `settings.env`, `settings.disableClaudeAiConnectors`, `mcp__*` disallowed,
+  ACP `mcpServers: []` at new/resume/load (`docs/roadmap/decisions/connectors.md`).
 - Sessions persist per (gateway account, agent command, cwd) in
   `agent.sessions_file`, so the owner's DM and the shared sessions have
   different keys (prune at start keeps both); the shared key ends with
-  `SHARED_SESSIONS_VERSION`, so 0.5.5-era shared sessions aren't resumed;
+  `SHARED_SESSIONS_VERSION` (bumped when shared sessions lose access:
+  `tools:shared-2` in 0.5.7), so older shared sessions aren't resumed;
   resumed with session/resume or session/load.
 - Typing indicator (G8.1): `AgentRouter` takes a `typing(conversation, on)`
   callback (`Gateway._send_typing`: DM by ACI, group by groupId, signal-cli
