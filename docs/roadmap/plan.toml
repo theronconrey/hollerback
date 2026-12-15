@@ -1921,10 +1921,55 @@ draft = true
 [[goal]]
 id = "G8.7"
 milestone = "M8"
-title = "Sandbox the agent for non-owner sessions"
-outcome = "The backlog item: a second agent process for non-owner conversations inside a sandbox that sees only its directory, not the owner's home, keys or gateway state; refuses to start if the sandbox can't be set up; decision record; live test that a guest's approved read can't see the owner's home."
+title = "Non-owner sessions run in a bubblewrap sandbox"
+outcome = "decisions/sandbox.md. Non-owner conversations (contacts' DMs, groups, guests' turns) are served by a second claude-agent-acp process started under bwrap; the owner's DM keeps the current unsandboxed process. The sandbox sees read-only system paths, node and the claude-agent-acp install; read-write agent.shared_cwd and a private sandbox home; private /tmp, its own PID namespace, --die-with-parent; never the owner's home, ~/.claude, ~/.ssh, ~/.config/hollerback, the gateway state or agent.cwd. Its Claude login is an API key from agent.shared_api_key_file (agent.shared_login: owner opts in to copying the owner's login, documented as exposing the account token). agent.sandbox: bwrap (default) or none. At start a self-test sandbox must fail to read a canary file in the owner's home; if bwrap is missing or the test fails, non-owner conversations get a fixed unavailable reply and the log says why, while the owner's DM keeps working; none runs them unsandboxed with a warning at every start. hollerback doctor reports the sandbox state. The README covers installing bubblewrap and the network caveat. Version 0.5.9."
 depends = ["G8.4"]
-draft = true
+paths = ["src/hollerback", "tests", "README.md", "pyproject.toml"]
+
+  [[goal.check]]
+  id = "launch"
+  desc = "test *sandbox_launch*: the bwrap command line binds only the allowed paths (read-only system, node and claude-agent-acp; read-write shared_cwd and the sandbox home), adds private /tmp, --unshare-pid and --die-with-parent, never binds the owner's home or agent.cwd; non-owner conversations go to the sandboxed process and the owner's DM to the other"
+  run = "uv run pytest -q -k sandbox_launch"
+
+  [[goal.check]]
+  id = "real-bwrap"
+  desc = "test *sandbox_real*: with the real bwrap, a process started by the launcher can't read a canary file in a temp HOME standing in for the owner's, can read and write a file in shared_cwd, and the self-test passes; skipped with a clear reason if bwrap is absent"
+  run = "uv run pytest -q -k sandbox_real"
+
+  [[goal.check]]
+  id = "fail-closed"
+  desc = "test *sandbox_unavailable*: bwrap missing or the self-test failing gives non-owner conversations the fixed unavailable reply with no agent turn, logs why, and leaves the owner's DM working; agent.sandbox none runs them unsandboxed with a warning"
+  run = "uv run pytest -q -k sandbox_unavailable"
+
+  [[goal.check]]
+  id = "login"
+  desc = "test *sandbox_login*: the sandboxed agent gets the key from agent.shared_api_key_file (file must be 0600 and ours; missing or unreadable fails non-owner conversations closed); shared_login owner copies only the owner's login file into the sandbox home and warns; the key never appears in logs or argv"
+  run = "uv run pytest -q -k sandbox_login"
+
+  [[goal.check]]
+  id = "doctor"
+  desc = "test *sandbox_doctor*: hollerback doctor reports the sandbox mode, whether bwrap is present and whether the self-test passes"
+  run = "uv run pytest -q -k sandbox_doctor"
+
+  [[goal.check]]
+  id = "docs"
+  desc = "README documents the sandbox, installing bubblewrap, agent.shared_api_key_file and upgrading to 0.5.9"
+  run = "grep -q 'Upgrading from 0.5.8 to 0.5.9' README.md && grep -q 'bubblewrap' README.md && grep -q 'shared_api_key_file' README.md"
+
+  [[goal.check]]
+  id = "version"
+  desc = "version bumped to 0.5.9 or a later 0.5.x"
+  run = "grep -qE '^version = \"0\\.5\\.(9|[1-9][0-9])' pyproject.toml"
+
+  [[goal.check]]
+  id = "tests"
+  desc = "full suite passes"
+  run = "uv run pytest -q"
+
+  [[goal.check]]
+  id = "live"
+  kind = "manual"
+  desc = "the 0.5.9 build as the owner's gateway with a shared API key: in the Testing group the agent can't read a file in the owner's home or ~/.config/hollerback (no such file from its point of view), can use its conversation directory, and the owner's DM still reaches the repo"
 
 [[goal]]
 id = "G8.8"
@@ -1988,3 +2033,9 @@ title = "Found in the G6.12 live check 2026-12-14: non-owner sessions still load
 
 [[backlog]]
 title = "Flaky test seen 2026-12-15 in a full run during G8.2: tests/test_agent_permissions.py::test_acp_permission_timeout_and_cancel_cancel_answers_cancelled failed once and passed alone 3 times and in the rerun; find the timing dependency."
+
+[[backlog]]
+title = "Container launcher for the sandbox (decisions/sandbox.md 7): agent.sandbox: container runs the shared agent under podman run -i / docker run -i with only shared_cwd mounted and its own API key, for macOS, Windows and hosts where bubblewrap is blocked (containers, locked-down servers)."
+
+[[backlog]]
+title = "Official container image for the whole gateway (gateway, signal-cli, agent) as a deployment option for assistant use; note that the owner's DM then only sees mounted volumes."
