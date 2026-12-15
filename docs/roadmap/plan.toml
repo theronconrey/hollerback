@@ -1915,8 +1915,39 @@ draft = true
 id = "G8.6"
 milestone = "M8"
 title = "Progress notes and a status reply"
-outcome = "During a long turn the sender gets a short note after N seconds and when a tool prompt is waiting on the owner; a `status` DM from the owner is answered by the gateway itself (running turns, open permission requests, queue lengths) without involving the agent."
-draft = true
+outcome = "Owner request 2026-12-13/14: long agent turns look hung on Signal. (1) Progress notes: when an agent turn has run for agent.progress_after seconds (default 60) without a reply, the sender gets one short fixed note (e.g. 'Still working on it.'), and another after each further agent.progress_every seconds (default 300, 0 = never), at most agent.progress_max notes per turn (default 3); when a permission prompt for that turn is waiting on the owner, the sender of a non-owner conversation is told once that it's waiting for the owner's approval (never what the tool is) and the owner's own DM is not (they have the prompt). Notes go only to conversations the router is answering, after a trust re-check, and never contain agent text; agent.progress_after 0 turns notes off. (2) Status: a DM from the owner that is exactly `status` (case-insensitive, trimmed) is answered by the gateway itself, never passed to the agent or buffered: version, uptime, signal stream connected, agent backend state, running turns (conversation kind and how long, groups by name flattened, contacts by number or ACI prefix, never message text), queued messages per conversation, open permission requests (code, tool kind, age), and the sandbox state if any. Only the owner's DM gets it; from anyone else `status` is ordinary chat."
+depends = ["G8.1"]
+paths = ["src/hollerback", "tests", "README.md"]
+
+  [[goal.check]]
+  id = "progress"
+  desc = "test *progress_notes*: a long turn sends the first note after progress_after, repeats every progress_every up to progress_max, stops when the reply is sent or the turn ends any way, re-checks trust before each, and never includes agent text; 0 turns it off"
+  run = "uv run pytest -q -k progress_notes"
+
+  [[goal.check]]
+  id = "waiting"
+  desc = "test *progress_waiting*: a pending permission prompt in a non-owner turn tells the sender once that it's waiting for the owner, without naming the tool; the owner's DM gets no such note"
+  run = "uv run pytest -q -k progress_waiting"
+
+  [[goal.check]]
+  id = "status"
+  desc = "test *status_reply*: the owner's exact `status` DM gets the gateway's own report (running turns, queues, open prompts, stream and backend state) with no message text and no full phone numbers; it is not buffered or sent to the agent; `status` from a contact or in a group is ordinary chat"
+  run = "uv run pytest -q -k status_reply"
+
+  [[goal.check]]
+  id = "docs"
+  desc = "README documents progress notes, their settings and the status reply"
+  run = "grep -q 'progress_after' README.md && grep -qi 'status' README.md"
+
+  [[goal.check]]
+  id = "tests"
+  desc = "full suite passes"
+  run = "uv run pytest -q"
+
+  [[goal.check]]
+  id = "live"
+  kind = "manual"
+  desc = "on the owner's phone: a long turn in the DM shows a progress note, and `status` returns the gateway's report while a turn is running"
 
 [[goal]]
 id = "G8.7"
@@ -1978,6 +2009,29 @@ title = "Trust profiles: per-conversation MCP servers and tools"
 outcome = "decisions/connectors.md, step 4, after the sandbox. A hollerback-owned MCP catalog (each server with its own per-audience credential, never ~/.claude); named profiles bound to conversations giving allow/ask/deny per tool and per surface (owner DM, contact DM, group, guest), defaults read allow, write ask, delete deny, unannotated tools count as delete; effective scope is the overlap of the profile and the sender's role; groups opt in; the owner chooses share or keep private for a tool result in a group; an explain command in the owner's DM; optional expiry. May split in two."
 depends = ["G8.7"]
 draft = true
+
+[[goal]]
+id = "G8.9"
+milestone = "M8"
+title = "MCP start-up failure is loud; the flaky permission test is fixed"
+outcome = "Two backlog items. (1) Found with mcp 2.3.0 in G6.7: the MCP server task's failure was only logged at shutdown ('Task exception was never retrieved'). Now a failure of the MCP task is logged at ERROR when it happens, with the exception, and get_signal_identity / doctor / the status reply (if present) show the MCP server as failed; the gateway keeps running for agent backends. (2) tests/test_agent_permissions.py::test_acp_permission_timeout_and_cancel_cancel_answers_cancelled failed under load twice (2026-12-15); find the timing dependency and make the test deterministic without weakening what it checks."
+depends = ["G8.2"]
+paths = ["src/hollerback", "tests"]
+
+  [[goal.check]]
+  id = "mcp-fail"
+  desc = "test *mcp_start_failure*: an MCP server task that raises at start is logged at ERROR immediately (not at shutdown), the gateway keeps serving, and doctor reports it"
+  run = "uv run pytest -q -k mcp_start_failure"
+
+  [[goal.check]]
+  id = "flaky"
+  desc = "tests/stress_flaky.sh: the previously flaky test passes 30 times in a row while 4 busy loops load the CPU"
+  run = "sh tests/stress_flaky.sh"
+
+  [[goal.check]]
+  id = "tests"
+  desc = "full suite passes"
+  run = "uv run pytest -q"
 
 [[goal]]
 id = "G8.GATE"
