@@ -1,4 +1,5 @@
-"""G6.11: a guest's approved tools run without asking only inside agent.shared_cwd."""
+"""G6.11: a guest's approved tools run without asking only inside agent.shared_cwd,
+and since G8.4 only inside their conversation's own directory there."""
 
 import asyncio
 import os
@@ -20,7 +21,9 @@ CONV = GROUP_PREFIX + "Z3JvdXAtaWQtZm9yLXRlc3RzLW9ubHktMDAwMDAwMDA="
 
 @pytest.fixture
 def shared(tmp_path):
-    d = tmp_path / "shared"
+    # G8.4: the session's cwd is the conversation's own directory under shared_cwd
+    (tmp_path / "shared").mkdir(mode=0o700)
+    d = tmp_path / "shared" / "conv-own"
     d.mkdir(mode=0o700)
     (d / "sub").mkdir()
     (d / "notes.txt").write_text("hi")
@@ -33,7 +36,7 @@ def shared(tmp_path):
 
 async def scoped_gateway(tmp_path, shared, tools="read,edit,search"):
     fake = FakeBackend(hold=True)
-    fake.shared_cwd = str(shared)
+    fake.shared_cwd = str(shared.parent)
     g, store = build(tmp_path, fake, tools=tools)
     asked = broker_spy(g)
     await running_turn(g, fake, GUEST)
@@ -89,10 +92,13 @@ async def test_guest_scope_relative_without_cwd_or_no_shared_cwd_asks(tmp_path, 
     g, fake, asked = await scoped_gateway(tmp_path, shared)
     try:
         assert await g._ask_permission(req(["notes.txt"], cwd=None)) is False
-        assert await g._ask_permission(req([str(shared / "notes.txt")], cwd=str(tmp_path))) is ALLOW_UNCACHED
+        # a session cwd that isn't a conversation directory under shared_cwd: never automatic
+        assert await g._ask_permission(req([str(shared / "notes.txt")], cwd=str(tmp_path))) is False
+        assert await g._ask_permission(req([str(shared / "notes.txt")], cwd=str(shared.parent))) is False
+        assert await g._ask_permission(req([str(shared / "notes.txt")], cwd=str(shared))) is ALLOW_UNCACHED
         del fake.shared_cwd  # a backend that doesn't name a shared directory: never automatic
         assert await g._ask_permission(req([str(shared / "notes.txt")], cwd=str(shared))) is False
-        assert len(asked) == 2
+        assert len(asked) == 4
     finally:
         await finish(g, fake)
 
@@ -171,8 +177,8 @@ async def test_guest_scope_end_to_end(tmp_path, agent_log):  # noqa: F811
     g, _ = build(tmp_path, b, tools="read")
     await asyncio.wait_for(g._router.start(), 30)
     try:
-        (shared / "notes.txt").write_text("hi")
-        await g._handle(gmsg(GUEST, f"read {shared / 'notes.txt'}", 1))
+        own = Path(b._cwd_for(GROUP_PREFIX + "Z3JvdXAtaWQtZm9yLXRlc3RzLW9ubHktMDAwMDAwMDA="))  # G8.4
+        await g._handle(gmsg(GUEST, f"read {own / 'notes.txt'}", 1))
         await until(lambda: agent_log("answer"))
         assert agent_log("answer")[0]["picked"] == "opt-allow"
         g._signal.send.assert_not_called()

@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
 import json
 import logging
 import os
@@ -86,8 +87,14 @@ SHARED_ENV = {"CLAUDE_CODE_DISABLE_BACKGROUND_TASKS": "1", "CLAUDE_CODE_DISABLE_
 # may use shrinks: tools:shared-1 (0.5.6) sessions were made with the owner's
 # connectors and MCP servers, those stored by 0.5.5 or earlier with every
 # tool (and may hold a background agent), so neither is resumed (and their
-# keys are pruned at start). The owner's DM key is unchanged.
-SHARED_SESSIONS_VERSION = "tools:shared-2"
+# keys are pruned at start). tools:shared-2 (0.5.7) sessions all started in
+# the common shared_cwd; from tools:shared-3 (0.5.8) each conversation has its
+# own directory. The owner's DM key is unchanged.
+SHARED_SESSIONS_VERSION = "tools:shared-3"
+# G8.4: a non-owner conversation's directory under shared_cwd is
+# CONVERSATION_DIR_PREFIX + the first 32 hex digits of sha256 of the gateway
+# account and the conversation id: stable, and it reveals neither.
+CONVERSATION_DIR_PREFIX = "conv-"
 REOPEN_TIMEOUT = 60.0  # seconds for session/list pages and session/resume or load
 REOPEN_ATTEMPTS = 3  # transient reopen failures in a row before a new session is used
 MAX_LIST_PAGES = 50
@@ -293,8 +300,25 @@ class AcpStdioBackend:
             "env": dict(SHARED_ENV),
             # ours last: the CLAUDE_MODEL_CONFIG fragment can't replace them
             "settings": {**self._model_settings, "env": dict(SHARED_ENV),
-                         "disableClaudeAiConnectors": True},
+                         "disableClaudeAiConnectors": True,
+                         "permissions": {"deny": self._dot_deny(self._cwd_for(conversation))}},
         }}}
+
+    @staticmethod
+    def _dot_deny(cwd: str) -> list[str]:
+        """G8.4: deny rules for reading, editing and writing dot paths (.claude,
+        .mcp.json, .env, .git, ...) anywhere in the session's directory: Edit
+        rules cover Write and NotebookEdit, Read rules Grep and Glob too.
+        "//" starts an absolute path in a rule; the real path is added when it
+        differs, so a symlink in shared_cwd's path can't step around them.
+        Checked with the CLI of claude-agent-acp 0.89.1: a Read of .claude/x
+        or .env is "in a directory that is denied", notes.txt reads."""
+        roots = [os.path.normpath(cwd)]
+        real = os.path.realpath(cwd)
+        if real != roots[0]:
+            roots.append(real)
+        return [f"{tool}(/{root}/{pattern})" for root in roots for tool in ("Read", "Edit")
+                for pattern in ("**/.*", "**/.*/**")]
 
     def _is_owner_dm(self, conversation: str) -> bool:
         # a DM's conversation is the sender's ACI; a group's is "group:<id>"
@@ -309,7 +333,55 @@ class AcpStdioBackend:
         return "agent.permission_mode"
 
     def _cwd_for(self, conversation: str) -> str:
-        return self._cwd if self._is_owner_dm(conversation) else self._shared_cwd
+        """The owner's DM: agent.cwd. Every other conversation: its own
+        directory under agent.shared_cwd (G8.4); without a separate shared_cwd
+        (tests, embedders) agent.cwd, as before."""
+        if self._is_owner_dm(conversation):
+            return self._cwd
+        if not self._separate_cwd:
+            return self._shared_cwd
+        return os.path.join(self._shared_cwd, self._conversation_dir_name(conversation))
+
+    def _conversation_dir_name(self, conversation: str) -> str:
+        # a DM's id is an ACI, compared case-blind; a group id is base64, kept as is
+        conv = conversation.strip()
+        if not conv.startswith("group:"):
+            conv = conv.lower()
+        digest = hashlib.sha256(json.dumps([self._namespace, conv]).encode()).hexdigest()
+        return CONVERSATION_DIR_PREFIX + digest[:32]
+
+    def _check_cwd(self, conversation: str) -> None:
+        """Before each new or reopened session: a non-owner conversation's
+        shared_cwd and its own directory are made or checked (SharedCwdError
+        fails that session closed). The owner's DM: nothing to check."""
+        if self._is_owner_dm(conversation):
+            return
+        self._make_shared_cwd()
+        if self._separate_cwd:
+            self._make_conversation_dir(self._cwd_for(conversation))
+
+    def _make_conversation_dir(self, path: str) -> None:
+        """A conversation's directory is created 0700 when missing. An existing
+        one must be a real directory (not a symlink) owned by this user with
+        nothing for group or others; otherwise SharedCwdError, and it is never
+        chmodded."""
+        try:
+            os.mkdir(path, 0o700)
+            os.chmod(path, 0o700)  # whatever the umask
+        except FileExistsError:
+            pass
+        st = os.lstat(path)
+        what = f"the conversation directory {path} under agent.shared_cwd"
+        if stat.S_ISLNK(st.st_mode):
+            raise SharedCwdError(f"{what} is a symlink; remove it and hollerback makes a new one")
+        if not stat.S_ISDIR(st.st_mode):
+            raise SharedCwdError(f"{what} is not a directory")
+        if st.st_uid != os.getuid():
+            raise SharedCwdError(f"{what} is not owned by this user (uid {os.getuid()})")
+        if stat.S_IMODE(st.st_mode) & 0o077:
+            raise SharedCwdError(
+                f"{what} is open to group or others (mode {stat.S_IMODE(st.st_mode):o}); "
+                "run chmod 700 on it")
 
     def _key_for(self, conversation: str) -> str:
         return self._agent_key if self._is_owner_dm(conversation) else self._shared_key
@@ -354,10 +426,50 @@ class AcpStdioBackend:
             raise SharedCwdError(
                 f"agent.shared_cwd {path} is or contains agent.cwd; others' sessions need their own")
 
+    def _settings_files(self) -> list[Path]:
+        """The Claude Code settings files a non-owner session would load that
+        hollerback can see: the user's (CLAUDE_CONFIG_DIR, if the agent
+        inherits it, else ~/.claude) and project/local ones in shared_cwd and
+        in each conversation directory."""
+        home = Path(self._env.get("HOME") or os.environ.get("HOME") or Path.home())
+        config = Path(self._env["CLAUDE_CONFIG_DIR"]) if self._env.get("CLAUDE_CONFIG_DIR") else home / ".claude"
+        files = [config / "settings.json"]
+        roots = [Path(self._shared_cwd)]
+        try:
+            roots += sorted(p for p in Path(self._shared_cwd).iterdir()
+                            if p.name.startswith(CONVERSATION_DIR_PREFIX) and p.is_dir() and not p.is_symlink())
+        except OSError:
+            pass
+        for root in roots:
+            files += [root / ".claude" / "settings.json", root / ".claude" / "settings.local.json"]
+        return files
+
+    def _warn_wide_settings(self) -> None:
+        """G8.4 review F1: a non-owner session asks before reading another
+        conversation's directory only while nothing it loads widens what it
+        may read. Warn (best effort, never fatal) about allow rules for file
+        tools, or additionalDirectories, that cover shared_cwd or a parent of
+        it. Only the file and the rule are logged."""
+        try:
+            home = self._env.get("HOME") or os.environ.get("HOME") or str(Path.home())
+            for path in self._settings_files():
+                for rule in wide_settings_rules(path, self._shared_cwd, home):
+                    # %r: a rule is file content, and a newline in it can't forge a log line
+                    log.warning("%s allows %r, which covers agent.shared_cwd: every conversation but your "
+                                "own DM may read other conversations' directories without asking", str(path), rule)
+        except Exception as e:  # never stop the gateway over this
+            log.debug("Could not check Claude settings for wide allow rules: %s", e)
+
     # ── lifecycle ────────────────────────────────────────────────────────────
+
+    # whether the agent loads Claude Code settings files (claude-agent-acp:
+    # settingSources user, project, local); goose serve doesn't
+    LOADS_CLAUDE_SETTINGS = True
 
     async def start(self) -> None:
         await asyncio.to_thread(self._make_shared_cwd)
+        if self.LOADS_CLAUDE_SETTINGS and self._separate_cwd:
+            await asyncio.to_thread(self._warn_wide_settings)
         await self._prune_stale_sessions()
         async with self._lock:
             await self._spawn()
@@ -487,8 +599,7 @@ class AcpStdioBackend:
                 sid = await self._reopen(conn, conversation)
                 if sid is None:
                     cwd = self._cwd_for(conversation)
-                    if cwd == self._shared_cwd:
-                        await asyncio.to_thread(self._make_shared_cwd)  # re-checked per new session
+                    await asyncio.to_thread(self._check_cwd, conversation)  # re-checked per new session
                     resp = await conn.new_session(cwd=cwd, mcp_servers=[], **self._session_meta(conversation))
                     await self._set_mode(conn, resp, conversation)
                     sid = resp.session_id
@@ -643,10 +754,9 @@ class AcpStdioBackend:
             await self._forget(conversation, stored)
             return None
         cwd = self._cwd_for(conversation)
-        if cwd == self._shared_cwd:
-            # checked again before every reopen; a failure fails this turn and
-            # keeps the stored session
-            await asyncio.to_thread(self._make_shared_cwd)
+        # checked again before every reopen; a failure fails this turn and
+        # keeps the stored session
+        await asyncio.to_thread(self._check_cwd, conversation)
         try:
             if self._can_list and stored not in await self._listed(conn, cwd):
                 log.info("Agent no longer has session %s; starting a new one for %s", stored, conversation)
@@ -851,6 +961,77 @@ def _model_config_settings(raw: str | None) -> dict:
     def truthy(v) -> bool:  # JavaScript's: {} and [] count, 0, "", false and null don't
         return v is not None and v is not False and v != 0 and v != ""
     return {k: parsed[k] for k in ("modelOverrides", "availableModels") if truthy(parsed.get(k))}
+
+
+FILE_TOOLS = ("Read", "Edit", "Write", "MultiEdit", "NotebookEdit", "Glob", "Grep")
+_GLOB_CHARS = set("*?[{")
+
+
+def wide_settings_rules(path: Path, shared_cwd: str, home: str) -> list[str]:
+    """Every permissions.allow rule for Bash, the ones for file tools and the
+    permissions.additionalDirectories entries in the settings file at path
+    that cover shared_cwd or a directory above it (or, for directories, one
+    inside it). Unreadable or malformed files: none. A rule's path follows
+    Claude Code's syntax: "//abs", "~/home-relative", "/settings-relative"
+    (checked both against the settings root and as absolute), else relative
+    to a conversation directory (the session's cwd)."""
+    try:
+        data = json.loads(Path(path).read_text())
+        perms = data.get("permissions") if isinstance(data, dict) else None
+    except (OSError, ValueError, UnicodeDecodeError):
+        return []
+    if not isinstance(perms, dict):
+        return []
+    shared = os.path.realpath(shared_cwd)
+    conv = os.path.join(shared, CONVERSATION_DIR_PREFIX + "x")  # where a session's relative paths start
+    # the directory a "/path" rule is relative to: the project root for
+    # <root>/.claude/settings*.json, the config directory's parent for the user's
+    root = os.path.dirname(os.path.dirname(os.path.abspath(path)))
+
+    def covers(base: str) -> bool:
+        base = os.path.realpath(base)
+        return path_contains(base, shared)
+
+    found = []
+    for rule in perms.get("allow") or []:
+        if not isinstance(rule, str):
+            continue
+        tool, _, rest = rule.partition("(")
+        if tool.strip() == "Bash":
+            # any allowed command can read anything (cat, grep, find, ...):
+            # not judged, every Bash allow rule widens a non-owner session
+            found.append(rule)
+            continue
+        if tool.strip() not in FILE_TOOLS:
+            continue
+        pattern = rest[:-1].strip() if rest.endswith(")") else ""
+        if pattern in ("", "*", "**", "**/*"):  # every file
+            found.append(rule)
+            continue
+        parts = pattern.split("/")
+        static = []
+        for part in parts:
+            if any(c in _GLOB_CHARS for c in part):
+                break
+            static.append(part)
+        prefix = "/".join(static)
+        if pattern.startswith("//"):
+            bases = ["/" + prefix.lstrip("/")]
+        elif pattern.startswith("~/") or pattern == "~":
+            bases = [os.path.join(home, prefix[2:])]
+        elif pattern.startswith("/"):
+            bases = [os.path.join(root, prefix.lstrip("/")), prefix or "/"]
+        else:
+            bases = [os.path.join(conv, prefix)]
+        if any(covers(b) for b in bases):
+            found.append(rule)
+    for entry in perms.get("additionalDirectories") or []:
+        if isinstance(entry, str) and entry:
+            d = os.path.realpath(os.path.expanduser(entry if os.path.isabs(os.path.expanduser(entry))
+                                                    else os.path.join(root, entry)))
+            if path_contains(d, shared) or path_contains(shared, d):
+                found.append(f"additionalDirectories {entry}")
+    return found
 
 
 def _cancelling() -> bool:
