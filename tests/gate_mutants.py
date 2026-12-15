@@ -26,6 +26,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 GATE = ROOT / "scripts" / "gate.py"
 TESTS = ROOT / "tests" / "test_gate.py"
+# Generous: the slowest mutant (timeout-same-session) fails its test after
+# about 30-40 s. Hitting this limit is an ERROR, not a kill.
 RUN_TIMEOUT = 300
 
 MUTANTS: list[tuple[str, str, str]] = [
@@ -111,8 +113,14 @@ MUTANTS: list[tuple[str, str, str]] = [
     ("timeout-kills-leader-only", "os.killpg(proc.pid, sig)", "proc.send_signal(sig)"),
     ("timeout-same-session", "start_new_session=True,", "start_new_session=False,"),
     # G8.2: bare 10-digit runs are ids or timestamps, 1+NANP is a phone number
-    ("pii-flags-bare-10-digits", r'r"(?<![\d-])\b1[2-9]\d{2}[2-9]\d{6}\b(?![\d-])"', r'r"(?<![\d-])\b1?\d{10}\b(?![\d-])"'),
-    ("pii-misses-nanp-11", r'r"(?<![\d-])\b1[2-9]\d{2}[2-9]\d{6}\b(?![\d-])"', r'r"(?!)"'),
+    ("pii-flags-bare-10-digits", r"1?[2-9]\d{2}[2-9]\d{6}\b(?![\d-])", r"1?\d{10}\b(?![\d-])"),
+    ("pii-misses-bare-nanp", r'r"(?<![\d-])\b(?!(?:2147483647|', r'r"(?!)(?!(?:2147483647|'),
+    ("pii-no-32bit-exemption", r"(?!(?:2147483647|2147483648|4294967295|4294967296)\b)", ""),
+    ("redact-uuid-prefix-only", '    text = _REDACT_FIRST.sub("[redacted]", text)\n', ""),
+    # review round 1: findings types, history fallback only for closed goals
+    # the reset keeps an unhashable severity (["low"]) out of `sev in MUST_FIX`
+    ("findings-bad-severity-used", "            sev = None\n", ""),
+    ("history-fallback-for-open-goals", "if not found and closed:", "if not found:"),
 ]
 
 
@@ -141,6 +149,19 @@ def run_tests(source: str) -> tuple[int | None, str]:
             return None, f"timed out after {RUN_TIMEOUT}s"
         lines = (proc.stdout + proc.stderr).strip().splitlines()
         return proc.returncode, lines[-1] if lines else ""
+
+
+def classify(rc: int | None) -> str:
+    """pytest's exit code -> killed (1: tests failed), survived (0), or error.
+
+    Anything else (2 interrupted or collection error, 3 internal error, 4 usage,
+    5 no tests, a timeout) says nothing about the rule, so it is an error.
+    """
+    if rc == 1:
+        return "killed"
+    if rc == 0:
+        return "SURVIVED"
+    return "ERROR"
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -176,19 +197,23 @@ def main(argv: list[str] | None = None) -> int:
         results = list(pool.map(one, mutants))
 
     width = max(len(name) for name, _, _ in results)
-    survivors = []
+    survivors, errors = [], []
     print(f"{'mutant':<{width}}  result    tests")
     for name, rc, last in results:
-        # a timeout counts as killed: the tests did not pass
-        killed = rc != 0
-        if not killed:
+        result = classify(rc)
+        if result == "SURVIVED":
             survivors.append(name)
-        print(f"{name:<{width}}  {'killed' if killed else 'SURVIVED':<8}  {last}")
-    print(f"\n{len(results) - len(survivors)}/{len(results)} mutants killed")
+        elif result == "ERROR":
+            errors.append(name)
+            last = f"exit {rc}: {last}" if rc is not None else last
+        print(f"{name:<{width}}  {result:<8}  {last}")
+    killed = len(results) - len(survivors) - len(errors)
+    print(f"\n{killed}/{len(results)} mutants killed")
     if survivors:
         print("surviving mutants (a rule with no test that fails without it): " + ", ".join(survivors))
-        return 1
-    return 0
+    if errors:
+        print("mutants with no test verdict (collection error, crash or timeout): " + ", ".join(errors))
+    return 1 if survivors or errors else 0
 
 
 if __name__ == "__main__":

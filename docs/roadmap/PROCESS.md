@@ -207,9 +207,11 @@ tree never count toward a gate.
 
 `lint` runs before every command. Besides ids, milestones, dependencies and
 checks, it requires: `paths` a list of non-empty strings, each matching a
-tracked file now or in HEAD's history (git pathspecs, so a directory or a glob
-works; drafts and dropped goals are exempt, and a goal that only creates new
-files lists their directory until they exist); `expect_exit` an integer;
+tracked file (git pathspecs, so a directory or a glob works; drafts and
+dropped goals are exempt; a closed goal's path may also match a file in HEAD's
+history, since files are removed later; a goal that creates new files, or
+deletes all of a path's files, lists an existing parent directory instead);
+`expect_exit` an integer;
 `timeout` a positive number of seconds. Each `[[milestone]]`, `[[goal]]` and
 `[[goal.check]]` must be an array-of-tables entry. Invalid TOML, malformed
 findings and these shapes are clean errors (exit 2). A check that times out

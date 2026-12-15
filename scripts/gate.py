@@ -58,15 +58,17 @@ class GateError(Exception):
 # Receipts are committed and may be public. No stored field may carry personal
 # identifiers: phone numbers (+E.164 with any separators, formatted national
 # numbers, 11-digit 1+NANP) or Signal ACIs/UUIDs (also partial 8-hex prefixes
-# followed by "-" or an ellipsis). A bare 10-digit run is not flagged: it is
-# far more often a Unix timestamp or an id (4294967295) than a phone number.
+# followed by "-" or an ellipsis). Bare digit runs are flagged only when
+# NANP-shaped, so Unix timestamps and 32-bit limits (4294967295) pass.
 _PII_PATTERNS = (
     # +E.164, any separators; not right after U/u (U+2066-2069 is a Unicode
     # code point range, not a phone number)
     re.compile(r"(?<![Uu])\+\d[\d\s().-]{5,}\d"),
     re.compile(r"\(\d{3}\)\s*\d{3}[-.\s]\d{4}"),             # (212) 555-0123
     re.compile(r"\b\d{3}[-.\s]\d{3}[-.\s]\d{4}\b"),            # 212-555-0123, 212 555 0123
-    re.compile(r"(?<![\d-])\b1[2-9]\d{2}[2-9]\d{6}\b(?![\d-])"),  # bare 1+NANP, 12125550123
+    # bare NANP, 2125550123 or 12125550123 (Unix timestamps start with 1, so
+    # aren't NANP-shaped); 32-bit limits are NANP-shaped and exempt
+    re.compile(r"(?<![\d-])\b(?!(?:2147483647|2147483648|4294967295|4294967296)\b)1?[2-9]\d{2}[2-9]\d{6}\b(?![\d-])"),
     re.compile(r"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-"),          # full ACI / UUID
     re.compile(r"\b[0-9a-fA-F]{8}(?:-\.\.\.|\.\.\.|…|-…)"),    # partial ACI: 8-hex + ellipsis
     # Not flagged: a bare 8-hex prefix, which is indistinguishable from a
@@ -81,7 +83,14 @@ def find_pii(text: str) -> list[str]:
     return hits
 
 
+# Redaction takes a whole UUID/ACI (and any hex tail after its 8-4- prefix) as
+# one unit first; the detection pattern only matches the prefix, which would
+# leave 20 hex digits of the ACI behind.
+_REDACT_FIRST = re.compile(r"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F-]*")
+
+
 def redact_pii(text: str) -> str:
+    text = _REDACT_FIRST.sub("[redacted]", text)
     for pat in _PII_PATTERNS:
         text = pat.sub("[redacted]", text)
     return text
@@ -206,22 +215,23 @@ def load_plan(root: Path) -> dict:
 
 
 def _tracked_matcher(root: Path):
-    """pathspec -> whether it matches a tracked file (cached per call).
+    """(pathspec, closed) -> whether it matches a tracked file (cached per call).
 
-    Tracked now (git ls-files), or in HEAD's history: a goal that deletes its
-    files, or a closed goal whose files were removed later, is not a typo.
+    Tracked now (git ls-files). For a closed goal, also a file in HEAD's
+    history: its files may be removed later, and that is not a typo. An open
+    goal must list paths that exist, or its receipts could never go stale.
     """
-    cache: dict[str, bool] = {}
+    cache: dict[tuple[str, bool], bool] = {}
 
-    def tracked(spec: str) -> bool:
-        if spec not in cache:
+    def tracked(spec: str, closed: bool) -> bool:
+        if (spec, closed) not in cache:
             proc = _git(root, "ls-files", "-z", "--", spec, check=False)
             found = proc.returncode == 0 and bool(proc.stdout.strip("\0"))
-            if not found:
+            if not found and closed:
                 proc = _git(root, "log", "-1", "--format=%H", "HEAD", "--", spec, check=False)
                 found = proc.returncode == 0 and bool(proc.stdout.strip())
-            cache[spec] = found
-        return cache[spec]
+            cache[(spec, closed)] = found
+        return cache[(spec, closed)]
 
     return tracked
 
@@ -269,8 +279,9 @@ def lint_plan(plan: dict, no_drafts_in: str | None = None, root: Path | None = N
         if not isinstance(paths, list) or not all(isinstance(p, str) and p.strip() for p in paths):
             errors.append(f"{gid}: paths must be a list of non-empty strings")
         elif tracked and not draft and not dropped:
+            closed = latest(read_receipts(root, gid), "close") is not None
             for spec in paths:
-                if not tracked(spec):
+                if not tracked(spec, closed):
                     errors.append(f"{gid}: path {spec!r} matches no tracked file")
         seen = set()
         for c in checks:
@@ -665,14 +676,22 @@ def validate_findings(findings: list) -> list[str]:
         if not isinstance(f, dict):
             errors.append(f"#{i}: each finding must be a JSON object")
             continue
-        label = f.get("id") or f"#{i}"
+        fid = f.get("id")
+        label = fid if isinstance(fid, str) and fid else f"#{i}"
+        if "id" in f and not isinstance(fid, str):
+            errors.append(f"{label}: id must be a string")
         sev, res = f.get("severity"), f.get("resolution")
-        if sev not in SEVERITIES:
+        # only known strings go on to the set checks below (a list isn't hashable)
+        if not isinstance(sev, str) or sev not in SEVERITIES:
             errors.append(f"{label}: severity must be one of {SEVERITIES}")
-        if res not in RESOLUTIONS:
+            sev = None
+        if not isinstance(res, str) or res not in RESOLUTIONS:
             errors.append(f"{label}: resolution must be one of {RESOLUTIONS}")
+            res = None
         if not f.get("summary"):
             errors.append(f"{label}: missing summary")
+        elif not isinstance(f["summary"], str):
+            errors.append(f"{label}: summary must be a string")
         if res in ("waived", "deferred") and not f.get("note"):
             errors.append(f"{label}: {res} needs a note explaining why")
         if res == "deferred" and not f.get("ref"):

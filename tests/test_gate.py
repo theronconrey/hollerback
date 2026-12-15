@@ -180,8 +180,9 @@ class StateTests(GateTestCase):
         self.assertEqual(self.state("G2"), "todo")
 
     def test_failing_check_blocks_close(self):
-        (self.root / "src/a.txt").unlink()
-        self.commit("remove")
+        # renamed, not deleted: an open goal's paths must still match tracked files
+        (self.root / "src/a.txt").rename(self.root / "src/b.txt")
+        self.commit("rename")
         code, out = self.gate("check", "G1")
         self.assertEqual(code, 1)
         self.assertIn("FAIL", out)
@@ -439,7 +440,7 @@ class PiiPatternTests(PiiAssertions, unittest.TestCase):
     def test_pii_codepoint_range_real_numbers_still_caught(self):
         self.assert_flags([
             "+15551234567", "call +1 (555) 123-4567", "tel:+15551234567", "number: +44 20 7946 0958",
-            "(555) 123-4567", "aaaaaaaa-0000-4000-8000-000000000001", "3df0db8c...",
+            "(555) 123-4567", "5555550123", "aaaaaaaa-0000-4000-8000-000000000001", "3df0db8c...",
             # G4.4 review F1: international numbers right after a letter or digit
             "id+4930901820", "acct+442079460958", "a+44 20 7946 0958", "7+15551234567", "x+33 1 09 75 83 51",
         ], True)
@@ -449,6 +450,7 @@ class PiiPatternTests(PiiAssertions, unittest.TestCase):
 
 EVIDENCE = "looked at src/a.txt, it says one"
 NUM = "+15555550123"  # a fictional test number
+ACI = "1b2c3d4e-5f60-4c3d-8e9f-0123456789ab"  # a made-up ACI
 
 
 class CoreRuleTests(GateTestCase):
@@ -607,9 +609,12 @@ class LintValidatesTests(GateTestCase):
         self.assertIn("G1: path 'nope/missing.py' matches no tracked file", errors)
         self.assertIn("G1: path 'untracked' matches no tracked file", errors)
         self.assertFalse(any("'src'" in e for e in errors), errors)
-        # a path whose files were deleted later is not a typo
+        # once its files are deleted, an open goal's path matches nothing...
         sh(self.root, "git", "rm", "-q", "src/a.txt")
         self.commit("delete")
+        self.assertIn("G1: path 'src' matches no tracked file", self.lint(lambda p: None))
+        # ...but a closed goal's path found in history is not a typo
+        gate.append_receipt(self.root, "G1", {"type": "close", "goal": "G1", "sha": self.head()})
         self.assertEqual(self.lint(lambda p: None), [])
         # globs are pathspecs too, as git diff reads them for staleness
         self.assertEqual(self.lint(lambda p: p["goal"][0].__setitem__("paths", ["src/*.txt"])), [])
@@ -656,6 +661,20 @@ class MalformedInputTests(GateTestCase):
                 self.assertEqual(code, 2, (content, verdict, out))
                 self.assertIn("findings", out)
                 self.assertNotIn("Traceback", out)
+        self.assertIsNone(gate.latest(gate.read_receipts(self.root, "G1"), "review"))
+
+    def test_malformed_input_finding_field_types(self):
+        self.gate("check", "G1", "--by", "author")
+        good = {"id": "F1", "severity": "low", "summary": "x", "resolution": "fixed"}
+        for bad in ({"severity": ["low"]}, {"severity": {"high": 1}}, {"resolution": ["fixed"]},
+                    {"resolution": {"open": 1}}, {"summary": ["x"]}, {"id": ["F1"]}, {"severity": 3}):
+            f = self.findings_file([{**good, **bad}])
+            for verdict in ("approve", "changes"):
+                code, out = self.gate(
+                    "review", "G1", "--base", self.base, "--verdict", verdict, "--findings", f, "--by", "r"
+                )
+                self.assertEqual(code, 2, (bad, verdict, out))
+                self.assertIn("review rejected", out)
         self.assertIsNone(gate.latest(gate.read_receipts(self.root, "G1"), "review"))
 
     def write_plan(self, text: str):
@@ -743,15 +762,27 @@ class RedactionAllFieldsTests(GateTestCase):
         self.assertIsNone(gate.latest(gate.read_receipts(self.root, "G1"), "attest"))
 
     def test_redaction_all_fields_check_tail(self):
-        self.edit_plan('run = "test -e src/a.txt"', f'run = "echo sender {NUM}; echo done"')
+        run = f"echo sender {NUM}; echo aci {ACI}; echo done"
+        self.edit_plan('run = "test -e src/a.txt"', f'run = "{run}"')
         code, out = self.gate("check", "G1")
         self.assertEqual(code, 0, out)
         raw = gate.receipts_file(self.root, "G1").read_text()
-        self.assertNotIn(NUM, raw.replace(f"echo sender {NUM}", ""))  # the plan's own run line is public already
+        rest = raw.replace(run, "")  # the plan's own run line is public already
+        self.assertNotIn(NUM, rest)
+        self.assertNotIn(ACI.split("-", 1)[1], rest)  # no hex tail of the ACI survives
         rec = gate.latest(gate.read_receipts(self.root, "G1"), "check")["checks"][0]
-        self.assertEqual(rec["tail"], "sender [redacted]\ndone")
+        self.assertEqual(rec["tail"], "sender [redacted]\naci [redacted]\ndone")
         # the hash still covers the real output
-        self.assertEqual(rec["output_sha256"], hashlib.sha256(f"sender {NUM}\ndone\n".encode()).hexdigest())
+        self.assertEqual(
+            rec["output_sha256"], hashlib.sha256(f"sender {NUM}\naci {ACI}\ndone\n".encode()).hexdigest()
+        )
+
+    def test_redaction_all_fields_whole_aci(self):
+        for text, want in ((f"x {ACI} y", "x [redacted] y"), (ACI.upper(), "[redacted]"),
+                           ("aci 1111aaaa… ok", "aci [redacted] ok"), ("sha 4b4d1d94 ok", "sha 4b4d1d94 ok")):
+            self.assertEqual(gate.redact_pii(text), want)
+        self.gate("check", "G1", "--by", "author")
+        self.assert_review_refused([{"id": "F1", "severity": "low", "summary": f"sender {ACI}", "resolution": "open"}])
 
 
 class TimeoutKillsGroupTests(GateTestCase):
@@ -791,16 +822,34 @@ class TimeoutKillsGroupTests(GateTestCase):
 
 class PiiNumbersTests(PiiAssertions, unittest.TestCase):
     def test_pii_numbers_ids_and_timestamps_not_flagged(self):
-        # bare 10-digit runs: Unix timestamps, 32-bit maxima, ids
+        # Unix timestamps (they start with 1, so aren't NANP-shaped), 32-bit limits
         self.assert_flags([
-            "1796782173", "ts 1796782173 at", "1796782173510", "4294967295", "max 2147483647", "id 9876543210",
+            "1796782173", "ts 1796782173 at", "1796782173510", "4294967295", "4294967296", "max 2147483647",
+            "2147483648", "id 1234567890",
+            # not NANP-shaped (exchange 123 starts with 1), so not flagged bare
+            "5551234567",
         ], False)
 
     def test_pii_numbers_phone_shaped_flagged(self):
         self.assert_flags([
             NUM, "+44 20 7946 0958", "(555) 555-0123", "555-555-0123", "555.555.0123", "555 555 0123",
-            "12125550123",
+            "12125550123", "2125550123",
+            # bare NANP-shaped 10 digits stay flagged, 555 numbers included: a
+            # bare run can't show it is a fictional 555-01xx number
+            "5555550123", "id 9876543210",
         ], True)
+
+
+class MutantScriptTests(unittest.TestCase):
+    def test_mutants_killed_only_by_failing_tests(self):
+        path = Path(__file__).resolve().parent / "gate_mutants.py"
+        spec = importlib.util.spec_from_file_location("gate_mutants", path)
+        mutants = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mutants)
+        self.assertEqual(mutants.classify(1), "killed")
+        self.assertEqual(mutants.classify(0), "SURVIVED")
+        for rc in (2, 3, 4, 5, -9, None):  # collection error, usage, no tests, signal, timeout
+            self.assertEqual(mutants.classify(rc), "ERROR", rc)
 
 
 if __name__ == "__main__":
