@@ -95,6 +95,12 @@ SHARED_SESSIONS_VERSION = "tools:shared-3"
 # CONVERSATION_DIR_PREFIX + the first 32 hex digits of sha256 of the gateway
 # account and the conversation id: stable, and it reveals neither.
 CONVERSATION_DIR_PREFIX = "conv-"
+# G8.7 review F6: the Claude Code setting sources a non-owner session loads
+# (claude-agent-acp's default is user, project, local; its options are spread
+# after that default). Checked with the CLI of claude-agent-acp 0.89.1: with
+# none, no settings file hooks or CLAUDE.md (user, ancestors, project) are
+# loaded, while the flag settings (hooks, env, permissions) still apply.
+NON_OWNER_SETTING_SOURCES: tuple[str, ...] = ()
 REOPEN_TIMEOUT = 60.0  # seconds for session/list pages and session/resume or load
 REOPEN_ATTEMPTS = 3  # transient reopen failures in a row before a new session is used
 MAX_LIST_PAGES = 50
@@ -318,6 +324,11 @@ class AcpStdioBackend:
             "tools": list(SHARED_TOOLS),
             "disallowedTools": list(SHARED_DISALLOWED_TOOLS),
             "strictMcpConfig": True,
+            # G8.7 review F6: no settings files and no CLAUDE.md at all (user,
+            # project, local: ~/.claude, every ancestor of the cwd, shared_cwd's
+            # .claude), which any approved command in one conversation could
+            # plant for all the others; the flag settings below still apply
+            "settingSources": list(NON_OWNER_SETTING_SOURCES),
             "mcpServers": {},
             "env": dict(SHARED_ENV),
             # ours last: the CLAUDE_MODEL_CONFIG fragment can't replace them
@@ -516,7 +527,9 @@ class AcpStdioBackend:
             log.warning(self._unsandboxed_warning)
         if self._serves != "owner":
             await asyncio.to_thread(self._make_shared_cwd)
-            if self.LOADS_CLAUDE_SETTINGS and self._separate_cwd:
+            # with no setting sources for non-owner sessions nothing in a
+            # settings file can widen them: the G8.4 warning is moot then
+            if self.LOADS_CLAUDE_SETTINGS and self._separate_cwd and NON_OWNER_SETTING_SOURCES:
                 await asyncio.to_thread(self._warn_wide_settings)
         await self._prune_stale_sessions()
         async with self._lock:

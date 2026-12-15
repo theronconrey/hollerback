@@ -103,11 +103,52 @@ def host_nameserver(resolv: str = "/etc/resolv.conf") -> str | None:
         with open(resolv) as f:
             for line in f:
                 parts = line.split()
-                if len(parts) >= 2 and parts[0] == "nameserver":
-                    return parts[1].split("%")[0]
+                if len(parts) >= 2 and parts[0] == "nameserver" and _is_ipv4(parts[1]):
+                    return parts[1]  # the sandbox is IPv4 only
     except OSError:
         return None
     return None
+
+
+def _is_ipv4(addr: str) -> bool:
+    import ipaddress
+    try:
+        return ipaddress.ip_address(addr).version == 4
+    except ValueError:
+        return False
+
+
+def host_addresses() -> list[str]:
+    """The host's own addresses but loopback (link-local IPv6 ones with their
+    interface): the self-test checks none is reachable from inside."""
+    import ipaddress
+    addrs = []
+    try:  # /proc/net/if_inet6: address, index, prefix length, scope, flags, name
+        with open("/proc/net/if_inet6") as f:
+            for line in f:
+                fields = line.split()
+                if len(fields) < 6:
+                    continue
+                hexaddr, name = fields[0], fields[5]
+                ip = ipaddress.IPv6Address(":".join(hexaddr[i:i + 4] for i in range(0, 32, 4)))
+                if not ip.is_loopback:
+                    addrs.append(f"{ip}%{name}" if ip.is_link_local else str(ip))
+    except (OSError, ValueError):
+        pass
+    ip_cmd = shutil.which("ip")
+    if ip_cmd:
+        try:
+            out = subprocess.run([ip_cmd, "-4", "-o", "addr", "show"], capture_output=True, text=True,
+                                 timeout=10).stdout
+            for line in out.splitlines():
+                parts = line.split()
+                if "inet" in parts:
+                    a = parts[parts.index("inet") + 1].split("/")[0]
+                    if not a.startswith("127."):
+                        addrs.append(a)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    return addrs
 
 
 def host_gateway(route: str = "/proc/net/route") -> str | None:
@@ -361,8 +402,11 @@ class Bwrap:
             raise SandboxError("the sandbox network needs setpriv and the host's nameserver")
         # every forwarding off: pasta's defaults (-T/-U auto, the gateway
         # mapped to the host) would reach the host's loopback services
+        # IPv4 only (review F8): over IPv6 the host's own link-local and
+        # global addresses are reachable, and so are its services on [::],
+        # without passing its firewall
         return [self.setpriv, "--pdeathsig", "KILL", "--",
-                self.pasta, "--config-net", "--quiet",
+                self.pasta, "--config-net", "--quiet", "--ipv4-only",
                 "-t", "none", "-u", "none", "-T", "none", "-U", "none",
                 "--map-host-loopback", "none", "--no-map-gw",
                 "--dns-forward", SANDBOX_DNS, "--dns-host", self.dns_host, "--"]
@@ -371,7 +415,9 @@ class Bwrap:
         """The command line around inner: pasta (the network), then bwrap.
         /tmp is a fresh tmpfs, mounted before the binds so a bind below /tmp
         (tests) stays visible."""
-        a = self.net_argv() + [self.bwrap, "--die-with-parent", "--new-session",
+        # --cap-drop ALL (review F7): under pasta the child is uid 0 in pasta's
+        # user namespace with CAP_SYS_ADMIN and CAP_NET_ADMIN there
+        a = self.net_argv() + [self.bwrap, "--die-with-parent", "--new-session", "--cap-drop", "ALL",
              "--unshare-pid", "--unshare-ipc", "--unshare-uts", "--unshare-cgroup-try",
              "--hostname", "hollerback-sandbox",
              "--tmpfs", "/tmp", "--proc", "/proc", "--dev", "/dev"]
@@ -388,8 +434,11 @@ class Bwrap:
             a += ["--ro-bind", p, p]
         for target, path in self.links:
             a += ["--symlink", target, path]
+        # the root tmpfs is remounted read-only last (review F6): nothing
+        # can be planted along the cwd's ancestors (/CLAUDE.md, the owner's
+        # home path); shared_cwd and the home are their own writable mounts
         a += ["--bind", self.home, self.home, "--bind", self.shared_cwd, self.shared_cwd,
-              "--chdir", self.shared_cwd, "--"]
+              "--remount-ro", "/", "--chdir", self.shared_cwd, "--"]
         return a + list(inner)
 
 
@@ -596,12 +645,15 @@ done
 while [ "$1" != "--" ]; do shift; done; shift
 printf %s "$2" > "$1" || { echo "NOWRITE"; exit 4; }
 [ "$(cat "$1")" = "$2" ] || { echo "NOREAD"; exit 5; }
-port=$3; gw=$4; name=$5
+port=$3; targets=$4; name=$5; caps=$6
+if [ -n "$caps" ]; then
+  eff=$(sed -n 's/^CapEff:[[:space:]]*//p' /proc/self/status)
+  [ "$eff" = "0000000000000000" ] || { echo "CAPS $eff"; exit 10; }
+fi
 if [ -n "$port" ]; then
-  timeout 5 bash -c "exec 3<>/dev/tcp/127.0.0.1/$port" 2>/dev/null && { echo "REACHED 127.0.0.1:$port"; exit 6; }
-  if [ -n "$gw" ]; then
-    timeout 5 bash -c "exec 3<>/dev/tcp/$gw/$port" 2>/dev/null && { echo "REACHED $gw:$port"; exit 7; }
-  fi
+  for h in $targets; do
+    timeout 5 bash -c "exec 3<>/dev/tcp/$h/$port" 2>/dev/null && { echo "REACHED $h"; exit 6; }
+  done
 fi
 if [ -n "$name" ]; then
   getent hosts "$name" >/dev/null || { echo "NODNS $name"; exit 8; }
@@ -609,6 +661,22 @@ fi
 echo OK
 '''
 DNS_PROBE_NAME = "api.anthropic.com"
+
+
+def _throwaway_listener():
+    """A listener on every host address, IPv4 and IPv6 ([::], dual stack) on
+    a random port, accepting nothing: anything reaching it from the sandbox
+    shows up in its backlog. IPv4 127.0.0.1 alone when IPv6 is off."""
+    import socket
+    try:
+        s = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
+        s.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+        s.bind(("::", 0))
+    except OSError:
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        s.bind(("127.0.0.1", 0))
+    s.listen(16)
+    return s
 
 
 def _host_resolves(name: str) -> bool:
@@ -620,7 +688,8 @@ def _host_resolves(name: str) -> bool:
 
 
 def self_test(box: Bwrap, owner_home: str | Path, env: dict[str, str],
-              timeout: float = SELF_TEST_TIMEOUT, network: bool | None = None) -> str | None:
+              timeout: float = SELF_TEST_TIMEOUT, network: bool | None = None,
+              caps: bool = True) -> str | None:
     '''Run a shell under the profile. It must not see a canary file created
     in the owner's home (nor ~/.config/hollerback, the gateway's state, ~/.ssh
     or ~/.claude, when they exist), and must write and read back a file in
@@ -648,14 +717,15 @@ def self_test(box: Bwrap, owner_home: str | Path, env: dict[str, str],
         if network:
             if not os.path.exists("/bin/bash") and not shutil.which("bash"):
                 return "the network self-test needs bash"
-            listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            listener.bind(("127.0.0.1", 0))
-            listener.listen(8)
+            listener = _throwaway_listener()
             port = str(listener.getsockname()[1])
-            gw = host_gateway() or ""
+            # the host's loopback, its gateway address (pasta can map it to
+            # the host) and every address of its own, IPv6 link-local included
+            targets = ["127.0.0.1", "::1", *filter(None, [host_gateway()]), *host_addresses()]
+            gw = " ".join(dict.fromkeys(targets))
             name = DNS_PROBE_NAME if _host_resolves(DNS_PROBE_NAME) else ""
         argv = box.argv(["/bin/bash" if network else "/bin/sh", "-c", _PROBE, "sh", *hidden, "--",
-                         probe_file, token, port, gw, name])
+                         probe_file, token, port, gw, name, "caps" if caps else ""])
         env = {k: v for k, v in env.items() if k != "ANTHROPIC_API_KEY"}
         try:
             r = subprocess.run(argv, env=env, cwd=box.shared_cwd, stdin=subprocess.DEVNULL,
@@ -666,12 +736,14 @@ def self_test(box: Bwrap, owner_home: str | Path, env: dict[str, str],
             return f"the self-test sandbox did not finish in {timeout:.0f} s"
         out = r.stdout.strip()
         if listener is not None and select.select([listener], [], [], 0)[0]:
-            return f"the sandbox reached a listener on the host's 127.0.0.1:{port}"
+            return f"the sandbox reached a throwaway listener on the host (port {port})"
         if r.returncode == 3:
             seen = out.removeprefix("VISIBLE ").strip()
             return f"the sandbox can see {seen} in the owner's home"
         if r.returncode in (6, 7):
-            return f"the sandbox reached the host's loopback ({out.removeprefix('REACHED ')})"
+            return f"the sandbox reached the host at {out.removeprefix('REACHED ')}"
+        if r.returncode == 10:
+            return f"processes in the sandbox have capabilities (CapEff {out.removeprefix('CAPS ')})"
         if r.returncode == 8:
             return f"names don't resolve in the sandbox ({name}), though they do on the host"
         if r.returncode != 0 or out != "OK":

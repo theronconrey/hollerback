@@ -741,10 +741,14 @@ def test_sandbox_launch_network_wrapper_is_pasta_with_every_forwarding_off(env):
                      ("--map-host-loopback", "none"), ("--dns-forward", sbx.SANDBOX_DNS),
                      ("--dns-host", "127.0.0.53")):
         assert (opt, val) in pairs(net, opt, 2) or (val,) in pairs(net, opt, 1), opt
-    assert "--no-map-gw" in net and "--config-net" in net
+    assert "--no-map-gw" in net and "--config-net" in net and "--ipv4-only" in net  # F8
     head = before_inner(argv[argv.index("/usr/bin/bwrap"):])
     assert ("/state/sandbox-resolv.conf", "/run/systemd/resolve/stub-resolv.conf") in pairs(head, "--ro-bind")
     assert "--unshare-net" not in head  # pasta's namespace is the sandbox's network
+    assert ("--cap-drop", "ALL") == tuple(head[head.index("--cap-drop"):head.index("--cap-drop") + 2])  # F7
+    # F6: the root is remounted read-only after every bind
+    i = head.index("--remount-ro")
+    assert head[i + 1] == "/" and i > max(j for j, a in enumerate(head) if a in ("--bind", "--ro-bind", "--symlink"))
     with pytest.raises(SandboxError):
         Bwrap(bwrap="b", shared_cwd="/s", home="/h", pasta="/usr/bin/pasta").argv(["x"])
 
@@ -754,6 +758,10 @@ def test_sandbox_launch_host_dns_and_gateway(tmp_path):
     r.write_text("# x\nsearch lan\nnameserver 192.0.2.53\nnameserver 192.0.2.54\n")
     assert sbx.host_nameserver(str(r)) == "192.0.2.53"
     r.write_text("search lan\n")
+    assert sbx.host_nameserver(str(r)) is None
+    r.write_text("nameserver fe80::1%eth0\nnameserver 2001:db8::53\nnameserver 192.0.2.9\n")
+    assert sbx.host_nameserver(str(r)) == "192.0.2.9"  # the sandbox is IPv4 only
+    r.write_text("nameserver 2001:db8::53\n")
     assert sbx.host_nameserver(str(r)) is None
     route = tmp_path / "route"
     route.write_text("Iface\tDestination\tGateway\tFlags\n"
@@ -1028,3 +1036,122 @@ def test_sandbox_launch_node_with_libraries_outside_the_system_refused(env, monk
     with pytest.raises(SandboxError, match="only the node executable"):
         sbx.plan_agent(["claude-agent-acp"], str(env.home), str(env.cwd),
                        search_path=f"{prefix / 'bin'}:{env.home / '.local' / 'bin'}:/usr/bin")
+
+
+# ── review round 2 ───────────────────────────────────────────────────────────
+
+async def test_sandbox_launch_non_owner_sessions_load_no_setting_sources(env, monkeypatch):
+    """F6: settingSources [] (no user, project or local settings, no CLAUDE.md
+    from any ancestor) for every non-owner session, sandboxed or not; the
+    owner's DM is unchanged. The flag settings are still sent."""
+    env.use_fakes(monkeypatch)
+    monkeypatch.setattr(sbx, "self_test", lambda *a, **k: None)
+    for sandbox in ("bwrap", "none"):
+        b = env.backend(sandbox=sandbox)
+        await b.start()
+        try:
+            for conv in (CONTACT, GROUP):
+                await turn(b, conv, "hi")
+            await turn(b, OWNER, "hi")
+        finally:
+            await b.close()
+        for e in env.events("new_session"):
+            opts = ((e.get("meta") or {}).get("claudeCode") or {}).get("options")
+            if e["cwd"] == str(env.cwd):
+                assert not opts
+            else:
+                assert opts["settingSources"] == [] and opts["settings"]["permissions"]["deny"]
+                assert opts["settings"]["env"] and opts["settings"]["disableClaudeAiConnectors"] is True
+        env.log.unlink()
+
+
+@real_bwrap
+def test_sandbox_real_root_read_only_binds_writable(env):
+    """F6: nothing can be planted along the cwd's ancestors."""
+    import tempfile
+    # outside /tmp (the sandbox's own writable tmpfs), shaped like production:
+    # the binds' parents are directories bwrap made in the root
+    base = Path(tempfile.mkdtemp(prefix=".sandbox-test-", dir=Path(__file__).parent.parent))
+    try:
+        state = base / "home" / ".local" / "state" / "hollerback"
+        shared, home = state / "agent-shared", state / "sandbox-home"
+        for d in (shared, home):
+            d.mkdir(parents=True)
+            d.chmod(0o700)
+        box = real_box(env)
+        box.shared_cwd, box.home = str(shared), str(home)
+        for p in ("/CLAUDE.md", f"{base}/home/CLAUDE.md", f"{state}/CLAUDE.md", "/usr/CLAUDE.md"):
+            r = run_in(box, 'echo planted > "$1"', p)
+            assert r.returncode != 0 and "Read-only" in r.stderr, (p, r.stderr)
+        r = run_in(box, 'mkdir -p "$1/.claude" && echo x > "$1/.claude/settings.json" && echo y > "$2/f" '
+                        '&& echo z > /tmp/f && cat /tmp/f', str(shared / "conv-x"), str(home))
+        assert r.returncode == 0 and r.stdout.strip() == "z", r.stderr
+        assert (home / "f").read_text() == "y\n"
+    finally:
+        shutil.rmtree(base)
+
+
+@real_bwrap
+def test_sandbox_real_no_capabilities(env):
+    """F7: under pasta the child would be uid 0 with CAP_SYS_ADMIN/NET_ADMIN in
+    pasta's user namespace; bwrap --cap-drop ALL leaves none."""
+    r = run_in(real_box(env), "grep -E '^Cap(Eff|Prm|Inh|Amb):' /proc/self/status")
+    caps = dict(line.split(":") for line in r.stdout.splitlines())
+    assert all(v.strip() == "0000000000000000" for v in caps.values()), caps
+
+
+@real_bwrap
+def test_sandbox_real_self_test_catches_capabilities(env):
+    class WithCaps(Bwrap):
+        def argv(self, inner):
+            a = super().argv(inner)
+            i = a.index("--cap-drop")
+            return a[:i] + a[i + 2:]
+    box = real_box(env)
+    leaky = WithCaps(**box.__dict__)
+    reason = sbx.self_test(leaky, env.home, sbx.sandbox_env(box.home, box.path, []))
+    assert reason and "capabilities" in reason
+
+
+@real_bwrap
+def test_sandbox_real_no_ipv6_or_host_addresses(env):
+    """F8: a throwaway [::] (dual-stack) listener is reached through none of
+    the host's addresses, IPv6 link-local and global included."""
+    lst = sbx._throwaway_listener()
+    try:
+        targets = ["127.0.0.1", "::1", *sbx.host_addresses()]
+        r = run_in(real_box(env), 'for h in $2; do timeout 3 bash -c "exec 3<>/dev/tcp/$h/$1" 2>/dev/null '
+                                  '&& echo "REACHED $h"; done; ip -6 addr 2>/dev/null | grep -c inet6; echo done',
+                   str(lst.getsockname()[1]), " ".join(targets))
+        assert "REACHED" not in r.stdout and "done" in r.stdout, r.stdout
+        import select
+        assert not select.select([lst], [], [], 0)[0]
+    finally:
+        lst.close()
+
+
+@real_bwrap
+def test_sandbox_real_v6_host_listener_reached_without_ipv4_only(env):
+    """The probe itself works: without --ipv4-only, if the host has an IPv6
+    link-local address, the [::] listener is reached through it (F8's hole)."""
+    links = [a for a in sbx.host_addresses() if "%" in a]
+    if not links:
+        pytest.skip("this host has no IPv6 link-local address")
+
+    class Dual(Bwrap):
+        def net_argv(self):
+            return [a for a in super().net_argv() if a != "--ipv4-only"]
+    box = real_box(env)
+    dual = Dual(**box.__dict__)
+    lst = sbx._throwaway_listener()
+    try:
+        port = str(lst.getsockname()[1])
+        run_in(dual, 'for h in $2; do timeout 3 bash -c "exec 3<>/dev/tcp/$h/$1" 2>/dev/null; done; true',
+               port, " ".join(links))
+        import select
+        reached = bool(select.select([lst], [], [], 0)[0])
+    finally:
+        lst.close()
+    assert reached
+    reason = sbx.self_test(dual, env.home, sbx.sandbox_env(box.home, box.path, []))
+    assert reason and "reached" in reason
