@@ -513,11 +513,19 @@ def require_clean(root: Path, allow_dirty: bool, ignore: tuple[str, ...] = ()) -
     return bool(dirty)
 
 
+def _signal_group(proc: subprocess.Popen, sig: int) -> None:
+    try:
+        os.killpg(proc.pid, sig)
+    except ProcessLookupError:
+        pass
+
+
 def _run_check(cmd: str, root: Path, timeout: float, env: dict) -> tuple[int, str]:
     """Run one check in its own session; on timeout kill its whole process group.
 
-    Bytes in, decoded with replacement: check output is untrusted and need not
-    be UTF-8.
+    Its own session, so a terminal's Ctrl-C reaches only gate.py, which then
+    kills the group too. Bytes in, decoded with replacement: check output is
+    untrusted and need not be UTF-8.
     """
     proc = subprocess.Popen(
         ["bash", "-c", cmd],
@@ -532,11 +540,12 @@ def _run_check(cmd: str, root: Path, timeout: float, env: dict) -> tuple[int, st
         return proc.returncode, _decode(out) + _decode(err)
     except subprocess.TimeoutExpired as exc:
         out, err = exc.stdout, exc.stderr
+    except BaseException:  # KeyboardInterrupt: don't leave the check running
+        _signal_group(proc, signal.SIGKILL)
+        proc.wait()
+        raise
     for sig in (signal.SIGTERM, signal.SIGKILL):
-        try:
-            os.killpg(proc.pid, sig)
-        except ProcessLookupError:
-            pass
+        _signal_group(proc, sig)
         try:
             out, err = proc.communicate(timeout=KILL_GRACE)
             break
