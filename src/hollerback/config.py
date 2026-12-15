@@ -249,6 +249,8 @@ class AgentConfig:
     backend: str = "none"
     # a message arriving while its conversation's turn runs: "queue" or "cancel"
     busy: str = "queue"
+    # Signal's typing indicator in the conversation while its agent turn runs
+    typing: bool = True
     # acp-stdio: the agent command (argv list), its working directory, and the
     # environment variable names passed through to it (PATH and HOME always are)
     command: list[str] = field(default_factory=list)
@@ -433,6 +435,9 @@ def _agent(ag: dict) -> AgentConfig:
         raise ValueError(f"agent.backend must be one of {', '.join(BACKENDS)}, got {backend!r}")
     if busy not in BUSY_POLICIES:
         raise ValueError(f"agent.busy must be one of {', '.join(BUSY_POLICIES)}, got {busy!r}")
+    typing = ag.get("typing", True)
+    if not isinstance(typing, bool):
+        raise ValueError(f"agent.typing must be true or false, got {typing!r}")
     command = ag.get("command") or []
     if isinstance(command, str):
         import shlex
@@ -495,7 +500,7 @@ def _agent(ag: dict) -> AgentConfig:
     sessions_file = ag.get("sessions_file")
     if sessions_file is not None and not isinstance(sessions_file, str):
         raise ValueError(f"agent.sessions_file must be a path, got {sessions_file!r}")
-    return AgentConfig(backend=backend, busy=busy, command=command, cwd=cwd, inherit_env=inherit,
+    return AgentConfig(backend=backend, busy=busy, typing=typing, command=command, cwd=cwd, inherit_env=inherit,
                        permission_mode=mode, owner_permission_mode=owner_mode,
                        unprompted_others=unprompted, permission_timeout=float(timeout),
                        shared_cwd=Path(os.path.expanduser(shared_cwd)) if shared_cwd
@@ -544,6 +549,7 @@ def save_config(config: Config, path: Path = DEFAULT_CONFIG_PATH) -> None:
         "agent": {
             "backend": config.agent.backend,
             "busy": config.agent.busy,
+            "typing": config.agent.typing,
             "command": config.agent.command,
             "cwd": config.agent.cwd,
             "inherit_env": config.agent.inherit_env,

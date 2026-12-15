@@ -89,6 +89,7 @@ class Gateway:
         signal_cli_port: int = 8080,
         agent_backend: AgentBackend | None = None,
         agent_busy: str = "queue",
+        agent_typing: bool = True,  # Signal's typing indicator while an agent turn runs
         owner: str | None = None,
         permission_timeout: float = 300.0,
         trusted_groups=None,  # groups.TrustedGroups; None: every group message is dropped
@@ -147,7 +148,8 @@ class Gateway:
         # optional: an agent answers trusted messages (M3); None leaves that to MCP clients
         self._agent_backend = agent_backend
         self._router = AgentRouter(agent_backend, self._send_agent_reply, agent_busy,
-                                   is_allowed=self._agent_sender_trusted) \
+                                   is_allowed=self._agent_sender_trusted,
+                                   typing=self._send_typing if agent_typing else None) \
             if agent_backend is not None else None
         self._agent_numbers: dict[str, str | None] = {}  # aci -> number, for the trust re-check
         self._group_names: dict[str, str | None] = {}  # group id -> last seen name, for prompts
@@ -708,6 +710,16 @@ class Gateway:
             await self._signal.send_group(conversation[len(GROUP_PREFIX):], text)
         else:
             await self._signal.send(conversation, text)
+
+    async def _send_typing(self, conversation: str, on: bool) -> None:
+        """The typing indicator for an agent turn: a DM by the sender's ACI,
+        a group by its groupId (AgentRouter calls this; it catches failures)."""
+        if self._signal is None:
+            return
+        if conversation.startswith(GROUP_PREFIX):
+            await self._signal.send_typing(group_id=conversation[len(GROUP_PREFIX):], stop=not on)
+        else:
+            await self._signal.send_typing(recipient=conversation, stop=not on)
 
     def _who(self, aci: str, role: str) -> str:
         """The sender's label in a group prompt. Never their phone number: the

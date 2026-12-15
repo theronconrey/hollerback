@@ -30,6 +30,7 @@ _ACI_SHAPE = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-
 
 RPC_TIMEOUT = httpx.Timeout(25.0)  # below the channel's 30s reply timeout
 OWN_ACI_TIMEOUT = 5.0  # seconds for the own-ACI lookup; retried on each stream (re)connect
+TYPING_RPC_TIMEOUT = 5.0  # seconds for a sendTyping; it is refreshed every 10 s anyway
 
 
 def signal_cli_url(host: str, port: int, path: str) -> str:
@@ -260,6 +261,24 @@ class SignalClient:
         if "error" in result:
             raise RuntimeError(f"signal-cli send error: {result['error']}")
         return int(result.get("result", {}).get("timestamp", 0))
+
+    async def send_typing(self, recipient: str | None = None, group_id: str | None = None,
+                          stop: bool = False) -> None:
+        """Show (or with stop, clear) Signal's typing indicator to one
+        recipient (a number or an ACI) or a group. signal-cli sendTyping;
+        Signal clears an indicator by itself after about 15 s."""
+        if (recipient is None) == (group_id is None):
+            raise ValueError("send_typing needs exactly one of recipient and group_id")
+        params: dict = {"account": self._account}
+        if recipient is not None:
+            params["recipient"] = [recipient]
+        else:
+            params["groupId"] = group_id
+        if stop:
+            params["stop"] = True
+        result = await self._rpc("sendTyping", params, timeout=TYPING_RPC_TIMEOUT)
+        if "error" in result:
+            raise RuntimeError(f"signal-cli sendTyping error: {result['error']}")
 
     async def list_groups(self, timeout: float | None = None) -> list[dict]:
         """Groups this account is in: [{"id", "name", "is_member", "members"}].
