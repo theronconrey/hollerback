@@ -393,7 +393,15 @@ def _run_doctor(config_path: Path) -> list[tuple[str, bool, str]]:
         except Exception as e:
             check("pairing approvals", False, f"cannot read {cfg.pairing.storage}: {e}")
 
-    # 11. home_conversation in allowed_users
+    # 11. the sandbox for non-owner agent sessions (G8.7)
+    from .backends.sandbox import status as sandbox_status
+    try:
+        for row in sandbox_status(cfg.agent):
+            check(*row)
+    except Exception as e:
+        check("sandbox self-test", False, f"could not run: {e}")
+
+    # 12. home_conversation in allowed_users
     hc = cfg.home_conversation
     if hc:
         in_list = (
@@ -1032,7 +1040,11 @@ def client_instructions(cfg: Config, config_path: Path, key_file: Path, key: str
         "    hollerback start               (foreground)",
         "    hollerback start --detach      (systemd user unit)",
         "",
-        "Verify health:",
+        "Agent backends run contacts', groups' and guests' sessions in a bubblewrap",
+        "sandbox (agent.sandbox: bwrap, the default): install bubblewrap (dnf/apt/pacman",
+        "install bubblewrap) and set agent.shared_api_key_file; see README, Sandbox.",
+        "",
+        "Verify health (includes the sandbox self-test):",
         "    hollerback doctor",
     ]
 

@@ -276,6 +276,15 @@ class AgentConfig:
     secret: str | None = None
     discover: bool = False
     tls_cert: str | None = None  # for wss://; default ~/.config/goose/tls/server.pem
+    # G8.7: every conversation but the owner's DM runs in a bubblewrap sandbox
+    # ("bwrap") or, with a warning at every start, unsandboxed ("none")
+    sandbox: str = "bwrap"
+    # the sandbox's private home (HOME inside it; Claude Code's state and transcripts)
+    sandbox_home: Path = field(default_factory=lambda: _STATE / "sandbox-home")
+    # the sandboxed agent's Claude login: "api_key" (from shared_api_key_file)
+    # or "owner" (a copy of the owner's login: exposes its token there)
+    shared_login: str = "api_key"
+    shared_api_key_file: Path | None = None
 
 
 @dataclass
@@ -497,6 +506,7 @@ def _agent(ag: dict) -> AgentConfig:
         raise ValueError(f"agent.discover must be true or false, got {discover!r}")
     if backend == "acp-goose" and not url and not discover:
         raise ValueError("agent.backend acp-goose needs agent.url (with agent.secret) or agent.discover: true")
+    sandbox, sandbox_home, shared_login, key_file = _sandbox(ag, shared_path, owner_path)
     sessions_file = ag.get("sessions_file")
     if sessions_file is not None and not isinstance(sessions_file, str):
         raise ValueError(f"agent.sessions_file must be a path, got {sessions_file!r}")
@@ -507,7 +517,41 @@ def _agent(ag: dict) -> AgentConfig:
                        else _STATE / "agent-shared",
                        sessions_file=Path(os.path.expanduser(sessions_file)) if sessions_file
                        else _STATE / "agent-sessions.json",
-                       url=url, secret=secret, discover=discover, tls_cert=tls_cert)
+                       url=url, secret=secret, discover=discover, tls_cert=tls_cert,
+                       sandbox=sandbox, sandbox_home=sandbox_home, shared_login=shared_login,
+                       shared_api_key_file=key_file)
+
+
+def _sandbox(ag: dict, shared_path: str, owner_path: str):
+    """agent.sandbox, agent.sandbox_home, agent.shared_login and
+    agent.shared_api_key_file (G8.7). The key file itself is read at start,
+    so a missing one fails non-owner conversations closed, not the gateway."""
+    from .backends.sandbox import SANDBOX_MODES, SHARED_LOGINS
+    sandbox = ag.get("sandbox", "bwrap")
+    if sandbox not in SANDBOX_MODES:
+        raise ValueError(f"agent.sandbox must be one of {', '.join(SANDBOX_MODES)}, got {sandbox!r}")
+    login = ag.get("shared_login", "api_key")
+    if login not in SHARED_LOGINS:
+        raise ValueError(f"agent.shared_login must be one of {', '.join(SHARED_LOGINS)}, got {login!r}")
+
+    def abs_path(key):
+        val = ag.get(key)
+        if val is None:
+            return None
+        if not isinstance(val, str) or not val:
+            raise ValueError(f"agent.{key} must be a path, got {val!r}")
+        path = Path(os.path.expanduser(val))
+        if not path.is_absolute():
+            raise ValueError(f"agent.{key} must be an absolute path (or start with ~), got {val!r}")
+        return path
+    home = abs_path("sandbox_home") or _STATE / "sandbox-home"
+    home_s = os.path.abspath(home)
+    if path_contains(home_s, owner_path) or path_contains(home_s, str(Path.home())):
+        raise ValueError(f"agent.sandbox_home {str(home)!r} is or contains the owner's directory or home; "
+                         "the sandbox needs a home of its own")
+    if path_contains(home_s, shared_path) or path_contains(shared_path, home_s):
+        raise ValueError("agent.sandbox_home and agent.shared_cwd must not contain one another")
+    return sandbox, home, login, abs_path("shared_api_key_file")
 
 
 def save_config(config: Config, path: Path = DEFAULT_CONFIG_PATH) -> None:
@@ -563,6 +607,11 @@ def save_config(config: Config, path: Path = DEFAULT_CONFIG_PATH) -> None:
             "secret": config.agent.secret,
             "discover": config.agent.discover,
             "tls_cert": config.agent.tls_cert,
+            "sandbox": config.agent.sandbox,
+            "sandbox_home": str(config.agent.sandbox_home),
+            "shared_login": config.agent.shared_login,
+            "shared_api_key_file": str(config.agent.shared_api_key_file)
+            if config.agent.shared_api_key_file else None,
         },
         "home_conversation": config.home_conversation,
     }
