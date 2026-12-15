@@ -22,6 +22,7 @@ log = logging.getLogger(__name__)
 BUSY_POLICIES = ("queue", "cancel")
 MAX_QUEUED = 20  # per conversation; more is dropped with a warning
 CANCEL_GRACE = 30.0  # seconds a cancelled turn gets to return before it is abandoned
+STOP_GRACE = 5.0  # the same at shutdown, kept short: stop() waits for it
 AGENT_ERROR_REPLY = "Sorry, the agent couldn't answer that. Try again in a moment."
 TYPING_INTERVAL = 10.0  # seconds between typing refreshes; Signal clears one after about 15 s
 TYPING_TIMEOUT = 5.0  # seconds a typing call may take before it is given up
@@ -245,23 +246,39 @@ class AgentRouter:
             return False
 
     async def stop(self) -> None:
-        """Cancel running turns at the agent, then stop the workers and close
-        the backend. Queued messages are dropped."""
+        """Cancel running turns at the agent and give them (and their workers'
+        wrap-up, such as clearing the typing indicator) up to STOP_GRACE
+        seconds in all to end, then cancel what is left and close the
+        backend. Queued messages are dropped."""
         self._closed = True  # workers take no further messages
         for c in self._conversations.values():
             while not c.queue.empty():
                 c.queue.get_nowait()
-        running = [conv for conv, c in self._conversations.items()
+        running = [(conv, c.turn) for conv, c in self._conversations.items()
                    if c.turn is not None and not c.turn.done()]
+        deadline = asyncio.get_running_loop().time() + STOP_GRACE
 
-        async def cancel_at_agent(conv):
+        def left() -> float:
+            return max(0.0, deadline - asyncio.get_running_loop().time())
+
+        async def cancel_at_agent(conv, turn):
             try:
                 await asyncio.wait_for(self._backend.cancel(conv), 5)
             except Exception as e:
                 log.warning("Agent cancel failed for %s during shutdown: %s", conv, e)
+                return
+            # G8.9: let the cancelled turn end before the backend is closed,
+            # so the agent gets its "cancelled" answers and ends the prompt
+            # itself instead of losing them to the teardown
+            done, _ = await asyncio.wait({turn}, timeout=left())
+            if not done:
+                log.warning("Agent turn for %s did not end after cancel; abandoning it", conv)
 
-        await asyncio.gather(*(cancel_at_agent(conv) for conv in running))
+        await asyncio.gather(*(cancel_at_agent(conv, turn) for conv, turn in running))
         workers = [c.worker for c in self._conversations.values() if c.worker]
+        if workers and running:
+            # closed: each worker ends after its turn's wrap-up; don't cut that short
+            await asyncio.wait(workers, timeout=left())
         for w in workers:
             w.cancel()
         await asyncio.gather(*workers, return_exceptions=True)

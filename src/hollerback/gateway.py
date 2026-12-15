@@ -267,7 +267,7 @@ class Gateway:
             await asyncio.gather(*self._tasks, return_exceptions=True)
 
         if self._router is not None:
-            await self._router.stop()  # running agent turns are cancelled, not awaited
+            await self._router.stop()  # running agent turns are cancelled (each gets STOP_GRACE to end)
 
         # after the drain and before the notice: agent sends already in
         # flight finish (up to the grace period) before Signal is closed
