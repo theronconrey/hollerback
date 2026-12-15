@@ -1,6 +1,6 @@
 [project]
 name = "hollerback"
-version = "0.5.7"
+version = "0.5.8"
 description = "A Signal Messenger gateway for the AI agents you already run, over MCP"
 readme = "README.md"
 requires-python = ">=3.12"
