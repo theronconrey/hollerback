@@ -7,6 +7,7 @@ import json
 import logging
 import socket
 import sys
+import types
 
 import pytest
 
@@ -51,7 +52,8 @@ async def _fails_loudly(tmp_path, fake_signal, caplog, port, reason):
 
 
 async def test_mcp_start_failure_import_error(tmp_path, fake_signal, caplog, monkeypatch):
-    monkeypatch.setitem(sys.modules, "hollerback.mcp_server", None)  # import fails, as with mcp 2.3.0
+    # "cannot import name ...", as when mcp 2.3.0 dropped a name hollerback imports
+    monkeypatch.setitem(sys.modules, "hollerback.mcp_server", types.ModuleType("hollerback.mcp_server"))
     await _fails_loudly(tmp_path, fake_signal, caplog, free_port(), "ImportError")
 
 

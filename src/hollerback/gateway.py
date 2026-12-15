@@ -96,6 +96,7 @@ class Gateway:
         trusted_groups=None,  # groups.TrustedGroups; None: every group message is dropped
         group_prefix: str | None = None,
         guests=None,  # guests.GuestStore; None: no guests. Never consulted for a DM
+        mcp_status_path: Path | None = None,  # where the MCP server's state is written for doctor
     ):
         if mcp_enabled and not mcp_agents:
             raise ValueError(
@@ -169,6 +170,9 @@ class Gateway:
         self._intake_task: asyncio.Task | None = None
         self._mcp_task: asyncio.Task | None = None
         self._mcp_server = None
+        self._mcp_status_path = Path(mcp_status_path) if mcp_status_path else None
+        # G8.9: why the MCP server isn't running ("ImportError: ..."), or None
+        self.mcp_error: str | None = None
         self._stop_task: asyncio.Task | None = None
 
     # ── lifecycle ─────────────────────────────────────────────────────────────
@@ -287,6 +291,47 @@ class Gateway:
     # ── MCP server ───────────────────────────────────────────────────────────
 
     async def _run_mcp(self, agents: list):
+        """The MCP server task. A failure (an import error, the port in use, a
+        crash) is logged at ERROR with the exception as it happens and kept in
+        mcp_error and the status file; the task then ends normally, so the
+        gateway (Signal intake, agent backends) keeps running without MCP."""
+        self._write_mcp_status("starting")
+        try:
+            await self._serve_mcp(agents)
+        except asyncio.CancelledError:
+            raise
+        except (Exception, SystemExit) as e:  # uvicorn calls sys.exit on some start-up errors
+            self._mcp_failed(e)
+            return
+        if self._accepting and (self._mcp_server is None or not self._mcp_server.should_exit):
+            self._mcp_failed(RuntimeError("the server stopped on its own"))
+        else:
+            self._write_mcp_status("stopped")
+
+    def _mcp_failed(self, e: BaseException) -> None:
+        reason = _short_reason(e)
+        self.mcp_error = reason
+        log.error("MCP server failed: %s. The gateway keeps running without it: MCP clients and the "
+                  "channel can't connect, agent backends still answer.", reason, exc_info=e)
+        self._write_mcp_status("failed", reason)
+
+    def _write_mcp_status(self, state: str, error: str | None = None) -> None:
+        """Best effort: `hollerback doctor` reads it from another process."""
+        if self._mcp_status_path is None:
+            return
+        import json
+        try:
+            path = self._mcp_status_path
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_name(path.name + ".tmp")
+            tmp.write_text(json.dumps({"state": state, "error": error, "port": self._mcp_port,
+                                       "pid": os.getpid(), "at": int(time.time())}))
+            os.replace(tmp, path)
+        except OSError as e:
+            log.warning("Could not write the MCP server status to %s: %s", self._mcp_status_path, e)
+
+    async def _serve_mcp(self, agents: list):
+        import socket
         import uvicorn
         from .mcp_server import build_mcp_server
         mcp = build_mcp_server(
@@ -310,7 +355,23 @@ class Gateway:
         )
         server = _mcp_server_class()(config)
         self._mcp_server = server
-        await server.serve()
+        # bound here, so a port in use is an OSError naming it (uvicorn would
+        # log it and call sys.exit)
+        family = socket.AF_INET6 if ":" in self._mcp_host else socket.AF_INET
+        try:
+            sock = socket.create_server((self._mcp_host, self._mcp_port), family=family)
+        except OSError as e:
+            raise OSError(e.errno, f"cannot listen on {self._mcp_host}:{self._mcp_port}: "
+                                   f"{_bind_reason(e)}") from e
+        try:
+            serving = asyncio.create_task(server.serve(sockets=[sock]))
+            while not server.started and not serving.done():
+                await asyncio.sleep(0.05)
+            if server.started:
+                self._write_mcp_status("running")
+            await serving
+        finally:
+            sock.close()
 
     # ── main loop ─────────────────────────────────────────────────────────────
 
@@ -790,6 +851,19 @@ async def _await_quietly(task: asyncio.Task) -> None:
             raise
     except Exception as e:
         log.debug("%s ended with %r during shutdown", task.get_name(), e)
+
+
+def _bind_reason(e: OSError) -> str:
+    import errno
+    if e.errno == errno.EADDRINUSE:
+        return "address already in use (another process holds the port)"
+    return e.strerror or str(e)
+
+
+def _short_reason(e: BaseException) -> str:
+    """One line for logs, doctor and status: the exception type and message."""
+    text = " ".join(str(e).split())
+    return f"{type(e).__name__}: {text[:200]}" if text else type(e).__name__
 
 
 def _mcp_server_class():

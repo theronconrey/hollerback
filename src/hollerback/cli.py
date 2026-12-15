@@ -17,7 +17,7 @@ import click
 from rich.console import Console
 from rich.table import Table
 
-from .config import DEFAULT_CONFIG_PATH, AgentEntry, Config, is_e164, load_config, save_config
+from .config import DEFAULT_CONFIG_PATH, MCP_STATUS_FILE, AgentEntry, Config, is_e164, load_config, save_config
 
 console = Console()
 err_console = Console(stderr=True)
@@ -89,6 +89,7 @@ def _build_gateway(cfg: Config, acct: str, config_path: Path | None = None):
         trusted_groups=TrustedGroups(config_path, cfg.access.trusted_groups),
         group_prefix=cfg.access.group_prefix,
         guests=GuestStore(cfg.guests.storage),
+        mcp_status_path=MCP_STATUS_FILE,
     )
 
 
@@ -393,7 +394,11 @@ def _run_doctor(config_path: Path) -> list[tuple[str, bool, str]]:
         except Exception as e:
             check("pairing approvals", False, f"cannot read {cfg.pairing.storage}: {e}")
 
-    # 11. home_conversation in allowed_users
+    # 11. the MCP server (G8.9): the gateway's recorded state, and the port
+    for label, ok, detail in _mcp_doctor_checks(cfg, MCP_STATUS_FILE):
+        check(label, ok, detail)
+
+    # 12. home_conversation in allowed_users
     hc = cfg.home_conversation
     if hc:
         in_list = (
@@ -406,6 +411,40 @@ def _run_doctor(config_path: Path) -> list[tuple[str, bool, str]]:
         check("home_conversation configured", False,
               "set home_conversation in config")
 
+    return checks
+
+
+def _mcp_doctor_checks(cfg, status_path: Path) -> list[tuple[str, bool, str]]:
+    """The MCP server's checks for doctor: the state the running gateway
+    recorded (a failure shows as "MCP server failed: <reason>") and whether
+    anything answers on mcp.host:mcp.port. None with MCP disabled."""
+    import json
+    import socket
+    if not cfg.mcp.enabled:
+        return []
+    checks = []
+    try:
+        status = json.loads(Path(status_path).read_text())
+    except FileNotFoundError:
+        status = None
+    except (OSError, ValueError) as e:
+        status = {"state": "unknown", "error": f"cannot read {status_path}: {e}"}
+    if status is None:
+        checks.append(("MCP server started", True, f"no status recorded yet ({status_path})"))
+    elif status.get("state") == "failed":
+        checks.append(("MCP server started", False,
+                       f"MCP server failed: {status.get('error') or 'unknown error'} — see the gateway log"))
+    elif status.get("state") in ("running", "starting", "stopped"):
+        checks.append(("MCP server started", True, status["state"]))
+    else:
+        checks.append(("MCP server started", False, status.get("error") or f"state {status.get('state')!r}"))
+    host = "127.0.0.1" if cfg.mcp.host in ("0.0.0.0", "::") else cfg.mcp.host
+    try:
+        with socket.create_connection((host, cfg.mcp.port), timeout=2):
+            pass
+        checks.append(("MCP server reachable", True, f"{host}:{cfg.mcp.port}"))
+    except OSError as e:
+        checks.append(("MCP server reachable", False, f"{host}:{cfg.mcp.port}: {e.strerror or e}"))
     return checks
 
 
