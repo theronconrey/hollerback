@@ -1725,7 +1725,7 @@ draft = true
 id = "G8.0"
 milestone = "M8"
 title = "Detail M8"
-outcome = "Owner agreed 2026-12-15 (rolling M6): M8 is progress on Signal plus hardening, in this order: G8.1 typing indicator (done, shipped in 0.5.6), G8.2 gate hardening, G8.3 no connectors outside the owner's DM, G8.4 per-conversation directories, G8.5 per-person modes, G8.6 progress notes and a status reply, G8.7 sandbox for non-owner sessions, G8.GATE. This goal turns the drafts into goals with checks before each is started."
+outcome = "Owner agreed 2026-12-15 (rolling M6): M8 is progress on Signal plus hardening, in this order: G8.1 typing indicator (done, shipped in 0.5.6), G8.2 gate hardening, G8.3 no connectors outside the owner's DM, G8.4 per-conversation directories, G8.5 per-person modes, then (owner decision 2026-12-15, decisions/connectors.md) G8.3 no connectors outside the DM, G8.4 per-conversation directories, G8.7 sandbox, G8.8 trust profiles, G8.5 per-person modes, G8.6 progress notes and status, G8.GATE. This goal turns the drafts into goals with checks before each is started."
 paths = ["docs/roadmap/plan.toml"]
 
   [[goal.check]]
@@ -1816,15 +1816,47 @@ paths = ["scripts/gate.py", "tests/test_gate.py", "tests/gate_mutants.py", "docs
 [[goal]]
 id = "G8.3"
 milestone = "M8"
-title = "No connectors outside the owner's DM"
-outcome = "Non-owner sessions load no MCP servers or claude.ai connectors (per-session option via _meta.claudeCode.options), so they can't use or mention the owner's Gmail, Calendar, Drive or Docs; live check in a group."
-draft = true
+title = "No MCP servers or connectors outside the owner's DM"
+outcome = "decisions/connectors.md, step 1. Non-owner sessions (contacts' DMs, groups, guests' turns) load no MCP servers and none of the owner's claude.ai connectors: `_session_meta` adds `strictMcpConfig: true` and an empty `mcpServers`, `ENABLE_CLAUDEAI_MCP_SERVERS=0` in `env` and `settings.env`, `settings.disableClaudeAiConnectors: true`, and `mcp__*` in `disallowedTools`; the ACP session/new mcpServers list stays empty. The owner's DM is unchanged. `SHARED_SESSIONS_VERSION` is bumped so shared sessions made with connectors aren't resumed. Version 0.5.7."
+depends = ["G8.2"]
+paths = ["src/hollerback", "tests", "README.md", "pyproject.toml"]
+
+  [[goal.check]]
+  id = "none"
+  desc = "test *no_connectors*: a contact's DM, a group and a guest's turn get strictMcpConfig, empty mcpServers, the connector switches in env and settings, and mcp__* disallowed, at new, resume and load; the owner's DM gets none of it"
+  run = "uv run pytest -q -k no_connectors"
+
+  [[goal.check]]
+  id = "fresh"
+  desc = "test *shared_fresh*: shared sessions stored under the previous shared key are not resumed; the owner's DM is"
+  run = "uv run pytest -q -k shared_fresh"
+
+  [[goal.check]]
+  id = "docs"
+  desc = "README documents it and upgrading to 0.5.7"
+  run = "grep -q 'Upgrading from 0.5.6 to 0.5.7' README.md"
+
+  [[goal.check]]
+  id = "version"
+  desc = "version bumped to 0.5.7 or a later 0.5.x"
+  run = "grep -qE '^version = \"0\\.5\\.([7-9]|[1-9][0-9])' pyproject.toml"
+
+  [[goal.check]]
+  id = "tests"
+  desc = "full suite passes"
+  run = "uv run pytest -q"
+
+  [[goal.check]]
+  id = "live"
+  kind = "manual"
+  desc = "the 0.5.7 build as the owner's gateway: a group session's transcript shows no MCP or connector tools offered and its replies don't mention connectors; the owner's DM still has them"
 
 [[goal]]
 id = "G8.4"
 milestone = "M8"
 title = "Each non-owner conversation gets its own directory"
 outcome = "Every non-owner conversation (contact DM, group) gets its own directory under agent.shared_cwd, so one conversation can't read what another wrote, with a hollerback-owned deny rule for dot paths; guests' scope follows the conversation's directory."
+depends = ["G8.3"]
 draft = true
 
 [[goal]]
@@ -1846,6 +1878,15 @@ id = "G8.7"
 milestone = "M8"
 title = "Sandbox the agent for non-owner sessions"
 outcome = "The backlog item: a second agent process for non-owner conversations inside a sandbox that sees only its directory, not the owner's home, keys or gateway state; refuses to start if the sandbox can't be set up; decision record; live test that a guest's approved read can't see the owner's home."
+depends = ["G8.4"]
+draft = true
+
+[[goal]]
+id = "G8.8"
+milestone = "M8"
+title = "Trust profiles: per-conversation MCP servers and tools"
+outcome = "decisions/connectors.md, step 4, after the sandbox. A hollerback-owned MCP catalog (each server with its own per-audience credential, never ~/.claude); named profiles bound to conversations giving allow/ask/deny per tool and per surface (owner DM, contact DM, group, guest), defaults read allow, write ask, delete deny, unannotated tools count as delete; effective scope is the overlap of the profile and the sender's role; groups opt in; the owner chooses share or keep private for a tool result in a group; an explain command in the owner's DM; optional expiry. May split in two."
+depends = ["G8.7"]
 draft = true
 
 [[goal]]
