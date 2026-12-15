@@ -170,15 +170,26 @@ interactive sessions only. Decisions: `docs/roadmap/decisions/channel-spike.md`.
   `bwrap ... -- agent.command` (`Bwrap.argv`: ro /usr, /etc, top-level links,
   resolv.conf's target, the agent's npm package and node via `plan_agent`; rw
   `agent.shared_cwd` and `agent.sandbox_home` at their real paths; tmpfs /tmp,
-  --unshare-pid/ipc/uts, --new-session, --die-with-parent; network on). Never
+  --unshare-pid/ipc/uts, --new-session, --die-with-parent) inside
+  `setpriv --pdeathsig KILL -- pasta --config-net -t none -u none -T none -U none
+  --map-host-loopback none --no-map-gw --dns-forward 169.254.1.53 --dns-host <ns>`
+  (review F1: no host loopback, e.g. signal-cli's 8080; never pasta's defaults),
+  with our resolv.conf bound over the system's. pasta and setpriv are required
+  like bwrap. A node outside /usr is bound alone (never its prefix). Never
   bind anything that is or contains the home, agent.cwd, config or state dir,
   or lies in agent.cwd, ~/.ssh, ~/.claude, ~/.config/hollerback (`_Forbidden`).
-  Env is exactly `sandbox_env` (no inherited HOME/XDG/logins). Login:
+  Env is exactly `sandbox_env` with `agent.shared_inherit_env` (not
+  inherit_env; no HOME/XDG/logins). At every start `reset_agent_config` clears
+  the sandbox home's .claude config (CLAUDE.md, agents, commands, skills,
+  plugins, hooks, MCP files; settings.json rewritten), refusing symlinks; all
+  gateway file ops there use dir fds with O_NOFOLLOW (review F2), and
+  non-owner sessions get Read/Edit deny rules for the sandbox home. Login:
   `agent.shared_api_key_file` (regular, ours, no group/other bits, one line)
   as `ANTHROPIC_API_KEY` in env only, never argv or logs; or
   `agent.shared_login: owner` copies only `.credentials.json` (0600, warned
   every start; removed when back on the key). `self_test` (canary in the
-  owner's home must be invisible, shared_cwd writable) runs every start; bwrap
+  owner's home invisible, shared_cwd writable, a 127.0.0.1 listener and the
+  gateway address unreachable, DNS resolving) runs every start; bwrap/pasta
   missing, bad login, failed test or agent start failure: others get
   `SANDBOX_UNAVAILABLE_REPLY` with no turn, logged once; owner's DM works.
   `agent.sandbox: none` = one process as before, WARNING every start. acp-goose

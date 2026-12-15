@@ -25,8 +25,22 @@ gateway's own state.
 4. **One sandbox for every non-owner conversation.** Conversations stay apart
    inside it through their own directories, the prompting mode and the
    dot-path rules (G8.4). One process per conversation is a later option.
-5. **Network stays on**, because the agent needs the Claude API, and web fetch
-   and search stay available (they ask the owner as before). bubblewrap can't
+5. **Network stays on, but not the host's loopback**, because the agent needs
+   the Claude API, and web fetch and search stay available (they ask the
+   owner as before). Revised after the G8.7 review (round 1, F1): sharing the
+   host's network namespace let the sandbox reach signal-cli's unauthenticated
+   HTTP port on 127.0.0.1 (send as the gateway, read every inbound message),
+   the MCP port, other loopback services and abstract unix sockets. So the
+   sandbox gets its own network namespace from pasta (package passt), a
+   required dependency like bubblewrap: `pasta --config-net -t none -u none
+   -T none -U none --map-host-loopback none --no-map-gw --dns-forward
+   169.254.1.53 --dns-host <host nameserver>` (pasta's defaults, -T auto and
+   the gateway mapped to the host, are unsafe and never used), under
+   `setpriv --pdeathsig KILL` so it dies with the gateway and bwrap's
+   --die-with-parent then kills the sandbox. Outbound connections to the
+   internet and the LAN work; the host's loopback does not. The self-test
+   checks that a throwaway listener on 127.0.0.1 can't be reached, directly
+   or through the gateway address, and that names resolve. Neither tool can
    limit the network to some hosts; the README says so.
 6. **Fail closed, but keep the owner's DM.** `agent.sandbox: bwrap` (default)
    or `none`. At start the gateway runs a self-test sandbox and checks it
