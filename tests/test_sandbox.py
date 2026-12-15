@@ -1,0 +1,690 @@
+"""G8.7: non-owner conversations run in a bubblewrap sandbox (agent.sandbox,
+agent.sandbox_home, agent.shared_login, agent.shared_api_key_file).
+
+sandbox_launch: the bwrap command line and the routing (a fake bwrap that
+records its argv and environment, then runs the command after "--").
+sandbox_real: the real bwrap, skipped when it is missing or can't run here.
+sandbox_unavailable: fail closed for others, the owner's DM keeps working.
+sandbox_login: the API key file, the owner's-login opt-in.
+sandbox_doctor: hollerback doctor's rows.
+Every HOME here is a temporary directory standing in for the owner's."""
+
+import asyncio
+import hashlib
+import json
+import logging
+import os
+import shutil
+import stat
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+import yaml
+
+from hollerback.backends import build_backend
+from hollerback.backends import sandbox as sbx
+from hollerback.backends.acp_stdio import SHARED_SESSIONS_VERSION, AcpStdioBackend
+from hollerback.backends.sandbox import (
+    SANDBOX_SESSIONS_MARKER, SANDBOX_UNAVAILABLE_REPLY, Bwrap, SandboxedBackend, SandboxError,
+)
+from hollerback.config import load_config, save_config
+
+FIXTURES = Path(__file__).parent / "fixtures"
+FAKE = str(FIXTURES / "fake_acp_agent.py")
+NS = "+10000000000"
+OWNER = "aaaaaaaa-0000-4000-8000-000000000001"
+CONTACT = "bbbbbbbb-0000-4000-8000-000000000002"
+GROUP = "group:R3JvdXBJZA=="
+KEY = "sk-ant-test-0123456789abcdef"
+
+
+def bwrap_works() -> str | None:
+    """None when the real bwrap can run a sandbox here, else why not."""
+    path = shutil.which("bwrap")
+    if not path:
+        return "bwrap (bubblewrap) is not installed"
+    r = subprocess.run([path, "--ro-bind", "/", "/", "--unshare-pid", "--", "/bin/true"],
+                       capture_output=True, text=True)
+    if r.returncode != 0:
+        return f"bwrap can't create a sandbox here (unprivileged user namespaces?): {r.stderr.strip()[:200]}"
+    return None
+
+
+real_bwrap = pytest.mark.skipif(bwrap_works() is not None, reason=str(bwrap_works()))
+
+
+def python_ro() -> tuple[str, ...]:
+    """What the fake agent (this venv's Python) needs read-only inside."""
+    return tuple(dict.fromkeys([sys.prefix, os.path.realpath(sys.base_prefix), str(FIXTURES)]))
+
+
+@pytest.fixture
+def home(tmp_path, monkeypatch):
+    """A temp HOME laid out like the owner's: the gateway's config and state,
+    ~/.ssh and ~/.claude, a secret file; shared_cwd and the sandbox home live in
+    its state directory, as by default."""
+    h = tmp_path / "home"
+    for d in (".config/hollerback", ".local/state/hollerback", ".ssh", ".claude", "project"):
+        (h / d).mkdir(parents=True)
+    (h / "secret.txt").write_text("owner's secret")
+    (h / ".ssh" / "id_ed25519").write_text("private key")
+    (h / ".config" / "hollerback" / "config.yaml").write_text("daemon: {}")
+    (h / ".local" / "state" / "hollerback" / "pairing.json").write_text("{}")
+    (h / "project" / "notes.txt").write_text("the owner's repo")
+    monkeypatch.setenv("HOME", str(h))
+    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
+    return h
+
+
+class Env:
+    def __init__(self, tmp_path, home):
+        self.tmp = tmp_path
+        self.home = home
+        self.cwd = home / "project"
+        self.state = home / ".local" / "state" / "hollerback"
+        self.shared = self.state / "agent-shared"
+        self.sandbox_home = self.state / "sandbox-home"
+        self.key_file = home / ".config" / "hollerback" / "shared-api-key"
+        self.key_file.write_text(KEY + "\n")
+        os.chmod(self.key_file, 0o600)
+        self.log = tmp_path / "agent.jsonl"
+        self.bwrap_log = tmp_path / "bwrap-argv.json"
+        self.bwrap_env = tmp_path / "bwrap-env.json"
+
+    def config(self, **agent):
+        raw = {"daemon": {"account": NS}, "access": {"owner": OWNER},
+               "agent": {"backend": "acp-stdio", "command": [sys.executable, FAKE],
+                         "cwd": str(self.cwd), "shared_cwd": str(self.shared),
+                         "sandbox_home": str(self.sandbox_home),
+                         "shared_api_key_file": str(self.key_file),
+                         "sessions_file": str(self.tmp / "sessions.json"),
+                         "inherit_env": ["FAKE_ACP_LOG", "FAKE_ACP_STATE"], **agent}}
+        path = self.tmp / "config.yaml"
+        path.write_text(yaml.safe_dump(raw))
+        return load_config(path)
+
+    def backend(self, extra_ro=(), **agent):
+        cfg = self.config(**agent)
+        b = build_backend(cfg.agent, namespace=NS, owner=cfg.access.owner)
+        if isinstance(b, SandboxedBackend):
+            b._settings.owner_home = str(self.home)
+            b._settings.extra_ro = tuple(extra_ro)
+        return b
+
+    def fake_bwrap(self):
+        """A stand-in bwrap: records argv and environment, then runs the
+        command after "--" in --chdir's directory, unsandboxed."""
+        path = self.tmp / "bin" / "bwrap"
+        path.parent.mkdir(exist_ok=True)
+        path.write_text(f"""#!{sys.executable}
+import json, os, sys
+args = sys.argv[1:]
+json.dump(args, open({str(self.bwrap_log)!r}, "w"))
+json.dump(dict(os.environ), open({str(self.bwrap_env)!r}, "w"))
+cut = args.index("--")
+if "--chdir" in args[:cut]:
+    os.chdir(args[args.index("--chdir") + 1])
+os.execv(args[cut + 1], args[cut + 1:])
+""")
+        path.chmod(0o700)
+        return str(path)
+
+    def events(self, kind=None):
+        if not self.log.exists():
+            return []
+        rows = [json.loads(line) for line in self.log.read_text().splitlines()]
+        return [r for r in rows if kind is None or r["event"] == kind]
+
+
+@pytest.fixture
+def env(tmp_path, home, monkeypatch):
+    e = Env(tmp_path, home)
+    monkeypatch.setenv("FAKE_ACP_LOG", str(e.log))
+    return e
+
+
+def turn(b, conv, text):
+    return asyncio.wait_for(b.prompt(conv, text), 30)
+
+
+def pairs(argv, flag, n=2):
+    out = []
+    for i, a in enumerate(argv):
+        if a == flag:
+            out.append(tuple(argv[i + 1:i + 1 + n]))
+    return out
+
+
+def before_inner(argv):
+    return argv[:argv.index("--")]
+
+
+# ── sandbox_launch ───────────────────────────────────────────────────────────
+
+def test_sandbox_launch_command_line_binds_only_allowed_paths(env):
+    box = Bwrap(bwrap="/usr/bin/bwrap", shared_cwd=str(env.shared), home=str(env.sandbox_home),
+                ro=("/opt/node", "/srv/agent"), links=(("../lib/agent/index.js", "/srv/bin/agent"),))
+    argv = box.argv(["/srv/bin/agent", "--flag"])
+    head = before_inner(argv)
+    assert argv[0] == "/usr/bin/bwrap" and argv[len(head):] == ["--", "/srv/bin/agent", "--flag"]
+    for flag in ("--die-with-parent", "--unshare-pid", "--new-session", "--unshare-ipc", "--unshare-uts"):
+        assert flag in head
+    assert "--unshare-net" not in head and "--unshare-all" not in head and "--share-net" not in head
+    assert ("/tmp",) in pairs(head, "--tmpfs", 1) and ("/proc",) in pairs(head, "--proc", 1)
+    assert ("/dev",) in pairs(head, "--dev", 1)
+    # /tmp's tmpfs comes before every bind, so it can't cover one
+    assert head.index("--tmpfs") < min(i for i, a in enumerate(head) if a in ("--bind", "--ro-bind"))
+    rw = pairs(head, "--bind")
+    assert rw == [(str(env.sandbox_home),) * 2, (str(env.shared),) * 2]
+    ro = {src for src, dst in pairs(head, "--ro-bind")}
+    assert all(src == dst for src, dst in pairs(head, "--ro-bind"))
+    allowed = {"/usr", "/etc", "/opt/node", "/srv/agent"} | {t for t in sbx.TOP_LEVEL if os.path.isdir(t)}
+    assert ro <= allowed and {"/usr", "/etc", "/opt/node", "/srv/agent"} <= ro
+    binds = ro | {src for src, _ in rw} | {src for src, _ in pairs(head, "--ro-bind-try")}
+    for b in binds:  # never the owner's home, agent.cwd, ~/.config/hollerback or the gateway state
+        for hidden in (env.home, env.cwd, env.home / ".config" / "hollerback", env.home / ".claude", env.state):
+            assert not sbx.path_contains(b, str(hidden))  # is or contains
+        for hidden in (env.cwd, env.home / ".config" / "hollerback", env.home / ".claude"):
+            assert not sbx.path_contains(str(hidden), b)  # inside
+    assert ("--chdir", str(env.shared)) == tuple(head[head.index("--chdir"):head.index("--chdir") + 2])
+    assert pairs(head, "--symlink") == [(os.readlink(t), t) for t in sbx.TOP_LEVEL if os.path.islink(t)] + \
+        [("../lib/agent/index.js", "/srv/bin/agent")]
+
+
+def npm_install(root: Path) -> Path:
+    """An npm-style global install of claude-agent-acp under root: a bin link
+    to dist/index.js in the package, which bundles the claude CLI."""
+    pkg = root / "lib" / "node_modules" / "@agentclientprotocol" / "claude-agent-acp"
+    (pkg / "dist").mkdir(parents=True)
+    (pkg / "package.json").write_text("{}")
+    (pkg / "dist" / "index.js").write_text("#!/usr/bin/env node\n")
+    (pkg / "dist" / "index.js").chmod(0o755)
+    cli = pkg / "node_modules" / "@anthropic-ai" / "claude-agent-sdk-linux-x64"
+    cli.mkdir(parents=True)
+    (cli / "claude").write_text("")
+    (root / "bin").mkdir()
+    os.symlink("../lib/node_modules/@agentclientprotocol/claude-agent-acp/dist/index.js",
+               root / "bin" / "claude-agent-acp")
+    return pkg
+
+
+def test_sandbox_launch_binds_the_agent_install_read_only(env):
+    pkg = npm_install(env.home / ".local")
+    plan = sbx.plan_agent(["claude-agent-acp", "--x"], str(env.home), str(env.cwd),
+                          search_path=f"{env.home / '.local' / 'bin'}:/usr/bin")
+    assert plan.inner == [str(env.home / ".local" / "bin" / "claude-agent-acp"), "--x"]
+    assert str(pkg) in plan.ro  # the package, with the bundled claude CLI inside
+    assert (os.readlink(env.home / ".local" / "bin" / "claude-agent-acp"),
+            str(env.home / ".local" / "bin" / "claude-agent-acp")) in plan.links
+    for p in plan.ro:
+        assert not sbx.path_contains(p, str(env.home)) and not sbx.path_contains(str(env.cwd), p)
+
+
+def test_sandbox_launch_never_binds_the_home_as_a_package(env):
+    (env.home / "package.json").write_text("{}")
+    exe = env.home / "agent.js"
+    exe.write_text("")
+    exe.chmod(0o755)
+    plan = sbx.plan_agent([str(exe)], str(env.home), str(env.cwd))
+    assert plan.ro == (str(exe),)  # the file alone, not the home it sits in
+
+
+def test_sandbox_launch_default_paths_with_agent_cwd_unset(env, monkeypatch):
+    """agent.cwd unset (the home) and the default shared_cwd and sandbox home
+    in the state directory: allowed, and an agent under ~/.local too."""
+    monkeypatch.setattr(sbx, "find_bwrap", lambda: "/usr/bin/bwrap")
+    npm_install(env.home / ".local")
+    s = sbx.SandboxSettings(command=["claude-agent-acp"], shared_cwd=str(env.shared), home=str(env.sandbox_home),
+                            owner_cwd=str(env.home), api_key_file=str(env.key_file), owner_home=str(env.home))
+    monkeypatch.setenv("PATH", f"{env.home / '.local' / 'bin'}:/usr/bin:/bin")
+    box, plan, _ = sbx.prepare(s)
+    assert box.home == str(env.sandbox_home) and box.shared_cwd == str(env.shared)
+    with pytest.raises(SandboxError, match="must not see"):
+        sbx.prepare(sbx.SandboxSettings(**{**s.__dict__, "home": str(env.home / ".claude" / "box")}))
+
+
+@pytest.mark.parametrize("where", ["in agent.cwd", "in ~/.config/hollerback", "in ~/.ssh"])
+def test_sandbox_launch_refuses_to_bind_owner_paths(env, where):
+    if where == "in agent.cwd":
+        root = env.cwd / "tools"
+        root.mkdir()
+    elif where == "in ~/.ssh":
+        root = env.home / ".ssh"
+    else:
+        root = env.home / ".config" / "hollerback"
+    exe = root / "agent.js"
+    exe.write_text("")
+    exe.chmod(0o755)
+    with pytest.raises(SandboxError, match="must not see"):
+        sbx.plan_agent([str(exe)], str(env.home), str(env.cwd))
+
+
+async def test_sandbox_launch_others_go_to_the_sandboxed_process(env, monkeypatch):
+    monkeypatch.setattr(sbx, "find_bwrap", env.fake_bwrap)
+    monkeypatch.setattr(sbx, "self_test", lambda *a, **k: None)  # the fake bwrap hides nothing
+    b = env.backend()
+    await b.start()
+    try:
+        assert b.unavailable is None
+        owner_pid = await turn(b, OWNER, "pid")
+        assert owner_pid == await turn(b, OWNER, "pid")
+        assert int(owner_pid) != os.getpid()
+        others = {await turn(b, c, "pid") for c in (CONTACT, GROUP, CONTACT, GROUP)}
+        assert len(others) == 1 and owner_pid not in others  # one sandboxed process for all of them
+        argv = json.loads(env.bwrap_log.read_text())
+        assert argv[argv.index("--") + 1:] == [sys.executable, FAKE]
+        head = before_inner(argv)
+        assert pairs(head, "--bind") == [(str(env.sandbox_home),) * 2, (str(env.shared),) * 2]
+        assert "--unshare-pid" in head and "--die-with-parent" in head and ("/tmp",) in pairs(head, "--tmpfs", 1)
+        # the owner's DM runs in agent.cwd, the others in their directories under shared_cwd
+        new = env.events("new_session")
+        assert {e["cwd"] for e in new if str(e["pid"]) == owner_pid} == {str(env.cwd)}
+        others_cwd = {e["cwd"] for e in new if str(e["pid"]) != owner_pid}
+        assert len(others_cwd) == 2 and all(os.path.dirname(c) == str(env.shared) for c in others_cwd)
+        # inside: HOME is the sandbox home, the environment is only what the launcher set
+        inner_env = json.loads(env.bwrap_env.read_text())
+        assert inner_env["HOME"] == str(env.sandbox_home)
+        assert not any(v.startswith(str(env.home / ".claude")) for v in inner_env.values())
+    finally:
+        await b.close()
+
+
+async def test_sandbox_launch_sessions_keyed_apart_and_resumed(env, monkeypatch):
+    monkeypatch.setattr(sbx, "find_bwrap", env.fake_bwrap)
+    monkeypatch.setattr(sbx, "self_test", lambda *a, **k: None)
+    monkeypatch.setenv("FAKE_ACP_STATE", str(env.tmp / "agent-state.json"))
+    b = env.backend()
+    await b.start()
+    first = {c: await turn(b, c, "session") for c in (OWNER, CONTACT)}
+    await b.close()
+    keys = json.loads((env.tmp / "sessions.json").read_text())
+    blob = json.dumps(keys)
+    assert SANDBOX_SESSIONS_MARKER in blob and SHARED_SESSIONS_VERSION in blob
+    b = env.backend()
+    await b.start()
+    try:
+        assert {c: await turn(b, c, "session") for c in (OWNER, CONTACT)} == first  # both resumed
+    finally:
+        await b.close()
+
+
+# ── sandbox_real ─────────────────────────────────────────────────────────────
+
+def real_box(env, extra_ro=()):
+    for d in (env.shared, env.sandbox_home):
+        d.mkdir(mode=0o700, parents=True, exist_ok=True)
+    return Bwrap(bwrap=shutil.which("bwrap"), shared_cwd=str(env.shared), home=str(env.sandbox_home),
+                 ro=tuple(extra_ro), extra_files=sbx._resolver_files())
+
+
+def run_in(box, script, *args):
+    env = sbx.sandbox_env(box.home, box.path, [])
+    return subprocess.run(box.argv(["/bin/sh", "-c", script, "sh", *args]), env=env,
+                          capture_output=True, text=True, timeout=30)
+
+
+@real_bwrap
+def test_sandbox_real_cannot_read_the_owners_home(env):
+    box = real_box(env)
+    for f in (env.home / "secret.txt", env.home / ".ssh" / "id_ed25519",
+              env.home / ".config" / "hollerback" / "config.yaml",
+              env.home / ".local" / "state" / "hollerback" / "pairing.json", env.cwd / "notes.txt"):
+        r = run_in(box, 'cat "$1"', str(f))
+        assert r.returncode != 0 and "No such file" in r.stderr, (f, r.stdout)
+    r = run_in(box, 'ls -A "$1"', str(env.home))
+    assert r.stdout.split() == [".local"]  # only the path down to the binds exists, empty
+    r = run_in(box, 'ls -A "$1"', str(env.state))
+    assert sorted(r.stdout.split()) == ["agent-shared", "sandbox-home"]
+
+
+@real_bwrap
+def test_sandbox_real_reads_and_writes_shared_cwd(env):
+    box = real_box(env)
+    (env.shared / "in.txt").write_text("from outside\n")
+    r = run_in(box, 'cat "$1/in.txt" && echo from inside > "$1/out.txt" && echo $HOME', str(env.shared))
+    assert r.returncode == 0, r.stderr
+    assert r.stdout.splitlines() == ["from outside", str(env.sandbox_home)]
+    assert (env.shared / "out.txt").read_text() == "from inside\n"
+    r = run_in(box, 'echo x > /usr/x || echo x > "$1/x"; echo $?', str(env.home))
+    assert not (env.home / "x").exists()
+
+
+@real_bwrap
+def test_sandbox_real_own_pid_namespace_private_tmp(env, tmp_path):
+    marker = Path("/tmp") / f"hollerback-g87-{os.getpid()}"
+    marker.write_text("host tmp")
+    try:
+        r = run_in(real_box(env), 'cat "$1" 2>/dev/null; ls /proc | grep -c "^[0-9]*$"', str(marker))
+        lines = r.stdout.split()
+        assert "host" not in r.stdout and int(lines[-1]) < 10  # a handful of processes, not the host's
+    finally:
+        marker.unlink()
+
+
+@real_bwrap
+def test_sandbox_real_self_test_passes(env):
+    box = real_box(env)
+    assert sbx.self_test(box, env.home, sbx.sandbox_env(box.home, box.path, [])) is None
+    assert not list(env.home.glob(sbx.CANARY_PREFIX + "*"))  # cleaned up
+    assert not (env.shared / sbx.SELF_TEST_FILE).exists()
+
+
+@real_bwrap
+def test_sandbox_real_self_test_catches_a_visible_home(env):
+    box = real_box(env, extra_ro=(str(env.home),))  # a broken profile
+    reason = sbx.self_test(box, env.home, sbx.sandbox_env(box.home, box.path, []))
+    assert reason and "can see" in reason
+
+
+@real_bwrap
+async def test_sandbox_real_agent_turns(env, monkeypatch):
+    b = env.backend(extra_ro=python_ro())
+    # the agent's log must be inside the sandbox to be written there
+    monkeypatch.setenv("FAKE_ACP_LOG", str(env.sandbox_home / "agent.jsonl"))
+    await b.start()
+    try:
+        assert b.unavailable is None, b.unavailable
+        owner_pid = int(await turn(b, OWNER, "pid"))
+        assert int(await turn(b, CONTACT, "pid")) < 10 < owner_pid  # its own PID namespace
+        assert await turn(b, OWNER, f"cat {env.home / 'secret.txt'}") == "owner's secret"
+        for f in (env.home / "secret.txt", env.home / ".config" / "hollerback" / "config.yaml",
+                  env.cwd / "notes.txt"):
+            assert (await turn(b, CONTACT, f"cat {f}")).startswith("error: FileNotFoundError"), f
+        conv_dir = Path(b._cwd_for(GROUP))
+        assert await turn(b, GROUP, f"put {conv_dir / 'note.txt'}") == "ok"
+        assert (conv_dir / "note.txt").read_text() == "put by the agent"
+        assert await turn(b, GROUP, f"cat {conv_dir / 'note.txt'}") == "put by the agent"
+        home, digest = (await turn(b, CONTACT, "whoami")).split()
+        assert home == str(env.sandbox_home) and digest == hashlib.sha256(KEY.encode()).hexdigest()
+    finally:
+        await b.close()
+
+
+# ── sandbox_unavailable ──────────────────────────────────────────────────────
+
+async def _unavailable(env, caplog, why):
+    b = env.backend()
+    with caplog.at_level(logging.INFO):
+        await b.start()
+    try:
+        assert b.unavailable and why in b.unavailable
+        for conv in (CONTACT, GROUP):
+            assert await turn(b, conv, "hello") == SANDBOX_UNAVAILABLE_REPLY
+        assert await turn(b, OWNER, "hello") == "echo: hello"  # the owner's DM works
+        prompts = [e for e in env.events("prompt")]
+        assert len(prompts) == 1 and prompts[0]["text"] == "hello"  # no agent turn for the others
+        errors = [r for r in caplog.records if r.levelno >= logging.ERROR and why in r.getMessage()]
+        assert len(errors) == 1  # why, once, at start
+    finally:
+        await b.close()
+
+
+async def test_sandbox_unavailable_without_bwrap(env, caplog, monkeypatch):
+    monkeypatch.setattr(sbx, "find_bwrap", lambda: None)
+    await _unavailable(env, caplog, "bubblewrap (bwrap) is not installed")
+
+
+async def test_sandbox_unavailable_when_the_self_test_fails(env, caplog, monkeypatch):
+    monkeypatch.setattr(sbx, "find_bwrap", env.fake_bwrap)
+    monkeypatch.setattr(sbx, "self_test", lambda *a, **k: "the sandbox can see /home/x/.canary")
+    await _unavailable(env, caplog, "self-test failed: the sandbox can see")
+    assert not env.bwrap_log.exists()  # the agent was never launched
+
+
+async def test_sandbox_unavailable_with_the_fake_bwrap_hiding_nothing(env, caplog, monkeypatch):
+    # the real self-test against a "sandbox" that shows the owner's home
+    monkeypatch.setattr(sbx, "find_bwrap", env.fake_bwrap)
+    await _unavailable(env, caplog, "can see")
+
+
+async def test_sandbox_unavailable_when_the_agent_cannot_start(env, caplog, monkeypatch):
+    monkeypatch.setattr(sbx, "find_bwrap", env.fake_bwrap)
+    monkeypatch.setattr(sbx, "self_test", lambda *a, **k: None)
+    b = env.backend()
+    real = sbx.SandboxedBackend._start_shared
+
+    async def broken(self):
+        self._make_shared = lambda env_, argv, cwd: AcpStdioBackend(["/nonexistent/agent"], cwd=env.cwd)
+        return await real(self)
+    monkeypatch.setattr(sbx.SandboxedBackend, "_start_shared", broken)
+    with caplog.at_level(logging.INFO):
+        await b.start()
+    try:
+        assert b.unavailable
+        assert await turn(b, CONTACT, "hello") == SANDBOX_UNAVAILABLE_REPLY
+        assert await turn(b, OWNER, "hello") == "echo: hello"
+    finally:
+        await b.close()
+
+
+async def test_sandbox_unavailable_none_runs_others_unsandboxed_with_warning(env, caplog, monkeypatch):
+    monkeypatch.setattr(sbx, "find_bwrap", lambda: None)
+    b = env.backend(sandbox="none")
+    assert isinstance(b, AcpStdioBackend)
+    for _ in range(2):  # a warning at every start
+        caplog.clear()
+        with caplog.at_level(logging.INFO):
+            await b.start()
+        try:
+            assert any(r.levelno == logging.WARNING and "agent.sandbox is none" in r.getMessage()
+                       for r in caplog.records)
+            assert await turn(b, CONTACT, "hello") == "echo: hello"
+            assert await turn(b, OWNER, "pid") == await turn(b, GROUP, "pid")  # one process, as before
+        finally:
+            await b.close()
+
+
+async def test_sandbox_unavailable_for_goose(env, caplog):
+    from hollerback.backends.acp_goose import AcpGooseBackend
+    cfg = env.config(backend="acp-goose", url="ws://127.0.0.1:9/acp", command=[])
+    b = build_backend(cfg.agent, namespace=NS, owner=OWNER)
+    assert isinstance(b, SandboxedBackend) and isinstance(b._owner_backend, AcpGooseBackend)
+    assert "can't be sandboxed" in b.unavailable
+    assert await b.prompt(CONTACT, "hi") == SANDBOX_UNAVAILABLE_REPLY
+    none = build_backend(env.config(backend="acp-goose", url="ws://127.0.0.1:9/acp", command=[],
+                                    sandbox="none").agent, namespace=NS, owner=OWNER)
+    assert isinstance(none, AcpGooseBackend)
+
+
+async def test_sandbox_unavailable_through_the_gateway(env, monkeypatch):
+    """The fixed reply goes out like any agent reply; the owner's turn runs."""
+    from hollerback.agent_router import AgentRouter
+    monkeypatch.setattr(sbx, "find_bwrap", lambda: None)
+    b = env.backend()
+    sent = []
+
+    async def send(conv, text):
+        sent.append((conv, text))
+    router = AgentRouter(b, send, "queue")
+    await router.start()
+    try:
+        router.submit(CONTACT, "hello")
+        router.submit(OWNER, "hello")
+        for _ in range(200):
+            if len(sent) == 2:
+                break
+            await asyncio.sleep(0.05)
+        assert sorted(sent) == sorted([(CONTACT, SANDBOX_UNAVAILABLE_REPLY), (OWNER, "echo: hello")])
+    finally:
+        await router.stop()
+
+
+# ── sandbox_login ────────────────────────────────────────────────────────────
+
+async def test_sandbox_login_key_from_file_in_env_never_argv_or_logs(env, caplog, monkeypatch):
+    monkeypatch.setattr(sbx, "find_bwrap", env.fake_bwrap)
+    monkeypatch.setattr(sbx, "self_test", lambda *a, **k: None)
+    b = env.backend()
+    with caplog.at_level(logging.DEBUG):
+        await b.start()
+        try:
+            _, digest = (await turn(b, CONTACT, "whoami")).split()
+            assert digest == hashlib.sha256(KEY.encode()).hexdigest()
+            _, owner_digest = (await turn(b, OWNER, "whoami")).split()
+            assert owner_digest == "none"  # the owner's agent never gets it
+        finally:
+            await b.close()
+    assert json.loads(env.bwrap_env.read_text())["ANTHROPIC_API_KEY"] == KEY
+    assert KEY not in env.bwrap_log.read_text()  # not in argv
+    assert KEY not in caplog.text and KEY not in "".join(str(r.args) for r in caplog.records)
+
+
+def _bad_key(env, kind):
+    if kind == "missing":
+        env.key_file.unlink()
+    elif kind == "mode 0644":
+        os.chmod(env.key_file, 0o644)
+    elif kind == "symlink":
+        real = env.key_file.with_name("real-key")
+        env.key_file.rename(real)
+        env.key_file.symlink_to(real)
+    elif kind == "empty":
+        env.key_file.write_text("\n")
+    elif kind == "two lines":
+        env.key_file.write_text(KEY + "\nmore\n")
+    elif kind == "unreadable":
+        os.chmod(env.key_file, 0o000)
+    elif kind == "directory":
+        env.key_file.unlink()
+        env.key_file.mkdir()
+
+
+@pytest.mark.parametrize("kind", ["missing", "mode 0644", "symlink", "empty", "two lines", "unreadable",
+                                  "directory", "unset"])
+async def test_sandbox_login_bad_key_file_fails_others_closed(env, caplog, monkeypatch, kind):
+    monkeypatch.setattr(sbx, "find_bwrap", env.fake_bwrap)
+    monkeypatch.setattr(sbx, "self_test", lambda *a, **k: None)
+    if kind == "unset":
+        b = env.backend(shared_api_key_file=None)
+    else:
+        _bad_key(env, kind)
+        b = env.backend()
+    if kind == "unreadable" and os.access(env.key_file, os.R_OK):
+        pytest.skip("running as a user who can read a mode 000 file")
+    with caplog.at_level(logging.INFO):
+        await b.start()
+    try:
+        assert "shared_api_key_file" in b.unavailable
+        assert await turn(b, CONTACT, "hi") == SANDBOX_UNAVAILABLE_REPLY
+        assert await turn(b, OWNER, "hi") == "echo: hi"
+        assert not env.bwrap_log.exists()
+        assert KEY not in caplog.text
+    finally:
+        await b.close()
+
+
+async def test_sandbox_login_owner_copies_only_the_credentials_file(env, caplog, monkeypatch):
+    monkeypatch.setattr(sbx, "find_bwrap", env.fake_bwrap)
+    monkeypatch.setattr(sbx, "self_test", lambda *a, **k: None)
+    creds = env.home / ".claude" / ".credentials.json"
+    creds.write_text('{"claudeAiOauth": {"accessToken": "owner-token"}}')
+    os.chmod(creds, 0o600)
+    (env.home / ".claude" / "settings.json").write_text("{}")
+    (env.home / ".claude.json").write_text("{}")
+    b = env.backend(shared_login="owner", shared_api_key_file=None)
+    for _ in range(2):  # warned at every start
+        caplog.clear()
+        with caplog.at_level(logging.INFO):
+            await b.start()
+        try:
+            assert b.unavailable is None
+            copy = env.sandbox_home / ".claude" / ".credentials.json"
+            assert copy.read_text() == creds.read_text()
+            assert stat.S_IMODE(copy.stat().st_mode) == 0o600
+            assert stat.S_IMODE((env.sandbox_home / ".claude").stat().st_mode) == 0o700
+            assert sorted(p.name for p in env.sandbox_home.rglob("*")) == [".claude", ".credentials.json"]
+            assert any(r.levelno == logging.WARNING and "shared_login is owner" in r.getMessage()
+                       for r in caplog.records)
+            assert "ANTHROPIC_API_KEY" not in json.loads(env.bwrap_env.read_text())
+            assert "owner-token" not in caplog.text and "owner-token" not in env.bwrap_log.read_text()
+        finally:
+            await b.close()
+    # back to the API key: the copy is removed
+    b = env.backend()
+    await b.start()
+    try:
+        assert not (env.sandbox_home / ".claude" / ".credentials.json").exists()
+    finally:
+        await b.close()
+
+
+async def test_sandbox_login_owner_without_a_login_fails_closed(env, monkeypatch):
+    monkeypatch.setattr(sbx, "find_bwrap", env.fake_bwrap)
+    monkeypatch.setattr(sbx, "self_test", lambda *a, **k: None)
+    b = env.backend(shared_login="owner")
+    await b.start()
+    try:
+        assert "Claude login" in b.unavailable
+        assert await turn(b, CONTACT, "hi") == SANDBOX_UNAVAILABLE_REPLY
+    finally:
+        await b.close()
+
+
+def test_sandbox_login_config_validation_and_save(env):
+    cfg = env.config()
+    assert cfg.agent.sandbox == "bwrap" and cfg.agent.shared_login == "api_key"
+    assert cfg.agent.shared_api_key_file == env.key_file
+    save_config(cfg, env.tmp / "saved.yaml")
+    again = load_config(env.tmp / "saved.yaml")
+    assert (again.agent.sandbox, again.agent.sandbox_home, again.agent.shared_login,
+            again.agent.shared_api_key_file) == ("bwrap", env.sandbox_home, "api_key", env.key_file)
+    for bad, match in [({"sandbox": "docker"}, "agent.sandbox must be one of"),
+                       ({"shared_login": "yes"}, "agent.shared_login must be one of"),
+                       ({"shared_api_key_file": "relative/key"}, "absolute"),
+                       ({"shared_api_key_file": 5}, "must be a path"),
+                       ({"sandbox_home": str(env.home)}, "sandbox_home"),
+                       ({"sandbox_home": str(env.shared / "h")}, "must not contain one another")]:
+        with pytest.raises(ValueError, match=match):
+            env.config(**bad)
+
+
+def test_sandbox_login_default_config_is_bwrap(tmp_path):
+    path = tmp_path / "c.yaml"
+    path.write_text(yaml.safe_dump({"agent": {"backend": "acp-stdio", "command": "claude-agent-acp"}}))
+    cfg = load_config(path)
+    assert cfg.agent.sandbox == "bwrap" and cfg.agent.shared_api_key_file is None
+
+
+# ── sandbox_doctor ───────────────────────────────────────────────────────────
+
+def doctor_rows(env, **agent):
+    from hollerback.cli import _run_doctor
+    env.config(**agent)
+    return {label: (ok, detail) for label, ok, detail in _run_doctor(env.tmp / "config.yaml")}
+
+
+def test_sandbox_doctor_without_bwrap(env, monkeypatch):
+    monkeypatch.setattr(sbx, "find_bwrap", lambda: None)
+    rows = doctor_rows(env, command=["/usr/bin/true"])
+    assert rows["agent sandbox"][0] and "bwrap" in rows["agent sandbox"][1]
+    assert rows["bubblewrap installed"] == (False, sbx.INSTALL_HINT)
+    assert rows["sandbox self-test"][0] is False and "not installed" in rows["sandbox self-test"][1]
+    assert rows["sandbox login"][0] is True
+
+
+def test_sandbox_doctor_mode_none(env):
+    rows = doctor_rows(env, sandbox="none")
+    assert rows["agent sandbox"][0] is False and "unsandboxed" in rows["agent sandbox"][1]
+
+
+def test_sandbox_doctor_bad_login(env, monkeypatch):
+    monkeypatch.setattr(sbx, "find_bwrap", lambda: None)
+    os.chmod(env.key_file, 0o644)
+    rows = doctor_rows(env, command=["/usr/bin/true"])
+    assert rows["sandbox login"][0] is False and "chmod 600" in rows["sandbox login"][1]
+
+
+@real_bwrap
+def test_sandbox_doctor_self_test_passes_with_real_bwrap(env):
+    rows = doctor_rows(env, command=["/usr/bin/true"])
+    assert rows["bubblewrap installed"][0] is True
+    assert rows["sandbox self-test"] == (True, "passed: the sandbox can't see your home and can write "
+                                               "in agent.shared_cwd")
+
+
+def test_sandbox_doctor_self_test_fails_with_a_leaky_bwrap(env, monkeypatch):
+    monkeypatch.setattr(sbx, "find_bwrap", env.fake_bwrap)  # runs the probe unsandboxed
+    rows = doctor_rows(env, command=["/usr/bin/true"])
+    assert rows["sandbox self-test"][0] is False and "can see" in rows["sandbox self-test"][1]

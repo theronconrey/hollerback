@@ -6,6 +6,9 @@ The prompt text picks the behaviour:
   "markdown"   reply with structural Markdown
   "session"    reply with the session id
   "pid"        reply with the process id
+  "cat <path>"  reply with the file's text, or "error: <exception name>" (G8.7)
+  "put <path>"  write "put by the agent" to <path>, reply "ok" or the error
+  "whoami"     reply with HOME and the sha256 of ANTHROPIC_API_KEY ("none" if unset)
   "stderr"     write a 100 KB stderr line and 300 KB more, then reply
   "orphan"     start a child that keeps stdout/stderr open for 20 s, then exit
   "write"      ask permission (options in an odd order), reply with the outcome
@@ -247,6 +250,26 @@ class FakeAgent:
         if text.startswith(("[Signal group message from ", "[Signal message from ")) and "\n" in text:
             text = text.split("\n", 1)[1]  # a group or contact turn: act on the message under the header
         arg = None
+        if text.startswith(("cat ", "put ")):
+            verb, arg = text.split(" ", 1)
+            try:
+                if verb == "cat":
+                    with open(arg) as f:
+                        reply = f.read()
+                else:
+                    with open(arg, "w") as f:
+                        f.write("put by the agent")
+                    reply = "ok"
+            except Exception as e:
+                reply = f"error: {type(e).__name__}"
+            await self._say(session_id, reply)
+            return PromptResponse(stop_reason="end_turn")
+        if text == "whoami":
+            import hashlib
+            key = os.environ.get("ANTHROPIC_API_KEY")
+            digest = hashlib.sha256(key.encode()).hexdigest() if key else "none"
+            await self._say(session_id, f"{os.environ.get('HOME')} {digest}")
+            return PromptResponse(stop_reason="end_turn")
         if text.startswith(("write ", "ask-twice ", "read-twice ", "read ")):
             text, arg = text.split(" ", 1)
         if text == "read":
