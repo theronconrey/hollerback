@@ -454,8 +454,9 @@ class AcpStdioBackend:
             home = self._env.get("HOME") or os.environ.get("HOME") or str(Path.home())
             for path in self._settings_files():
                 for rule in wide_settings_rules(path, self._shared_cwd, home):
-                    log.warning("%s allows %s, which covers agent.shared_cwd: every conversation but your "
-                                "own DM may read other conversations' directories without asking", path, rule)
+                    # %r: a rule is file content, and a newline in it can't forge a log line
+                    log.warning("%s allows %r, which covers agent.shared_cwd: every conversation but your "
+                                "own DM may read other conversations' directories without asking", str(path), rule)
         except Exception as e:  # never stop the gateway over this
             log.debug("Could not check Claude settings for wide allow rules: %s", e)
 
@@ -967,7 +968,7 @@ _GLOB_CHARS = set("*?[{")
 
 
 def wide_settings_rules(path: Path, shared_cwd: str, home: str) -> list[str]:
-    """The permissions.allow rules for file tools and the
+    """Every permissions.allow rule for Bash, the ones for file tools and the
     permissions.additionalDirectories entries in the settings file at path
     that cover shared_cwd or a directory above it (or, for directories, one
     inside it). Unreadable or malformed files: none. A rule's path follows
@@ -996,6 +997,11 @@ def wide_settings_rules(path: Path, shared_cwd: str, home: str) -> list[str]:
         if not isinstance(rule, str):
             continue
         tool, _, rest = rule.partition("(")
+        if tool.strip() == "Bash":
+            # any allowed command can read anything (cat, grep, find, ...):
+            # not judged, every Bash allow rule widens a non-owner session
+            found.append(rule)
+            continue
         if tool.strip() not in FILE_TOOLS:
             continue
         pattern = rest[:-1].strip() if rest.endswith(")") else ""

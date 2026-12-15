@@ -367,9 +367,10 @@ async def test_conversation_dir_wide_settings_warned(tmp_path, monkeypatch, capl
         b._warn_wide_settings()
     msgs = _warnings(caplog)
     assert any("Read(~/**)" in m for m in msgs)
-    assert any("allows Edit," in m for m in msgs)  # a bare file tool: every file
+    assert any("allows 'Edit'," in m for m in msgs)  # a bare file tool: every file
     assert any("additionalDirectories" in m for m in msgs)
-    assert len(msgs) == 3  # not the Grep elsewhere, the Bash rule, ~/Documents or the deny
+    assert any("'Bash(ls:*)'" in m for m in msgs)  # any Bash allow rule: commands can read anything
+    assert len(msgs) == 4  # not the Grep elsewhere, ~/Documents or the deny
     assert not any("s3cret-value" in r.getMessage() or "never-logged" in r.getMessage() for r in caplog.records)
 
 
@@ -392,6 +393,27 @@ async def test_conversation_dir_wide_settings_in_conversation_dir_and_parse_erro
         b._warn_wide_settings()
     msgs = _warnings(caplog)
     assert len(msgs) == 1 and "Read(../**)" in msgs[0]  # ./** stays in its own directory
+
+
+def test_conversation_dir_wide_settings_bash_and_log_injection(tmp_path, monkeypatch, caplog):
+    import logging
+    home = tmp_path / "home"
+    (home / ".claude").mkdir(parents=True)
+    forged = "Read(~/**)\nWARNING forged line"
+    (home / ".claude" / "settings.json").write_text(json.dumps({"permissions": {
+        "allow": ["Bash", "Bash(*)", "Bash(cat:*)", "WebFetch(domain:example.com)", forged]}}))
+    monkeypatch.setenv("HOME", str(home))
+    b = AcpStdioBackend(["agent"], cwd=tmp_path / "own", owner=OWNER, shared_cwd=tmp_path / "shared",
+                        namespace=NS)
+    b._make_shared_cwd()
+    with caplog.at_level(logging.WARNING, logger="hollerback.backends.acp_stdio"):
+        b._warn_wide_settings()
+    msgs = _warnings(caplog)
+    assert len(msgs) == 4  # the three Bash rules and the Read rule; not WebFetch
+    for rule in ("'Bash'", "'Bash(*)'", "'Bash(cat:*)'"):
+        assert any(rule in m for m in msgs), rule
+    assert all("\n" not in m for m in msgs)  # the newline is escaped (%r), never a new line
+    assert any("\\nWARNING forged line" in m for m in msgs)
 
 
 async def test_conversation_dir_wide_settings_checked_at_start(env, monkeypatch, caplog, tmp_path):
