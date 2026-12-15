@@ -37,7 +37,8 @@ draft -> todo -> in-progress -> ready -> done
   and the goal's outcome and checks, not the implementer's explanation.
   `gate.py review` rejects a reviewer whose name matches anyone who ran that
   goal's checks, and `close` checks it again, so the order of review and
-  checks doesn't matter. A review of an empty diff is rejected. Agents identify themselves with `--by` or `GATE_ACTOR`, e.g.
+  checks doesn't matter. Names are compared ignoring case and extra
+  whitespace (`Claude:Implementer` and ` claude:implementer` are the same). A review of an empty diff is rejected. Agents identify themselves with `--by` or `GATE_ACTOR`, e.g.
   `GATE_ACTOR=claude:implementer` and `--by claude:reviewer`.
 
 ## The loop for one goal
@@ -59,7 +60,10 @@ draft -> todo -> in-progress -> ready -> done
 5. **Attest manual checks** (or ask the owner to):
    `python3 scripts/gate.py attest <goal> <check> --evidence "what was observed"`.
    Evidence says what was seen, with timestamps or log lines, not "works".
-   Redact phone numbers.
+   Redact phone numbers. The gate refuses phone numbers and ACIs in every
+   field it stores (evidence, findings, `--method`, actor names) and
+   redacts them in the stored tail of a check's output, which keeps the
+   hash of the full output.
 6. **Review.** Hand a fresh reviewer the goal id, `git diff $BASE..HEAD`, and
    nothing else. In Claude Code, `/code-review high` on the branch, or a
    subagent given only the diff and `gate.py show <goal>`. The reviewer writes
@@ -201,5 +205,32 @@ python3 scripts/gate.py lint [--no-drafts-in M1]
 `--allow-dirty` exists for quick iteration only; receipts recorded on a dirty
 tree never count toward a gate.
 
+`lint` runs before every command. Besides ids, milestones, dependencies and
+checks, it requires: `paths` a list of non-empty strings, each matching a
+tracked file (git pathspecs, so a directory or a glob works; drafts and
+dropped goals are exempt; a closed goal's path may also match a file in HEAD's
+history, since files are removed later; a goal that creates new files, or
+deletes all of a path's files, lists an existing parent directory instead);
+`expect_exit` an integer;
+`timeout` a positive number of seconds. Each `[[milestone]]`, `[[goal]]` and
+`[[goal.check]]` must be an array-of-tables entry. Invalid TOML, malformed
+findings and these shapes are clean errors (exit 2). A check that times out
+has its whole process group killed (SIGTERM, then SIGKILL after 5 s).
+
 The tool is stdlib-only Python 3.11+ so it works before `uv sync` and in any
 agent sandbox. Its own tests: `python3 -m unittest discover -s tests -p 'test_gate.py'`.
+`uv run python tests/gate_mutants.py` applies each listed rule-removal mutant
+to a temporary copy of `gate.py` and exits 0 only if the self-tests fail for
+every one (and pass on the unmutated copy). When a rule is added, add a test
+and a mutant; when `gate.py` changes under a mutant's anchor, the script says
+"anchor not found" and the anchor needs updating.
+
+### Known limits
+
+- `review --base` may be any ancestor of HEAD, not necessarily the commit the
+  goal's work started from. An older base only widens the diff under review.
+  The resolved base is recorded in the review receipt (`base`) for audit.
+- G0.2's `lint` check doesn't list `plan.toml` in its paths, so a plan edit
+  doesn't make that receipt stale. This doesn't matter in practice: `main()`
+  lints the plan before every command, so an invalid plan stops the gate
+  anyway.
