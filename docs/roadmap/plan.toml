@@ -1764,8 +1764,54 @@ paths = ["src/hollerback", "tests", "README.md"]
 id = "G8.2"
 milestone = "M8"
 title = "Gate hardening"
-outcome = "The 11 findings validated 2026-12-13 against hollerback's own scripts/gate.py and tests/test_gate.py: every core rule has a self-test that fails when the rule is removed (no review not blocking, manual checks, check/review/attest freshness, fresh() ancestry, clean tree in review/attest/close, expect_exit and its staleness, --base ancestry, lint errors, dropped goals, severity); lint validates paths (a list of strings matching the tree), expect_exit and timeout; review and every command report malformed findings files and plan.toml cleanly; reviewer names compared case- and space-insensitively; identifier redaction covers every stored field and the output tail; a check timeout kills its process group; the bare 10-11 digit pattern no longer flags timestamps; test hygiene."
-draft = true
+outcome = "The 11 findings validated 2026-12-13 against hollerback's own gate tool. (1) Every core rule has a self-test that fails when the rule is removed: a mutation script applies each removal to a copy of gate.py and requires the self-tests to fail (no review not blocking; manual checks not required; check, review and attest freshness; fresh() without the ancestor test; clean tree in review, attest and close; expect_exit ignored and a changed expect_exit not stale; review --base ancestry; lint errors for duplicate goal, unknown milestone, cmd check without run; a dropped goal checked; severity not validated). (2) lint rejects `paths` that is not a list of strings or matches nothing tracked, and a non-integer expect_exit or a non-positive-number timeout. (3) A findings file that isn't a JSON list of objects, invalid TOML, or a [goal]/[milestone] written as a single table gives a clean error (exit 2), never a traceback. (4) Reviewer and checker names are compared case- and whitespace-insensitively. (5) Identifier redaction covers every stored field: finding file/ref/any key, --method, --by, attest --by, and the stored output tail of a check. (6) A check that times out has its whole process group killed. (7) The bare 10-11 digit pattern no longer flags Unix timestamps or 32-bit maxima, still flags E.164 numbers. (8) Test hygiene: no fixed temp names, GATE_ACTOR restored. Review base ancestry (F5) and G0.2's lint paths (F11) are documented as known limits in PROCESS.md."
+depends = ["G8.0"]
+paths = ["scripts/gate.py", "tests/test_gate.py", "tests/gate_mutants.py", "docs/roadmap/PROCESS.md"]
+
+  [[goal.check]]
+  id = "mutants"
+  desc = "every listed rule-removal mutant of gate.py makes the gate self-tests fail"
+  run = "uv run python tests/gate_mutants.py"
+
+  [[goal.check]]
+  id = "lint-types"
+  desc = "test *lint_validates*: paths not a list of strings, paths matching nothing, non-integer expect_exit, bad timeout are lint errors"
+  run = "uv run pytest -q tests/test_gate.py -k lint_validates"
+
+  [[goal.check]]
+  id = "malformed"
+  desc = "test *malformed_input*: bad findings JSON shapes, invalid TOML, single-table [goal]/[milestone] give a clean error and exit 2"
+  run = "uv run pytest -q tests/test_gate.py -k malformed_input"
+
+  [[goal.check]]
+  id = "names"
+  desc = "test *reviewer_names*: a review by the checker's name in another case or with spaces is rejected"
+  run = "uv run pytest -q tests/test_gate.py -k reviewer_names"
+
+  [[goal.check]]
+  id = "redaction"
+  desc = "test *redaction_all_fields*: a test number in any finding field, --method, --by or a check's output tail is refused or redacted"
+  run = "uv run pytest -q tests/test_gate.py -k redaction_all_fields"
+
+  [[goal.check]]
+  id = "timeout"
+  desc = "test *timeout_kills_group*: a check that started a child process and timed out leaves no process behind"
+  run = "uv run pytest -q tests/test_gate.py -k timeout_kills_group"
+
+  [[goal.check]]
+  id = "pii"
+  desc = "test *pii_numbers*: timestamps and 4294967295 are not flagged; E.164 numbers are"
+  run = "uv run pytest -q tests/test_gate.py -k pii_numbers"
+
+  [[goal.check]]
+  id = "selftests"
+  desc = "gate self-tests pass"
+  run = "uv run pytest -q tests/test_gate.py"
+
+  [[goal.check]]
+  id = "lint"
+  desc = "the real plan still lints with the stricter rules"
+  run = "python3 scripts/gate.py lint"
 
 [[goal]]
 id = "G8.3"
