@@ -150,7 +150,11 @@ interactive sessions only. Decisions: `docs/roadmap/decisions/channel-spike.md`.
   ACP `mcpServers: []` at new/resume/load (`docs/roadmap/decisions/connectors.md`).
   G8.4 adds `settings.permissions.deny` (`_dot_deny`): Read and Edit of
   `**/.*` and `**/.*/**` under the session's directory (and its real path),
-  checked with the CLI.
+  checked with the CLI. At start `_warn_wide_settings` warns (best effort,
+  only file and rule logged) about allow rules for file tools or
+  additionalDirectories in the user's or shared_cwd/conversation dirs'
+  Claude settings that cover shared_cwd (`wide_settings_rules`): they would
+  let conversations read each other's directories unasked.
 - Sessions persist per (gateway account, agent command, cwd) in
   `agent.sessions_file`, so the owner's DM and the shared sessions have
   different keys (prune at start keeps both); the shared key ends with

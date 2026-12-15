@@ -426,10 +426,49 @@ class AcpStdioBackend:
             raise SharedCwdError(
                 f"agent.shared_cwd {path} is or contains agent.cwd; others' sessions need their own")
 
+    def _settings_files(self) -> list[Path]:
+        """The Claude Code settings files a non-owner session would load that
+        hollerback can see: the user's (CLAUDE_CONFIG_DIR, if the agent
+        inherits it, else ~/.claude) and project/local ones in shared_cwd and
+        in each conversation directory."""
+        home = Path(self._env.get("HOME") or os.environ.get("HOME") or Path.home())
+        config = Path(self._env["CLAUDE_CONFIG_DIR"]) if self._env.get("CLAUDE_CONFIG_DIR") else home / ".claude"
+        files = [config / "settings.json"]
+        roots = [Path(self._shared_cwd)]
+        try:
+            roots += sorted(p for p in Path(self._shared_cwd).iterdir()
+                            if p.name.startswith(CONVERSATION_DIR_PREFIX) and p.is_dir() and not p.is_symlink())
+        except OSError:
+            pass
+        for root in roots:
+            files += [root / ".claude" / "settings.json", root / ".claude" / "settings.local.json"]
+        return files
+
+    def _warn_wide_settings(self) -> None:
+        """G8.4 review F1: a non-owner session asks before reading another
+        conversation's directory only while nothing it loads widens what it
+        may read. Warn (best effort, never fatal) about allow rules for file
+        tools, or additionalDirectories, that cover shared_cwd or a parent of
+        it. Only the file and the rule are logged."""
+        try:
+            home = self._env.get("HOME") or os.environ.get("HOME") or str(Path.home())
+            for path in self._settings_files():
+                for rule in wide_settings_rules(path, self._shared_cwd, home):
+                    log.warning("%s allows %s, which covers agent.shared_cwd: every conversation but your "
+                                "own DM may read other conversations' directories without asking", path, rule)
+        except Exception as e:  # never stop the gateway over this
+            log.debug("Could not check Claude settings for wide allow rules: %s", e)
+
     # ── lifecycle ────────────────────────────────────────────────────────────
+
+    # whether the agent loads Claude Code settings files (claude-agent-acp:
+    # settingSources user, project, local); goose serve doesn't
+    LOADS_CLAUDE_SETTINGS = True
 
     async def start(self) -> None:
         await asyncio.to_thread(self._make_shared_cwd)
+        if self.LOADS_CLAUDE_SETTINGS and self._separate_cwd:
+            await asyncio.to_thread(self._warn_wide_settings)
         await self._prune_stale_sessions()
         async with self._lock:
             await self._spawn()
@@ -921,6 +960,72 @@ def _model_config_settings(raw: str | None) -> dict:
     def truthy(v) -> bool:  # JavaScript's: {} and [] count, 0, "", false and null don't
         return v is not None and v is not False and v != 0 and v != ""
     return {k: parsed[k] for k in ("modelOverrides", "availableModels") if truthy(parsed.get(k))}
+
+
+FILE_TOOLS = ("Read", "Edit", "Write", "MultiEdit", "NotebookEdit", "Glob", "Grep")
+_GLOB_CHARS = set("*?[{")
+
+
+def wide_settings_rules(path: Path, shared_cwd: str, home: str) -> list[str]:
+    """The permissions.allow rules for file tools and the
+    permissions.additionalDirectories entries in the settings file at path
+    that cover shared_cwd or a directory above it (or, for directories, one
+    inside it). Unreadable or malformed files: none. A rule's path follows
+    Claude Code's syntax: "//abs", "~/home-relative", "/settings-relative"
+    (checked both against the settings root and as absolute), else relative
+    to a conversation directory (the session's cwd)."""
+    try:
+        data = json.loads(Path(path).read_text())
+        perms = data.get("permissions") if isinstance(data, dict) else None
+    except (OSError, ValueError, UnicodeDecodeError):
+        return []
+    if not isinstance(perms, dict):
+        return []
+    shared = os.path.realpath(shared_cwd)
+    conv = os.path.join(shared, CONVERSATION_DIR_PREFIX + "x")  # where a session's relative paths start
+    # the directory a "/path" rule is relative to: the project root for
+    # <root>/.claude/settings*.json, the config directory's parent for the user's
+    root = os.path.dirname(os.path.dirname(os.path.abspath(path)))
+
+    def covers(base: str) -> bool:
+        base = os.path.realpath(base)
+        return path_contains(base, shared)
+
+    found = []
+    for rule in perms.get("allow") or []:
+        if not isinstance(rule, str):
+            continue
+        tool, _, rest = rule.partition("(")
+        if tool.strip() not in FILE_TOOLS:
+            continue
+        pattern = rest[:-1].strip() if rest.endswith(")") else ""
+        if pattern in ("", "*", "**", "**/*"):  # every file
+            found.append(rule)
+            continue
+        parts = pattern.split("/")
+        static = []
+        for part in parts:
+            if any(c in _GLOB_CHARS for c in part):
+                break
+            static.append(part)
+        prefix = "/".join(static)
+        if pattern.startswith("//"):
+            bases = ["/" + prefix.lstrip("/")]
+        elif pattern.startswith("~/") or pattern == "~":
+            bases = [os.path.join(home, prefix[2:])]
+        elif pattern.startswith("/"):
+            bases = [os.path.join(root, prefix.lstrip("/")), prefix or "/"]
+        else:
+            bases = [os.path.join(conv, prefix)]
+        if any(covers(b) for b in bases):
+            found.append(rule)
+    for entry in perms.get("additionalDirectories") or []:
+        if isinstance(entry, str) and entry:
+            d = os.path.realpath(os.path.expanduser(entry if os.path.isabs(os.path.expanduser(entry))
+                                                    else os.path.join(root, entry)))
+            if path_contains(d, shared) or path_contains(shared, d):
+                found.append(f"additionalDirectories {entry}")
+    return found
 
 
 def _cancelling() -> bool:

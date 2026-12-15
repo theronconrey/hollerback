@@ -5,6 +5,7 @@ each new or reopened session. A guest's unasked reads are scoped to it, and
 non-owner sessions are denied dot paths in it through the flag-tier settings.
 Shared sessions stored under the 0.5.7 key are not resumed."""
 
+import asyncio
 import json
 import os
 import re
@@ -338,3 +339,75 @@ async def test_shared_fresh_057_shared_sessions_not_resumed(env):
         assert set(json.loads(env.store._path.read_text())["agents"]) == {b._agent_key, b._shared_key}
     finally:
         await b.close()
+
+
+# ── G8.4 review F1: settings that widen what a session may read ─────────────
+
+def _warnings(caplog):
+    return [r.getMessage() for r in caplog.records
+            if r.levelname == "WARNING" and "covers agent.shared_cwd" in r.getMessage()]
+
+
+async def test_conversation_dir_wide_settings_warned(tmp_path, monkeypatch, caplog):
+    import logging
+    home = tmp_path / "home"
+    (home / ".claude").mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(home))
+    shared = home / ".local" / "state" / "hollerback" / "agent-shared"
+    secret_rule = "Read(//etc/never-logged-content)"
+    (home / ".claude" / "settings.json").write_text(json.dumps({"permissions": {
+        "allow": ["Read(~/**)", "Grep(//tmp/elsewhere/**)", secret_rule, "Bash(ls:*)", "Edit",
+                  "Glob(~/Documents/**)"],
+        "additionalDirectories": [str(home / ".local")],
+        "deny": ["Read(~/**)"]},
+        "env": {"TOKEN": "s3cret-value"}}))
+    b = AcpStdioBackend(["agent"], cwd=tmp_path / "own", owner=OWNER, shared_cwd=shared, namespace=NS)
+    with caplog.at_level(logging.WARNING, logger="hollerback.backends.acp_stdio"):
+        await asyncio.to_thread(b._make_shared_cwd)
+        b._warn_wide_settings()
+    msgs = _warnings(caplog)
+    assert any("Read(~/**)" in m for m in msgs)
+    assert any("allows Edit," in m for m in msgs)  # a bare file tool: every file
+    assert any("additionalDirectories" in m for m in msgs)
+    assert len(msgs) == 3  # not the Grep elsewhere, the Bash rule, ~/Documents or the deny
+    assert not any("s3cret-value" in r.getMessage() or "never-logged" in r.getMessage() for r in caplog.records)
+
+
+async def test_conversation_dir_wide_settings_in_conversation_dir_and_parse_errors(tmp_path, monkeypatch,
+                                                                                  caplog):
+    import logging
+    home = tmp_path / "home"
+    (home / ".claude").mkdir(parents=True)
+    (home / ".claude" / "settings.json").write_text("{not json")  # never fatal
+    monkeypatch.setenv("HOME", str(home))
+    shared = tmp_path / "shared"
+    b = AcpStdioBackend(["agent"], cwd=tmp_path / "own", owner=OWNER, shared_cwd=shared, namespace=NS)
+    await asyncio.to_thread(b._make_shared_cwd)
+    conv = b._cwd_for(GROUP)
+    os.mkdir(conv, 0o700)
+    os.mkdir(os.path.join(conv, ".claude"))
+    with open(os.path.join(conv, ".claude", "settings.local.json"), "w") as f:
+        json.dump({"permissions": {"allow": ["Read(./**)", "Read(../**)"]}}, f)
+    with caplog.at_level(logging.WARNING, logger="hollerback.backends.acp_stdio"):
+        b._warn_wide_settings()
+    msgs = _warnings(caplog)
+    assert len(msgs) == 1 and "Read(../**)" in msgs[0]  # ./** stays in its own directory
+
+
+async def test_conversation_dir_wide_settings_checked_at_start(env, monkeypatch, caplog, tmp_path):
+    import logging
+    home = tmp_path / "home"
+    (home / ".claude").mkdir(parents=True)
+    (home / ".claude" / "settings.json").write_text(json.dumps(
+        {"permissions": {"allow": [f"Read(/{env.shared.parent}/**)"]}}))
+    monkeypatch.setenv("HOME", str(home))
+    b = env.backend()
+    with caplog.at_level(logging.WARNING, logger="hollerback.backends.acp_stdio"):
+        await b.start()
+    try:
+        assert len(_warnings(caplog)) == 1
+    finally:
+        await b.close()
+    # goose serve loads no Claude settings: not checked
+    from hollerback.backends.acp_goose import AcpGooseBackend
+    assert AcpGooseBackend.LOADS_CLAUDE_SETTINGS is False

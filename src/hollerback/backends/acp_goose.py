@@ -47,6 +47,7 @@ class AcpGooseBackend(AcpStdioBackend):
     # owner's DM (agent.cwd) and everyone else (agent.shared_cwd) are split
     # the same way as for acp-stdio
     DEFAULT_MODE = GOOSE_PERMISSION_MODE
+    LOADS_CLAUDE_SETTINGS = False  # goose serve reads no Claude Code settings
 
     def __init__(self, url: str | None = None, secret: str | None = None, discover: bool = False,
                  proc_root: Path = Path("/proc"), tls_cert: str | Path | None = None, **kwargs):
