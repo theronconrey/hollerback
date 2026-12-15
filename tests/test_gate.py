@@ -418,31 +418,31 @@ class PrivacyAndAttributionTests(GateTestCase):
         self.assertIn("redact", out)
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 # ── G4.4: code point ranges are not phone numbers ─────────────────────────────
-
-import pytest as _pytest
-
-
-@_pytest.mark.parametrize("text", [
-    "U+2066-2069", "U+202A-202E and U+2066-2069", "u+2066-2069", "isolates (U+2066–U+2069)",
-    "the range U+FFF0-FFFF", "U+1F600-1F64F emoji",
-])
-def test_pii_codepoint_range_not_flagged(text):
-    assert gate.find_pii(text) == []
+# (plain unittest, not pytest parametrize: these tests must run on bare python3)
 
 
-@_pytest.mark.parametrize("text", [
-    "+15551234567", "call +1 (555) 123-4567", "tel:+15551234567", "number: +44 20 7946 0958",
-    "(555) 123-4567", "aaaaaaaa-0000-4000-8000-000000000001", "3df0db8c...",
-    # G4.4 review F1: international numbers right after a letter or digit
-    "id+4930901820", "acct+442079460958", "a+44 20 7946 0958", "7+15551234567", "x+33 1 09 75 83 51",
-])
-def test_pii_codepoint_range_real_numbers_still_caught(text):
-    assert gate.find_pii(text) != []
+class PiiAssertions:
+    def assert_flags(self, texts, flagged: bool):
+        for text in texts:
+            with self.subTest(text=text):
+                self.assertEqual(bool(gate.find_pii(text)), flagged, gate.find_pii(text))
+
+
+class PiiPatternTests(PiiAssertions, unittest.TestCase):
+    def test_pii_codepoint_range_not_flagged(self):
+        self.assert_flags([
+            "U+2066-2069", "U+202A-202E and U+2066-2069", "u+2066-2069", "isolates (U+2066–U+2069)",
+            "the range U+FFF0-FFFF", "U+1F600-1F64F emoji",
+        ], False)
+
+    def test_pii_codepoint_range_real_numbers_still_caught(self):
+        self.assert_flags([
+            "+15551234567", "call +1 (555) 123-4567", "tel:+15551234567", "number: +44 20 7946 0958",
+            "(555) 123-4567", "aaaaaaaa-0000-4000-8000-000000000001", "3df0db8c...",
+            # G4.4 review F1: international numbers right after a letter or digit
+            "id+4930901820", "acct+442079460958", "a+44 20 7946 0958", "7+15551234567", "x+33 1 09 75 83 51",
+        ], True)
 
 
 # ── G8.2: one test per core rule, so tests/gate_mutants.py kills each removal ─
@@ -789,15 +789,19 @@ class TimeoutKillsGroupTests(GateTestCase):
         self.assertIn("started", tail)
 
 
-@_pytest.mark.parametrize("text", [
-    "1796782173", "ts 1796782173 at", "1796782173510", "4294967295", "max 2147483647", "id 9876543210",
-])
-def test_pii_numbers_ids_and_timestamps_not_flagged(text):
-    assert gate.find_pii(text) == []
+class PiiNumbersTests(PiiAssertions, unittest.TestCase):
+    def test_pii_numbers_ids_and_timestamps_not_flagged(self):
+        # bare 10-digit runs: Unix timestamps, 32-bit maxima, ids
+        self.assert_flags([
+            "1796782173", "ts 1796782173 at", "1796782173510", "4294967295", "max 2147483647", "id 9876543210",
+        ], False)
+
+    def test_pii_numbers_phone_shaped_flagged(self):
+        self.assert_flags([
+            NUM, "+44 20 7946 0958", "(555) 555-0123", "555-555-0123", "555.555.0123", "555 555 0123",
+            "12125550123",
+        ], True)
 
 
-@_pytest.mark.parametrize("text", [
-    NUM, "+44 20 7946 0958", "(555) 555-0123", "555-555-0123", "555.555.0123", "555 555 0123", "12125550123",
-])
-def test_pii_numbers_phone_shaped_flagged(text):
-    assert gate.find_pii(text) != []
+if __name__ == "__main__":
+    unittest.main()
