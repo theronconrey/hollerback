@@ -607,6 +607,10 @@ class LintValidatesTests(GateTestCase):
         self.assertIn("G1: path 'nope/missing.py' matches no tracked file", errors)
         self.assertIn("G1: path 'untracked' matches no tracked file", errors)
         self.assertFalse(any("'src'" in e for e in errors), errors)
+        # a path whose files were deleted later is not a typo
+        sh(self.root, "git", "rm", "-q", "src/a.txt")
+        self.commit("delete")
+        self.assertEqual(self.lint(lambda p: None), [])
         # globs are pathspecs too, as git diff reads them for staleness
         self.assertEqual(self.lint(lambda p: p["goal"][0].__setitem__("paths", ["src/*.txt"])), [])
 
@@ -674,7 +678,7 @@ class MalformedInputTests(GateTestCase):
             "[[goal]]": milestone + "[goal]\n" + goal,
             "[[goal.check]]": milestone + "[[goal]]\n" + goal + '[goal.check]\nid = "t"\ndesc = "d"\nrun = "true"\n',
         }
-        cases["[[goal]] entries"] = milestone + 'goal = ["G1"]\n'
+        cases["[[goal]] entries"] = 'goal = ["G1"]\n' + milestone
         cases["[[milestone]] entries"] = "milestone = [1, 2]\n"
         for want, text in cases.items():
             self.write_plan(text)

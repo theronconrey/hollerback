@@ -27,8 +27,10 @@ import argparse
 import datetime as dt
 import hashlib
 import json
+import math
 import os
 import re
+import signal
 import subprocess
 import sys
 import time
@@ -39,6 +41,7 @@ ROADMAP = Path("docs/roadmap")
 RECEIPTS = ROADMAP / "receipts"
 TAIL_LINES = 40
 DEFAULT_TIMEOUT = 900
+KILL_GRACE = 5  # seconds a timed-out check's process group gets after SIGTERM
 
 SEVERITIES = ("critical", "high", "medium", "low", "nit")
 MUST_FIX = {"critical", "high"}  # cannot be waived or deferred
@@ -52,16 +55,18 @@ class GateError(Exception):
     pass
 
 
-# Receipts are committed and may be public. Evidence must not carry personal
-# identifiers: phone numbers (7+ digits, optional +, separators allowed) or
-# Signal ACIs/UUIDs (also partial 8-hex prefixes followed by "-").
+# Receipts are committed and may be public. No stored field may carry personal
+# identifiers: phone numbers (+E.164 with any separators, formatted national
+# numbers, 11-digit 1+NANP) or Signal ACIs/UUIDs (also partial 8-hex prefixes
+# followed by "-" or an ellipsis). A bare 10-digit run is not flagged: it is
+# far more often a Unix timestamp or an id (4294967295) than a phone number.
 _PII_PATTERNS = (
     # +E.164, any separators; not right after U/u (U+2066-2069 is a Unicode
     # code point range, not a phone number)
     re.compile(r"(?<![Uu])\+\d[\d\s().-]{5,}\d"),
     re.compile(r"\(\d{3}\)\s*\d{3}[-.\s]\d{4}"),             # (212) 555-0123
     re.compile(r"\b\d{3}[-.\s]\d{3}[-.\s]\d{4}\b"),            # 212-555-0123, 212 555 0123
-    re.compile(r"(?<![\d-])\b1?\d{10}\b(?![\d-])"),           # bare 10/11-digit numbers
+    re.compile(r"(?<![\d-])\b1[2-9]\d{2}[2-9]\d{6}\b(?![\d-])"),  # bare 1+NANP, 12125550123
     re.compile(r"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-"),          # full ACI / UUID
     re.compile(r"\b[0-9a-fA-F]{8}(?:-\.\.\.|\.\.\.|…|-…)"),    # partial ACI: 8-hex + ellipsis
     # Not flagged: a bare 8-hex prefix, which is indistinguishable from a
@@ -74,6 +79,26 @@ def find_pii(text: str) -> list[str]:
     for pat in _PII_PATTERNS:
         hits += [m.group(0) for m in pat.finditer(text or "")]
     return hits
+
+
+def redact_pii(text: str) -> str:
+    for pat in _PII_PATTERNS:
+        text = pat.sub("[redacted]", text)
+    return text
+
+
+def _strings(value) -> list[str]:
+    """Every key and scalar value in a JSON-like structure, as text."""
+    if isinstance(value, dict):
+        return [s for k, v in value.items() for s in (str(k), *_strings(v))]
+    if isinstance(value, list):
+        return [s for v in value for s in _strings(v)]
+    return [] if value is None else [str(value)]
+
+
+def same_name(name: str | None) -> str:
+    """An actor name as compared for independence: case and whitespace don't count."""
+    return " ".join(str(name or "").split()).casefold()
 
 
 # --------------------------------------------------------------------------- git
@@ -161,15 +186,50 @@ def load_plan(root: Path) -> dict:
     path = root / ROADMAP / "plan.toml"
     if not path.exists():
         raise GateError(f"missing {path}")
-    with path.open("rb") as fh:
-        plan = tomllib.load(fh)
-    plan.setdefault("milestone", [])
-    plan.setdefault("goal", [])
+    try:
+        with path.open("rb") as fh:
+            plan = tomllib.load(fh)
+    except (tomllib.TOMLDecodeError, UnicodeDecodeError) as exc:
+        raise GateError(f"{path}: invalid TOML: {exc}") from exc
+    for key in ("milestone", "goal"):
+        entries = plan.setdefault(key, [])
+        if not isinstance(entries, list) or not all(isinstance(e, dict) for e in entries):
+            raise GateError(f"{path}: write each {key} as an [[{key}]] table; `{key}` must be a list of tables")
+    for g in plan["goal"]:
+        checks = g.get("check", [])
+        if not isinstance(checks, list) or not all(isinstance(c, dict) for c in checks):
+            raise GateError(
+                f"{path}: goal {g.get('id', '?')}: write each check as a [[goal.check]] table; "
+                "`check` must be a list of tables"
+            )
     return plan
 
 
-def lint_plan(plan: dict, no_drafts_in: str | None = None) -> list[str]:
+def _tracked_matcher(root: Path):
+    """pathspec -> whether it matches a tracked file (cached per call).
+
+    Tracked now (git ls-files), or in HEAD's history: a goal that deletes its
+    files, or a closed goal whose files were removed later, is not a typo.
+    """
+    cache: dict[str, bool] = {}
+
+    def tracked(spec: str) -> bool:
+        if spec not in cache:
+            proc = _git(root, "ls-files", "-z", "--", spec, check=False)
+            found = proc.returncode == 0 and bool(proc.stdout.strip("\0"))
+            if not found:
+                proc = _git(root, "log", "-1", "--format=%H", "HEAD", "--", spec, check=False)
+                found = proc.returncode == 0 and bool(proc.stdout.strip())
+            cache[spec] = found
+        return cache[spec]
+
+    return tracked
+
+
+def lint_plan(plan: dict, no_drafts_in: str | None = None, root: Path | None = None) -> list[str]:
+    """Plan errors. With `root`, a non-draft goal's paths must each match a tracked file."""
     errors: list[str] = []
+    tracked = _tracked_matcher(root) if root is not None else None
     milestones = {}
     for m in plan["milestone"]:
         mid = m.get("id")
@@ -205,6 +265,13 @@ def lint_plan(plan: dict, no_drafts_in: str | None = None) -> list[str]:
             errors.append(f"{gid}: a non-draft goal needs at least one check")
         if draft and no_drafts_in and g.get("milestone") == no_drafts_in:
             errors.append(f"{gid}: still a draft in {no_drafts_in}")
+        paths = g.get("paths", [])
+        if not isinstance(paths, list) or not all(isinstance(p, str) and p.strip() for p in paths):
+            errors.append(f"{gid}: paths must be a list of non-empty strings")
+        elif tracked and not draft and not dropped:
+            for spec in paths:
+                if not tracked(spec):
+                    errors.append(f"{gid}: path {spec!r} matches no tracked file")
         seen = set()
         for c in checks:
             cid = c.get("id")
@@ -221,6 +288,18 @@ def lint_plan(plan: dict, no_drafts_in: str | None = None) -> list[str]:
                 errors.append(f"{gid}.{cid}: cmd check needs 'run'")
             if not c.get("desc"):
                 errors.append(f"{gid}.{cid}: missing desc")
+            expect = c.get("expect_exit", 0)
+            if not isinstance(expect, int) or isinstance(expect, bool):
+                errors.append(f"{gid}.{cid}: expect_exit must be an integer")
+            if "timeout" in c:
+                limit = c["timeout"]
+                if (
+                    isinstance(limit, bool)
+                    or not isinstance(limit, (int, float))
+                    or not math.isfinite(limit)
+                    or limit <= 0
+                ):
+                    errors.append(f"{gid}.{cid}: timeout must be a positive number of seconds")
 
     for gid, g in goals.items():
         for dep in g.get("depends", []):
@@ -295,12 +374,14 @@ def now() -> str:
 
 
 def actor(explicit: str | None, root: Path) -> str:
-    if explicit:
-        return explicit
-    if os.environ.get("GATE_ACTOR"):
-        return os.environ["GATE_ACTOR"]
-    name = _git(root, "config", "user.name", check=False).stdout.strip()
-    return name or "unknown"
+    """Who is acting: --by, else GATE_ACTOR, else git user.name. Stored in receipts, so never PII."""
+    name = (explicit or "").strip() or os.environ.get("GATE_ACTOR", "").strip()
+    if not name:
+        name = _git(root, "config", "user.name", check=False).stdout.strip() or "unknown"
+    pii = find_pii(name)
+    if pii:
+        raise GateError(f"redact personal identifiers from the actor name (--by, GATE_ACTOR): {pii}")
+    return name
 
 
 def latest(recs: list[dict], rtype: str, **match) -> dict | None:
@@ -393,8 +474,8 @@ def goal_state(root: Path, plan: dict, gid: str, head: str, _visiting: frozenset
             is_fresh, why = fresh(root, {"sha": rec.get("head"), "dirty": False}, goal, head)
             # independence is re-checked here, not only when the review is recorded,
             # so reviewing first and running checks afterwards doesn't slip through
-            authors = {r.get("actor") for r in recs if r.get("type") == "check"}
-            independent = rec.get("actor") not in authors
+            authors = {same_name(r.get("actor")) for r in recs if r.get("type") == "check"}
+            independent = same_name(rec.get("actor")) not in authors
             if not is_fresh:
                 st["problems"].append(f"review stale: {why}")
             if not independent:
@@ -432,6 +513,43 @@ def require_clean(root: Path, allow_dirty: bool, ignore: tuple[str, ...] = ()) -
     return bool(dirty)
 
 
+def _run_check(cmd: str, root: Path, timeout: float, env: dict) -> tuple[int, str]:
+    """Run one check in its own session; on timeout kill its whole process group.
+
+    Bytes in, decoded with replacement: check output is untrusted and need not
+    be UTF-8.
+    """
+    proc = subprocess.Popen(
+        ["bash", "-c", cmd],
+        cwd=root,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        env=env,
+        start_new_session=True,
+    )
+    try:
+        out, err = proc.communicate(timeout=timeout)
+        return proc.returncode, _decode(out) + _decode(err)
+    except subprocess.TimeoutExpired as exc:
+        out, err = exc.stdout, exc.stderr
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        try:
+            os.killpg(proc.pid, sig)
+        except ProcessLookupError:
+            pass
+        try:
+            out, err = proc.communicate(timeout=KILL_GRACE)
+            break
+        except subprocess.TimeoutExpired as exc:
+            out, err = exc.stdout or out, exc.stderr or err
+    else:
+        # something outside the group still holds the pipes; keep what we have
+        for pipe in (proc.stdout, proc.stderr):
+            pipe.close()
+        proc.wait()
+    return -1, f"TIMEOUT after {timeout}s\n{_decode(out)}{_decode(err)}"
+
+
 def run_checks(root: Path, plan: dict, gid: str, who: str, allow_dirty: bool, timeout: int) -> dict:
     goal = get_goal(plan, gid)
     if goal.get("draft"):
@@ -444,20 +562,9 @@ def run_checks(root: Path, plan: dict, gid: str, who: str, allow_dirty: bool, ti
         if c.get("kind", "cmd") != "cmd":
             continue
         start = time.monotonic()
-        try:
-            # bytes in, decoded with replacement: check output is untrusted and
-            # need not be UTF-8, and TimeoutExpired always carries bytes
-            proc = subprocess.run(
-                ["bash", "-c", c["run"]],
-                cwd=root,
-                capture_output=True,
-                timeout=c.get("timeout", timeout),
-                env={**os.environ, "GATE": "1", "GATE_GOAL": gid},
-            )
-            code, output = proc.returncode, _decode(proc.stdout) + _decode(proc.stderr)
-        except subprocess.TimeoutExpired as exc:
-            code = -1
-            output = f"TIMEOUT after {exc.timeout}s\n{_decode(exc.stdout)}{_decode(exc.stderr)}"
+        code, output = _run_check(
+            c["run"], root, c.get("timeout", timeout), {**os.environ, "GATE": "1", "GATE_GOAL": gid}
+        )
         expect = c.get("expect_exit", 0)
         results.append(
             {
@@ -467,8 +574,9 @@ def run_checks(root: Path, plan: dict, gid: str, who: str, allow_dirty: bool, ti
                 "expect_exit": expect,
                 "pass": code == expect,
                 "seconds": round(time.monotonic() - start, 2),
+                # the hash covers the real output; the stored tail is redacted
                 "output_sha256": hashlib.sha256(output.encode()).hexdigest(),
-                "tail": "\n".join(output.splitlines()[-TAIL_LINES:]),
+                "tail": redact_pii("\n".join(output.splitlines()[-TAIL_LINES:])),
             }
         )
     rec = {
@@ -575,8 +683,10 @@ def cmd_review(root: Path, plan: dict, args) -> int:
         fpath = Path(args.findings).resolve()
         try:
             findings = json.loads(fpath.read_text())
-        except (OSError, json.JSONDecodeError) as exc:
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
             raise GateError(f"cannot read findings {args.findings}: {exc}") from exc
+        if not isinstance(findings, list) or not all(isinstance(f, dict) for f in findings):
+            raise GateError(f"findings {args.findings} must be a JSON list of objects")
         # a findings file kept in the repo must not make the tree "dirty"
         if fpath.is_relative_to(root):
             ignore = (fpath.relative_to(root).as_posix(),)
@@ -585,16 +695,19 @@ def cmd_review(root: Path, plan: dict, args) -> int:
         errors.append(f"verdict must be one of {VERDICTS}")
     if args.verdict == "approve" and any(f.get("resolution") == "open" for f in findings):
         errors.append("cannot approve with open findings")
-    if any(f.get("resolution") == "waived" for f in findings if isinstance(f, dict)) and not args.owner_waiver:
+    if any(f.get("resolution") == "waived" for f in findings) and not args.owner_waiver:
         errors.append("waivers are the owner's decision; pass --owner-waiver only after the owner approved them")
-    for f in findings:
-        if isinstance(f, dict):
-            pii = find_pii(" ".join(str(f.get(k, "")) for k in ("summary", "note")))
-            if pii:
-                errors.append(f"{f.get('id', '?')}: redact personal identifiers {pii}")
+    for i, f in enumerate(findings):
+        # every key and value is stored, not only the prose fields
+        pii = find_pii("\n".join(_strings(f)))
+        if pii:
+            errors.append(f"finding #{i}: redact personal identifiers {pii}")
+    pii = find_pii(args.method)
+    if pii:
+        errors.append(f"--method: redact personal identifiers {pii}")
     reviewer = actor(args.by, root)
-    authors = {r.get("actor") for r in read_receipts(root, args.goal) if r.get("type") == "check"}
-    if reviewer in authors:
+    authors = {same_name(r.get("actor")) for r in read_receipts(root, args.goal) if r.get("type") == "check"}
+    if same_name(reviewer) in authors:
         errors.append(f"reviewer {reviewer!r} also ran this goal's checks; review must be independent")
     if errors:
         raise GateError("review rejected:\n  " + "\n  ".join(errors))
@@ -627,6 +740,7 @@ def cmd_review(root: Path, plan: dict, args) -> int:
 
 
 def cmd_close(root: Path, plan: dict, args) -> int:
+    who = actor(args.by, root)
     require_clean(root, False)
     head = head_sha(root)
     st = goal_state(root, plan, args.goal, head)
@@ -645,7 +759,7 @@ def cmd_close(root: Path, plan: dict, args) -> int:
         "goal": args.goal,
         "sha": head,
         "ts": now(),
-        "actor": actor(args.by, root),
+        "actor": who,
         "check_sha": check["sha"] if check else None,
         "review_head": review["head"] if review else None,
     }
@@ -749,7 +863,7 @@ def cmd_verify(root: Path, plan: dict, args) -> int:
 
 
 def cmd_lint(root: Path, plan: dict, args) -> int:
-    errors = lint_plan(plan, args.no_drafts_in)
+    errors = lint_plan(plan, args.no_drafts_in, root)
     if errors:
         print("plan.toml has problems:\n  " + "\n  ".join(errors))
         return 1
@@ -827,7 +941,7 @@ def main(argv: list[str] | None = None) -> int:
         root = args.root.resolve() if args.root else find_root(Path.cwd())
         plan = load_plan(root)
         if args.cmd != "lint":
-            errors = lint_plan(plan)
+            errors = lint_plan(plan, root=root)
             if errors:
                 raise GateError("plan.toml is invalid; run `gate.py lint`:\n  " + "\n  ".join(errors))
         return COMMANDS[args.cmd](root, plan, args)
