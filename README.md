@@ -12,7 +12,7 @@ A small daemon on your Linux box that gives your agents a dedicated Signal numbe
 
 Built on [signal-cli](https://github.com/AsamK/signal-cli). MCP clients connect over streamable HTTP with per-agent Bearer keys; agent backends over ACP. Without an agent backend, hollerback never replies on an agent's behalf.
 
-> **Status:** Prototype. Core loop implemented, smoke-tested in production on Fedora. See [What doesn't work yet](#what-doesnt-work-yet).
+> **Status:** Prototype. Core loop implemented, in daily use on Fedora. The latest release on PyPI is 0.5.6; `main` is 0.5.8 (no connectors and a directory per conversation outside your own DM). See [What doesn't work yet](#what-doesnt-work-yet).
 
 ---
 
@@ -695,6 +695,8 @@ With `discover: true` and Goose Desktop open, hollerback uses Desktop's own `goo
 - **MCP auth uses per-agent Bearer keys.** Stored in `agent-keys/` (mode 0600), compared in constant time. Each key grants full Signal send/list/read; treat each like a password.
 - **The MCP server always needs a key.** The gateway refuses to start with MCP enabled and `mcp.agents` empty. `hollerback setup` always creates a `default` key.
 - **An agent backend acts on what trusted senders write.** Anyone you trust can ask the agent to do things with your user's permissions (starting in their conversation's own directory under `agent.shared_cwd`; only your own DM starts in `agent.cwd`, but the agent's tools are not confined to either), and can write text meant to mislead it (in a group, for example, a line claiming to be from someone else). Their tool use still needs the owner's yes on Signal; `owner_permission_mode` only changes your own DM, and only `agent.unprompted_others: true` lets others' tools run unasked.
+- **Your own DM and everyone else's conversations are kept apart.** With claude-agent-acp, every conversation except your own DM (contacts' DMs, groups, guests' turns) runs in a mode that asks you before tools, in its own directory under `agent.shared_cwd`, with a restricted tool set (no subagents, background agents or scheduling), no MCP servers and none of your claude.ai connectors, and dot paths in its directory denied. Your own DM keeps your mode, `agent.cwd`, every tool and your connectors. See [Agent backends](#agent-backends) and the decision records in [`docs/roadmap/decisions/`](docs/roadmap/decisions/).
+- **Those conversations still run as your Linux user.** A tool you approve for a contact, a group or a guest can reach anything your user can: your home, your keys, your Claude login, signal-cli's local port. A bubblewrap sandbox for those sessions is the next release (see [Where this is going](#where-this-is-going)); until then, approve their tool requests with that in mind.
 - **A group is not a trusted audience.** Replies in a group are read by every member, including people you never approved. Only you, your contacts and your guests can drive the agent there (under `dm_policy: open`, anyone in a trusted group), and only by addressing it.
 - **Only the owner approves tool use.** The channel sends Claude Code's permission requests to `access.owner` only, and only the owner's `yes`/`no` replies count as answers; from anyone else they arrive as ordinary messages.
 - **Treat `~/.config/hollerback/` like credentials.** `config.yaml` holds the same agent keys.
@@ -711,6 +713,9 @@ With `discover: true` and Goose Desktop open, hollerback uses Desktop's own `goo
 - **One agent backend at a time** - every trusted sender and every group talks to the same agent, each in their own session.
 - **Buffer is not persisted** - a gateway restart empties it.
 - **Groups need addressing** - in a group the gateway hears only messages that @mention it, reply to it or use the prefix; it can't follow the rest of the conversation.
+- **No sandbox yet for other people's conversations** - contacts', groups' and guests' agent sessions run as your Linux user (see [Security posture](#security-posture)); the bubblewrap sandbox is in progress.
+- **No sharing of connectors or MCP tools outside your DM** - other conversations get none; per-conversation trust profiles (for example a family group that may read one calendar) are planned after the sandbox.
+- **Your turns in a group ask before every tool** - a group's session runs in the prompting mode whoever is talking; work in your own DM to avoid the prompts. Per-person modes are planned.
 - **Text only** - no voice, video, reactions, attachments.
 - **signal-cli 0.14.2 quirks** - `editMessage` and `sendReadReceipt` missing from the HTTP daemon; hollerback sends read receipts with `sendReceipt` instead.
 
@@ -718,7 +723,11 @@ With `discover: true` and Goose Desktop open, hollerback uses Desktop's own `goo
 
 ## Where this is going
 
-Planned work, and the reasoning behind it, lives in [`docs/roadmap/`](docs/roadmap/README.md).
+Planned work, and the reasoning behind it, lives in [`docs/roadmap/`](docs/roadmap/README.md). The current milestone, M8, is about the gap between your own DM and everyone else's conversations, and about telling a working agent from a hung one:
+
+- **Done:** the typing indicator while the agent works; no MCP servers or connectors outside your DM; a directory per conversation; a stricter roadmap gate tool.
+- **Next:** a bubblewrap sandbox for every conversation except your own DM, with its own Claude API key, its own network namespace with no access to your machine's local services, and no view of your home ([decision](docs/roadmap/decisions/sandbox.md)).
+- **Then:** trust profiles, so a conversation can be given specific MCP servers and tools with their own credentials (allow, ask or deny per tool; [decision](docs/roadmap/decisions/connectors.md)); your own mode for your turns in groups where everyone else is trusted; progress notes and a `status` reply during long turns.
 
 ---
 
