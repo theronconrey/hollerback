@@ -285,6 +285,9 @@ class AgentConfig:
     # or "owner" (a copy of the owner's login: exposes its token there)
     shared_login: str = "api_key"
     shared_api_key_file: Path | None = None
+    # the environment variable names passed into the sandboxed agent (only:
+    # inherit_env is the owner's process's)
+    shared_inherit_env: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -506,7 +509,7 @@ def _agent(ag: dict) -> AgentConfig:
         raise ValueError(f"agent.discover must be true or false, got {discover!r}")
     if backend == "acp-goose" and not url and not discover:
         raise ValueError("agent.backend acp-goose needs agent.url (with agent.secret) or agent.discover: true")
-    sandbox, sandbox_home, shared_login, key_file = _sandbox(ag, shared_path, owner_path)
+    sandbox, sandbox_home, shared_login, key_file, shared_inherit = _sandbox(ag, shared_path, owner_path)
     sessions_file = ag.get("sessions_file")
     if sessions_file is not None and not isinstance(sessions_file, str):
         raise ValueError(f"agent.sessions_file must be a path, got {sessions_file!r}")
@@ -519,7 +522,7 @@ def _agent(ag: dict) -> AgentConfig:
                        else _STATE / "agent-sessions.json",
                        url=url, secret=secret, discover=discover, tls_cert=tls_cert,
                        sandbox=sandbox, sandbox_home=sandbox_home, shared_login=shared_login,
-                       shared_api_key_file=key_file)
+                       shared_api_key_file=key_file, shared_inherit_env=shared_inherit)
 
 
 def _sandbox(ag: dict, shared_path: str, owner_path: str):
@@ -551,7 +554,10 @@ def _sandbox(ag: dict, shared_path: str, owner_path: str):
                          "the sandbox needs a home of its own")
     if path_contains(home_s, shared_path) or path_contains(shared_path, home_s):
         raise ValueError("agent.sandbox_home and agent.shared_cwd must not contain one another")
-    return sandbox, home, login, abs_path("shared_api_key_file")
+    shared_inherit = ag.get("shared_inherit_env") or []
+    if not isinstance(shared_inherit, list) or not all(isinstance(v, str) and v for v in shared_inherit):
+        raise ValueError(f"agent.shared_inherit_env must be a list of variable names, got {shared_inherit!r}")
+    return sandbox, home, login, abs_path("shared_api_key_file"), shared_inherit
 
 
 def save_config(config: Config, path: Path = DEFAULT_CONFIG_PATH) -> None:
@@ -612,6 +618,7 @@ def save_config(config: Config, path: Path = DEFAULT_CONFIG_PATH) -> None:
             "shared_login": config.agent.shared_login,
             "shared_api_key_file": str(config.agent.shared_api_key_file)
             if config.agent.shared_api_key_file else None,
+            "shared_inherit_env": config.agent.shared_inherit_env,
         },
         "home_conversation": config.home_conversation,
     }

@@ -55,6 +55,12 @@ SHARED_LOGIN_OWNER_WARNING = (
     "Use agent.shared_api_key_file with a separate API key instead.")
 INSTALL_HINT = ("install bubblewrap: sudo dnf install bubblewrap (Fedora), sudo apt install bubblewrap "
                 "(Debian, Ubuntu), sudo pacman -S bubblewrap (Arch)")
+PASTA_HINT = ("install pasta (package passt): sudo dnf install passt (Fedora), sudo apt install passt "
+              "(Debian, Ubuntu), sudo pacman -S passt (Arch)")
+# inside the sandbox's network namespace, DNS queries to this address are
+# forwarded by pasta to the host's nameserver; nothing else of the host is reachable
+SANDBOX_DNS = "169.254.1.53"
+RESOLV_FILE = "sandbox-resolv.conf"  # written next to agent.sandbox_home at every start
 
 # read-only system directories, and top-level entries that are links into /usr
 # on merged-/usr systems (bound read-only when they are real directories)
@@ -81,6 +87,44 @@ class SandboxError(RuntimeError):
 def find_bwrap() -> str | None:
     return shutil.which("bwrap")
 
+
+def find_pasta() -> str | None:
+    return shutil.which("pasta")
+
+
+def find_setpriv() -> str | None:
+    return shutil.which("setpriv")
+
+
+def host_nameserver(resolv: str = "/etc/resolv.conf") -> str | None:
+    """The host's first nameserver (systemd-resolved's stub, 127.0.0.53, when
+    /etc/resolv.conf is its stub file): where pasta sends the sandbox's DNS."""
+    try:
+        with open(resolv) as f:
+            for line in f:
+                parts = line.split()
+                if len(parts) >= 2 and parts[0] == "nameserver":
+                    return parts[1].split("%")[0]
+    except OSError:
+        return None
+    return None
+
+
+def host_gateway(route: str = "/proc/net/route") -> str | None:
+    """The host's IPv4 default gateway, which pasta would map to the host's
+    loopback by default (it is told not to): the self-test tries it."""
+    import socket
+    import struct
+    try:
+        with open(route) as f:
+            next(f)
+            for line in f:
+                fields = line.split()
+                if len(fields) > 2 and fields[1] == "00000000" and fields[2] != "00000000":
+                    return socket.inet_ntoa(struct.pack("<L", int(fields[2], 16)))
+    except (OSError, StopIteration, ValueError):
+        return None
+    return None
 
 def private_dir(path: str | Path, what: str) -> None:
     """A directory of this user's only: created 0700 when missing; an existing
@@ -154,42 +198,139 @@ def owner_credentials(owner_home: str | Path) -> Path:
     return Path(config) / CREDENTIALS if config else Path(owner_home) / ".claude" / CREDENTIALS
 
 
+def _open_dir(parent_fd: int | None, name: str, what: str, create: bool = False) -> int:
+    """Open a directory without following a symlink, relative to parent_fd
+    (None: an absolute path). It must be a real directory owned by this user.
+    create: made 0700 when missing. The sandbox can rewrite everything below
+    its home and shared_cwd, so the gateway never follows a path there."""
+    kw = {"dir_fd": parent_fd} if parent_fd is not None else {}
+    if create:
+        try:
+            os.mkdir(name, 0o700, **kw)
+        except FileExistsError:
+            pass
+    try:
+        fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, **kw)
+    except FileNotFoundError:
+        raise
+    except OSError as e:
+        raise SandboxError(f"{what} is not a real directory (a symlink?): refusing to use it ({e.strerror})") from None
+    st = os.fstat(fd)
+    if st.st_uid != os.getuid():
+        os.close(fd)
+        raise SandboxError(f"{what} is not owned by this user")
+    return fd
+
+
 def copy_owner_login(owner_home: str | Path, sandbox_home: str | Path) -> Path:
     """agent.shared_login: owner. Copies only the owner's Claude credentials
-    file into the sandbox home's .claude (0700), as 0600. Returns the copy."""
+    file into the sandbox home's .claude (0700), as 0600. Returns the copy.
+    Every step below the sandbox home is relative to a directory fd, never
+    following a symlink the sandbox may have planted."""
     src = owner_credentials(owner_home)
     _private_file(src, "the owner's Claude login")
-    dest_dir = Path(sandbox_home) / ".claude"
-    private_dir(dest_dir, "the sandbox's .claude directory")
-    dest = dest_dir / CREDENTIALS
-    with contextlib.suppress(FileNotFoundError):
-        st = os.lstat(dest)
-        if not stat.S_ISREG(st.st_mode):
-            raise SandboxError(f"{dest} is not a regular file; remove it")
     data = src.read_bytes()
-    tmp = dest_dir / f".{CREDENTIALS}.{secrets.token_hex(4)}"
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    home_fd = _open_dir(None, str(sandbox_home), "agent.sandbox_home")
     try:
-        with os.fdopen(fd, "wb") as f:
-            os.fchmod(f.fileno(), 0o600)
-            f.write(data)
-        os.replace(tmp, dest)
-    except BaseException:
-        with contextlib.suppress(FileNotFoundError):
-            os.unlink(tmp)
-        raise
-    return dest
+        claude_fd = _open_dir(home_fd, ".claude", "the sandbox's .claude directory", create=True)
+        try:
+            os.fchmod(claude_fd, 0o700)
+            try:
+                st = os.stat(CREDENTIALS, dir_fd=claude_fd, follow_symlinks=False)
+                if not stat.S_ISREG(st.st_mode):
+                    raise SandboxError(f"{sandbox_home}/.claude/{CREDENTIALS} is not a regular file; remove it")
+            except FileNotFoundError:
+                pass
+            tmp = f".{CREDENTIALS}.{secrets.token_hex(4)}"
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600,
+                         dir_fd=claude_fd)
+            try:
+                with os.fdopen(fd, "wb") as f:
+                    os.fchmod(f.fileno(), 0o600)
+                    f.write(data)
+                os.replace(tmp, CREDENTIALS, src_dir_fd=claude_fd, dst_dir_fd=claude_fd)
+            except BaseException:
+                with contextlib.suppress(FileNotFoundError):
+                    os.unlink(tmp, dir_fd=claude_fd)
+                raise
+        finally:
+            os.close(claude_fd)
+    finally:
+        os.close(home_fd)
+    return Path(sandbox_home) / ".claude" / CREDENTIALS
 
 
 def drop_owner_login(sandbox_home: str | Path) -> bool:
     """A copy of the owner's login left from agent.shared_login: owner is
-    removed when the API key is used. True when one was removed."""
-    dest = Path(sandbox_home) / ".claude" / CREDENTIALS
+    removed when the API key is used. True when one was removed. A .claude
+    that is a symlink (planted by the sandbox, pointing at the owner's own
+    ~/.claude, say) is refused, never followed."""
     try:
-        os.unlink(dest)
-        return True
+        home_fd = _open_dir(None, str(sandbox_home), "agent.sandbox_home")
     except FileNotFoundError:
         return False
+    try:
+        try:
+            claude_fd = _open_dir(home_fd, ".claude", "the sandbox's .claude directory")
+        except FileNotFoundError:
+            return False
+        try:
+            os.unlink(CREDENTIALS, dir_fd=claude_fd)  # unlink never follows a final symlink
+            return True
+        except FileNotFoundError:
+            return False
+        finally:
+            os.close(claude_fd)
+    finally:
+        os.close(home_fd)
+
+
+# G8.7 review F3: agent configuration in the sandbox home that every non-owner
+# session would load: removed at every start (settings.json is rewritten).
+# Transcripts (projects/), sessions/ and the CLI's own state are kept.
+RESET_IN_CLAUDE = ("CLAUDE.md", "CLAUDE.local.md", "settings.local.json", "agents", "commands", "skills",
+                   "plugins", "hooks", "output-styles", "rules", ".mcp.json", "mcp.json")
+RESET_IN_HOME = ("CLAUDE.md", "CLAUDE.local.md", ".mcp.json")
+SANDBOX_SETTINGS = {"$comment": "Written by hollerback at every start (G8.7); edits are discarded."}
+
+
+def reset_agent_config(sandbox_home: str | Path) -> list[str]:
+    """Remove the agent configuration a sandboxed session could have planted
+    in the shared sandbox home (CLAUDE.md, agents, commands, skills, plugins,
+    hooks, MCP files) and rewrite .claude/settings.json as hollerback's own.
+    Any of them, or .claude itself, being a symlink refuses the start
+    (SandboxError) rather than being followed. Returns what was removed."""
+    removed = []
+    home_fd = _open_dir(None, str(sandbox_home), "agent.sandbox_home")
+    try:
+        claude_fd = _open_dir(home_fd, ".claude", f"{sandbox_home}/.claude", create=True)
+        try:
+            os.fchmod(claude_fd, 0o700)
+            for fd, base, names in ((claude_fd, ".claude/", RESET_IN_CLAUDE + ("settings.json",)),
+                                    (home_fd, "", RESET_IN_HOME)):
+                for name in names:
+                    try:
+                        st = os.stat(name, dir_fd=fd, follow_symlinks=False)
+                    except FileNotFoundError:
+                        continue
+                    if stat.S_ISLNK(st.st_mode):
+                        raise SandboxError(f"{sandbox_home}/{base}{name} is a symlink; remove it "
+                                           "(something in a sandboxed session made it)")
+                    if stat.S_ISDIR(st.st_mode):
+                        shutil.rmtree(name, dir_fd=fd)
+                    else:
+                        os.unlink(name, dir_fd=fd)
+                    if name != "settings.json":
+                        removed.append(base + name)
+            fd = os.open("settings.json", os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+                         0o600, dir_fd=claude_fd)
+            with os.fdopen(fd, "w") as f:
+                json.dump(SANDBOX_SETTINGS, f)
+        finally:
+            os.close(claude_fd)
+    finally:
+        os.close(home_fd)
+    return removed
 
 
 # ── the profile ──────────────────────────────────────────────────────────────
@@ -203,12 +344,34 @@ class Bwrap:
     ro: tuple[str, ...] = ()  # read-only binds outside the system directories
     links: tuple[tuple[str, str], ...] = ()  # (target, path): symlinks recreated inside
     path: tuple[str, ...] = SANDBOX_PATH  # PATH inside
-    extra_files: tuple[str, ...] = field(default_factory=tuple)  # single system files bound read-only
+    # its own network (review F1): pasta gives the sandbox a network namespace
+    # with outbound access but no way to the host's loopback, its gateway
+    # mapping or abstract unix sockets; DNS goes to SANDBOX_DNS, which pasta
+    # forwards to dns_host. setpriv makes pasta die with the gateway, and
+    # bwrap --die-with-parent then kills the sandbox.
+    pasta: str | None = None
+    setpriv: str | None = None
+    dns_host: str | None = None
+    resolv: tuple[str, str] | None = None  # (our resolv.conf, where the system's is): bound over it
+
+    def net_argv(self) -> list[str]:
+        if not self.pasta:
+            return []
+        if not (self.setpriv and self.dns_host):
+            raise SandboxError("the sandbox network needs setpriv and the host's nameserver")
+        # every forwarding off: pasta's defaults (-T/-U auto, the gateway
+        # mapped to the host) would reach the host's loopback services
+        return [self.setpriv, "--pdeathsig", "KILL", "--",
+                self.pasta, "--config-net", "--quiet",
+                "-t", "none", "-u", "none", "-T", "none", "-U", "none",
+                "--map-host-loopback", "none", "--no-map-gw",
+                "--dns-forward", SANDBOX_DNS, "--dns-host", self.dns_host, "--"]
 
     def argv(self, inner: list[str]) -> list[str]:
-        """bwrap's command line around inner. /tmp is a fresh tmpfs, mounted
-        before the binds so a bind below /tmp (tests) stays visible."""
-        a = [self.bwrap, "--die-with-parent", "--new-session",
+        """The command line around inner: pasta (the network), then bwrap.
+        /tmp is a fresh tmpfs, mounted before the binds so a bind below /tmp
+        (tests) stays visible."""
+        a = self.net_argv() + [self.bwrap, "--die-with-parent", "--new-session",
              "--unshare-pid", "--unshare-ipc", "--unshare-uts", "--unshare-cgroup-try",
              "--hostname", "hollerback-sandbox",
              "--tmpfs", "/tmp", "--proc", "/proc", "--dev", "/dev"]
@@ -219,8 +382,8 @@ class Bwrap:
                 a += ["--symlink", os.readlink(top), top]
             elif os.path.isdir(top):
                 a += ["--ro-bind", top, top]
-        for f in self.extra_files:
-            a += ["--ro-bind-try", f, f]
+        if self.resolv:
+            a += ["--ro-bind", self.resolv[0], self.resolv[1]]
         for p in self.ro:
             a += ["--ro-bind", p, p]
         for target, path in self.links:
@@ -230,16 +393,22 @@ class Bwrap:
         return a + list(inner)
 
 
-def _resolver_files() -> tuple[str, ...]:
-    """/etc/resolv.conf's target when it lies outside /etc and /usr (systemd-
-    resolved's stub in /run): bound alone, so names resolve inside."""
-    try:
-        real = os.path.realpath("/etc/resolv.conf")
-    except OSError:
-        return ()
-    if os.path.isfile(real) and not any(path_contains(d, real) for d in SYSTEM_RO):
-        return (real,)
-    return ()
+def resolv_target() -> str:
+    """Where the system's resolver configuration really is (/etc/resolv.conf,
+    or the file it links to, such as systemd-resolved's stub in /run): our
+    resolv.conf is bound there."""
+    return os.path.realpath("/etc/resolv.conf")
+
+
+def write_resolv(path: str | Path) -> str:
+    """The sandbox's resolv.conf (nameserver SANDBOX_DNS), rewritten atomically."""
+    path = Path(path)
+    tmp = path.with_name(f".{path.name}.{secrets.token_hex(4)}")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write(f"# written by hollerback for the agent sandbox\nnameserver {SANDBOX_DNS}\n")
+    os.replace(tmp, path)
+    return str(path)
 
 
 def _in_system(path: str) -> bool:
@@ -353,10 +522,12 @@ def plan_agent(command: list[str], owner_home: str, owner_cwd: str,
         node = os.path.abspath(node)
         _, real = _chain(node)
         if not covered(real):
-            # a node outside /usr (nvm, a tarball): its prefix, and its bin on PATH
-            prefix = os.path.dirname(os.path.dirname(real))
-            forbidden.check(prefix, "node")
-            ro.append(prefix)
+            # a node outside /usr (nvm, a tarball): the executable alone, never
+            # its prefix (other global packages, etc/npmrc with registry
+            # tokens); refused if it needs a library outside the system
+            forbidden.check(real, "node")
+            _node_libraries_in_system(real)
+            ro.append(real)
             path.insert(0, os.path.dirname(real))
         for target, link in _chain(node)[0]:
             if not covered(link):
@@ -370,6 +541,27 @@ def plan_agent(command: list[str], owner_home: str, owner_cwd: str,
                      links=tuple(dict.fromkeys(links)), path=tuple(dict.fromkeys(path)))
 
 
+def _node_libraries_in_system(node: str) -> None:
+    """A node outside /usr is bound alone: every shared library it loads must
+    be a system one (in /usr, or /lib* linking there), or SandboxError."""
+    ldd = shutil.which("ldd")
+    if not ldd:
+        raise SandboxError(f"node {node} is outside /usr and ldd is missing, so its libraries can't be "
+                           "checked; install node from your distribution")
+    try:
+        out = subprocess.run([ldd, node], capture_output=True, text=True, timeout=20).stdout
+    except (OSError, subprocess.TimeoutExpired) as e:
+        raise SandboxError(f"could not list node's libraries ({e})") from None
+    for line in out.splitlines():
+        parts = line.replace("=>", " ").split()
+        libs = [p for p in parts if p.startswith("/")]
+        for lib in libs:
+            if not _in_system(os.path.realpath(lib)):
+                raise SandboxError(
+                    f"node {node} loads {lib}, outside the system directories; the sandbox binds only the "
+                    "node executable (never its prefix): install node from your distribution")
+
+
 def sandbox_env(home: str, path: tuple[str, ...], inherit_env: list[str] | None,
                 api_key: str | None = None, extra: dict[str, str] | None = None) -> dict[str, str]:
     """The sandboxed agent's whole environment: nothing else of the gateway's
@@ -380,6 +572,9 @@ def sandbox_env(home: str, path: tuple[str, ...], inherit_env: list[str] | None,
     dropped = [k for k in (inherit_env or []) if k in NEVER_INHERITED and k in os.environ]
     if dropped:
         log.info("Not passing %s into the sandbox", ", ".join(sorted(set(dropped))))
+    if env:
+        log.info("Passing %s into the sandbox (agent.shared_inherit_env): any approved command there "
+                 "can read them", ", ".join(sorted(env)))
     user = os.environ.get("USER") or os.environ.get("LOGNAME") or "hollerback"
     env.update({
         "HOME": home, "PATH": ":".join(path), "TMPDIR": "/tmp", "USER": user, "LOGNAME": user,
@@ -401,20 +596,47 @@ done
 while [ "$1" != "--" ]; do shift; done; shift
 printf %s "$2" > "$1" || { echo "NOWRITE"; exit 4; }
 [ "$(cat "$1")" = "$2" ] || { echo "NOREAD"; exit 5; }
+port=$3; gw=$4; name=$5
+if [ -n "$port" ]; then
+  timeout 5 bash -c "exec 3<>/dev/tcp/127.0.0.1/$port" 2>/dev/null && { echo "REACHED 127.0.0.1:$port"; exit 6; }
+  if [ -n "$gw" ]; then
+    timeout 5 bash -c "exec 3<>/dev/tcp/$gw/$port" 2>/dev/null && { echo "REACHED $gw:$port"; exit 7; }
+  fi
+fi
+if [ -n "$name" ]; then
+  getent hosts "$name" >/dev/null || { echo "NODNS $name"; exit 8; }
+fi
 echo OK
 '''
+DNS_PROBE_NAME = "api.anthropic.com"
+
+
+def _host_resolves(name: str) -> bool:
+    import socket
+    try:
+        return bool(socket.getaddrinfo(name, 443))
+    except OSError:
+        return False
 
 
 def self_test(box: Bwrap, owner_home: str | Path, env: dict[str, str],
-              timeout: float = SELF_TEST_TIMEOUT) -> str | None:
-    """Run a shell under the profile: it must not see a canary file created
-    in the owner's home (nor ~/.config/hollerback or the state directory, when
-    they exist), and must write and read back a file in shared_cwd, which
-    must then hold it outside too. None when it passes, else why not."""
+              timeout: float = SELF_TEST_TIMEOUT, network: bool | None = None) -> str | None:
+    '''Run a shell under the profile. It must not see a canary file created
+    in the owner's home (nor ~/.config/hollerback, the gateway's state, ~/.ssh
+    or ~/.claude, when they exist), and must write and read back a file in
+    shared_cwd, which must then hold it outside too. With the sandbox's own
+    network (network: default when the profile has pasta) it must also fail
+    to connect to a throwaway listener on the host's 127.0.0.1, directly and
+    through the default gateway's address, and must resolve a name when the
+    host can. None when it passes, else why not.'''
+    import select
+    import socket
     owner_home = Path(owner_home)
+    network = bool(box.pasta) if network is None else network
     token = secrets.token_hex(16)
     canary = None
     probe_file = os.path.join(box.shared_cwd, SELF_TEST_FILE)
+    listener = None
     try:
         fd, canary = _mkcanary(owner_home, token)
         os.close(fd)
@@ -422,31 +644,53 @@ def self_test(box: Bwrap, owner_home: str | Path, env: dict[str, str],
                                               owner_home / ".local" / "state" / "hollerback" / "pairing.json",
                                               owner_home / ".ssh", owner_home / ".claude")
                              if p.exists()]
-        argv = box.argv(["/bin/sh", "-c", _PROBE, "sh", *hidden, "--", probe_file, token])
+        port = gw = name = ""
+        if network:
+            if not os.path.exists("/bin/bash") and not shutil.which("bash"):
+                return "the network self-test needs bash"
+            listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            listener.bind(("127.0.0.1", 0))
+            listener.listen(8)
+            port = str(listener.getsockname()[1])
+            gw = host_gateway() or ""
+            name = DNS_PROBE_NAME if _host_resolves(DNS_PROBE_NAME) else ""
+        argv = box.argv(["/bin/bash" if network else "/bin/sh", "-c", _PROBE, "sh", *hidden, "--",
+                         probe_file, token, port, gw, name])
         env = {k: v for k, v in env.items() if k != "ANTHROPIC_API_KEY"}
         try:
             r = subprocess.run(argv, env=env, cwd=box.shared_cwd, stdin=subprocess.DEVNULL,
                                capture_output=True, text=True, timeout=timeout)
         except FileNotFoundError:
-            return f"{box.bwrap} could not be run"
+            return f"{argv[0]} could not be run"
         except subprocess.TimeoutExpired:
             return f"the self-test sandbox did not finish in {timeout:.0f} s"
         out = r.stdout.strip()
+        if listener is not None and select.select([listener], [], [], 0)[0]:
+            return f"the sandbox reached a listener on the host's 127.0.0.1:{port}"
         if r.returncode == 3:
             seen = out.removeprefix("VISIBLE ").strip()
             return f"the sandbox can see {seen} in the owner's home"
+        if r.returncode in (6, 7):
+            return f"the sandbox reached the host's loopback ({out.removeprefix('REACHED ')})"
+        if r.returncode == 8:
+            return f"names don't resolve in the sandbox ({name}), though they do on the host"
         if r.returncode != 0 or out != "OK":
             err = (r.stderr or out).strip().splitlines()
-            return f"bwrap failed (exit {r.returncode}): {err[-1][:300] if err else 'no output'}"
+            return f"the sandbox failed (exit {r.returncode}): {err[-1][:300] if err else 'no output'}"
         try:
             if Path(probe_file).read_text() != token:
                 return "a file written in agent.shared_cwd inside the sandbox is not there outside"
         except OSError:
             return "a file written in agent.shared_cwd inside the sandbox is not there outside"
+        if network and not name:
+            log.warning("The sandbox self-test could not check DNS: %s doesn't resolve on this host",
+                        DNS_PROBE_NAME)
         return None
     except OSError as e:
         return f"the self-test could not be set up ({e})"
     finally:
+        if listener is not None:
+            listener.close()
         for p in (canary, probe_file):
             if p:
                 try:
@@ -471,7 +715,7 @@ class SandboxSettings:
     shared_cwd: str
     home: str  # agent.sandbox_home
     owner_cwd: str  # agent.cwd, or the owner's home
-    inherit_env: list[str] = field(default_factory=list)
+    inherit_env: list[str] = field(default_factory=list)  # agent.shared_inherit_env
     login: str = "api_key"
     api_key_file: str | None = None
     owner_home: str | None = None  # None: the user's home (tests pass a temp one)
@@ -484,6 +728,16 @@ def prepare(settings: SandboxSettings, with_login: bool = True) -> tuple[Bwrap, 
     bwrap = find_bwrap()
     if not bwrap:
         raise SandboxError(f"bubblewrap (bwrap) is not installed; {INSTALL_HINT}, or set agent.sandbox: none")
+    pasta = find_pasta()
+    if not pasta:
+        raise SandboxError(f"pasta (passt), which gives the sandbox its own network, is not installed; "
+                           f"{PASTA_HINT}, or set agent.sandbox: none")
+    setpriv = find_setpriv()
+    if not setpriv:
+        raise SandboxError("setpriv (util-linux) is not installed; it ties the sandbox's life to the gateway's")
+    dns_host = host_nameserver()
+    if not dns_host:
+        raise SandboxError("/etc/resolv.conf names no nameserver, so the sandbox could not resolve names")
     owner_home = settings.owner_home or str(Path.home())
     forbidden = _Forbidden(owner_home, settings.owner_cwd)
     forbidden.check(settings.home, "agent.sandbox_home", rw=True)
@@ -491,6 +745,11 @@ def prepare(settings: SandboxSettings, with_login: bool = True) -> tuple[Bwrap, 
     if path_contains(settings.home, settings.shared_cwd) or path_contains(settings.shared_cwd, settings.home):
         raise SandboxError("agent.sandbox_home and agent.shared_cwd must not contain one another")
     private_dir(settings.home, "agent.sandbox_home")
+    resolv = write_resolv(Path(settings.home).parent / RESOLV_FILE)
+    removed = reset_agent_config(settings.home)
+    if removed:
+        log.warning("Removed agent configuration a sandboxed session left in the sandbox home: %s",
+                    ", ".join(removed))
     api_key = None
     if with_login:
         if settings.login == "owner":
@@ -504,7 +763,7 @@ def prepare(settings: SandboxSettings, with_login: bool = True) -> tuple[Bwrap, 
     plan = plan_agent(settings.command, owner_home, settings.owner_cwd, settings.extra_ro)
     box = Bwrap(bwrap=bwrap, shared_cwd=os.path.abspath(settings.shared_cwd),
                 home=os.path.abspath(settings.home), ro=plan.ro, links=plan.links, path=plan.path,
-                extra_files=_resolver_files())
+                pasta=pasta, setpriv=setpriv, dns_host=dns_host, resolv=(resolv, resolv_target()))
     env = sandbox_env(box.home, plan.path, settings.inherit_env, api_key)
     return box, plan, env
 
@@ -632,6 +891,8 @@ def status(agent_cfg, owner_home: str | None = None) -> list[tuple[str, bool, st
     rows = [("agent sandbox", True, "bwrap: contacts', groups' and guests' sessions run in bubblewrap")]
     bwrap = find_bwrap()
     rows.append(("bubblewrap installed", bool(bwrap), bwrap or INSTALL_HINT))
+    pasta = find_pasta()
+    rows.append(("pasta installed (the sandbox's network)", bool(pasta), pasta or PASTA_HINT))
     settings = settings_from(agent_cfg, owner_home=owner_home)
     try:
         box, plan, env = prepare(settings, with_login=False)
@@ -662,6 +923,6 @@ def settings_from(agent_cfg, owner_home: str | None = None, extra_ro: tuple[str,
         shared_cwd=str(Path(agent_cfg.shared_cwd).expanduser()),
         home=str(Path(agent_cfg.sandbox_home).expanduser()),
         owner_cwd=str(Path(agent_cfg.cwd).expanduser()) if agent_cfg.cwd else home,
-        inherit_env=list(agent_cfg.inherit_env), login=agent_cfg.shared_login,
+        inherit_env=list(agent_cfg.shared_inherit_env), login=agent_cfg.shared_login,
         api_key_file=str(agent_cfg.shared_api_key_file) if agent_cfg.shared_api_key_file else None,
         owner_home=owner_home, extra_ro=extra_ro)

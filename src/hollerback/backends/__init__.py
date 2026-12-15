@@ -117,7 +117,8 @@ def build_backend(agent_cfg, ask_permission: PermissionCallback | None = None,
 
         def make_shared(env, argv, process_cwd):
             shared = make(serves="others", env=env, spawn=argv, process_cwd=process_cwd,
-                          shared_marker=(SANDBOX_SESSIONS_MARKER,))
+                          shared_marker=(SANDBOX_SESSIONS_MARKER,),
+                          deny_roots=(str(agent_cfg.sandbox_home),))
             shared.keep_keys({owner_backend._agent_key})
             return shared
         return SandboxedBackend(owner_backend, make_shared, settings_from(agent_cfg))

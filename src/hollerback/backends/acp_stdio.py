@@ -214,6 +214,7 @@ class AcpStdioBackend:
                  env: dict[str, str] | None = None,
                  process_cwd: str | None = None,
                  shared_marker: tuple[str, ...] = (),
+                 deny_roots: tuple[str, ...] = (),
                  unsandboxed_warning: str | None = None):
         if not command:
             raise ValueError("agent.command is required for agent.backend acp-stdio")
@@ -231,6 +232,9 @@ class AcpStdioBackend:
         self._spawn_argv = list(spawn) if spawn else None
         self._process_cwd = process_cwd
         self._unsandboxed_warning = unsandboxed_warning
+        # G8.7 review F3: directories no non-owner session's file tools may
+        # read or edit at all (the sandbox home: agent config, transcripts)
+        self._deny_roots = tuple(deny_roots)
         # sending options.settings replaces the settings claude-agent-acp would
         # build from CLAUDE_MODEL_CONFIG, so the restricted sessions carry them
         self._model_settings = _model_config_settings(self._env.get("CLAUDE_MODEL_CONFIG"))
@@ -319,7 +323,8 @@ class AcpStdioBackend:
             # ours last: the CLAUDE_MODEL_CONFIG fragment can't replace them
             "settings": {**self._model_settings, "env": dict(SHARED_ENV),
                          "disableClaudeAiConnectors": True,
-                         "permissions": {"deny": self._dot_deny(self._cwd_for(conversation))}},
+                         "permissions": {"deny": self._dot_deny(self._cwd_for(conversation))
+                                         + self._root_deny(self._deny_roots)}},
         }}}
 
     @staticmethod
@@ -337,6 +342,15 @@ class AcpStdioBackend:
             roots.append(real)
         return [f"{tool}(/{root}/{pattern})" for root in roots for tool in ("Read", "Edit")
                 for pattern in ("**/.*", "**/.*/**")]
+
+    @staticmethod
+    def _root_deny(roots) -> list[str]:
+        """Deny rules for everything below each root (and its real path)."""
+        out = []
+        for root in roots:
+            for r in dict.fromkeys([os.path.normpath(root), os.path.realpath(root)]):
+                out += [f"{tool}(/{r}/**)" for tool in ("Read", "Edit")]
+        return out
 
     def _is_owner_dm(self, conversation: str) -> bool:
         # a DM's conversation is the sender's ACI; a group's is "group:<id>"
