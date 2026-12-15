@@ -1855,9 +1855,54 @@ paths = ["src/hollerback", "tests", "README.md", "pyproject.toml"]
 id = "G8.4"
 milestone = "M8"
 title = "Each non-owner conversation gets its own directory"
-outcome = "Every non-owner conversation (contact DM, group) gets its own directory under agent.shared_cwd, so one conversation can't read what another wrote, with a hollerback-owned deny rule for dot paths; guests' scope follows the conversation's directory."
+outcome = "decisions/connectors.md, step 2. Today every non-owner conversation shares agent.shared_cwd, and claude-agent-acp reads inside its cwd without asking, so one conversation can read what another left there. Each non-owner conversation (a contact's DM, a group) now gets its own directory under agent.shared_cwd, named from a hash of the gateway account and the conversation id (revealing nothing), created 0700 and checked like shared_cwd itself (ours, a real directory, not a symlink, mode 0700) at start of each new or reopened session; its session starts there. Sessions are still stored under the shared key, which is bumped so 0.5.7-era shared sessions (started in the common directory) aren't resumed. A guest's unasked reads (G6.11) are scoped to their conversation's directory, not the whole shared_cwd. Non-owner sessions also get a deny rule, through the flag-tier settings, for reads, edits and writes of dot paths in their directory (.claude, .mcp.json, .env and the like), if the CLI honours it. Files already in the common shared_cwd are left in place, outside every conversation's directory. The owner's DM is unchanged. Version 0.5.8."
 depends = ["G8.3"]
-draft = true
+paths = ["src/hollerback", "tests", "README.md", "pyproject.toml"]
+
+  [[goal.check]]
+  id = "own-dir"
+  desc = "test *conversation_dir*: two contacts' DMs and a group each start in a different directory under shared_cwd, stable across restarts, named by a hash; the owner's DM still starts in agent.cwd; new, resume and load"
+  run = "uv run pytest -q -k conversation_dir"
+
+  [[goal.check]]
+  id = "checks"
+  desc = "test *conversation_dir_checks*: a conversation directory that is a symlink, not ours, or looser than 0700 refuses that session (fail closed) and is never chmodded; one made by hollerback is exactly 0700"
+  run = "uv run pytest -q -k conversation_dir_checks"
+
+  [[goal.check]]
+  id = "guest-scope"
+  desc = "test *guest_scope_conversation*: a guest's approved read inside their group's directory runs unasked; a read of another conversation's directory or the common shared_cwd asks the owner"
+  run = "uv run pytest -q -k guest_scope_conversation"
+
+  [[goal.check]]
+  id = "dot-deny"
+  desc = "test *dot_deny*: non-owner sessions carry the dot-path deny rules in the flag-tier settings; the owner's DM does not"
+  run = "uv run pytest -q -k dot_deny"
+
+  [[goal.check]]
+  id = "fresh"
+  desc = "test *shared_fresh*: shared sessions stored under the previous shared key are not resumed; the owner's DM is"
+  run = "uv run pytest -q -k shared_fresh"
+
+  [[goal.check]]
+  id = "docs"
+  desc = "README documents per-conversation directories and upgrading to 0.5.8"
+  run = "grep -q 'Upgrading from 0.5.7 to 0.5.8' README.md"
+
+  [[goal.check]]
+  id = "version"
+  desc = "version bumped to 0.5.8 or a later 0.5.x"
+  run = "grep -qE '^version = \"0\\.5\\.([8-9]|[1-9][0-9])' pyproject.toml"
+
+  [[goal.check]]
+  id = "tests"
+  desc = "full suite passes"
+  run = "uv run pytest -q"
+
+  [[goal.check]]
+  id = "live"
+  kind = "manual"
+  desc = "the 0.5.8 build as the owner's gateway: a group session's transcript shows it started in its own directory under shared_cwd, and a file the owner's agent puts in another conversation's directory is not visible to it without a prompt"
 
 [[goal]]
 id = "G8.5"
