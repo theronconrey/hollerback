@@ -70,6 +70,49 @@ MUTANTS: list[tuple[str, str, str]] = [
     # dropped goals and findings
     ("dropped-can-be-checked", '        raise GateError(f"{gid} is dropped")', "        pass"),
     ("severity-not-validated", 'errors.append(f"{label}: severity must be one of {SEVERITIES}")', "pass"),
+    # G8.2: lint types and tracked paths
+    ("lint-paths-type-unchecked", 'errors.append(f"{gid}: paths must be a list of non-empty strings")', "pass"),
+    ("lint-paths-untracked-allowed", 'errors.append(f"{gid}: path {spec!r} matches no tracked file")', "pass"),
+    ("lint-expect-exit-unchecked", 'errors.append(f"{gid}.{cid}: expect_exit must be an integer")', "pass"),
+    ("lint-timeout-unchecked", 'errors.append(f"{gid}.{cid}: timeout must be a positive number of seconds")', "pass"),
+    # G8.2: malformed input
+    (
+        "findings-shape-unchecked",
+        '            raise GateError(f"findings {args.findings} must be a JSON list of objects")',
+        "            pass",
+    ),
+    ("toml-error-uncaught", "except (tomllib.TOMLDecodeError, UnicodeDecodeError) as exc:", "except UnicodeDecodeError as exc:"),
+    (
+        "single-table-unchecked",
+        'raise GateError(f"{path}: write each {key} as an [[{key}]] table; `{key}` must be a list of tables")',
+        "pass",
+    ),
+    # G8.2: names compared case- and whitespace-insensitively
+    (
+        "review-names-exact",
+        "if same_name(reviewer) in authors:",
+        "if reviewer in {r.get(\"actor\") for r in read_receipts(root, args.goal) if r.get(\"type\") == \"check\"}:",
+    ),
+    (
+        "close-names-exact",
+        'independent = same_name(rec.get("actor")) not in authors',
+        'independent = rec.get("actor") not in {r.get("actor") for r in recs if r.get("type") == "check"}',
+    ),
+    # G8.2: redaction of every stored field
+    (
+        "findings-pii-prose-only",
+        'pii = find_pii("\\n".join(_strings(f)))',
+        'pii = find_pii(" ".join(str(f.get(k, "")) for k in ("summary", "note")))',
+    ),
+    ("method-pii-unchecked", "pii = find_pii(args.method)", "pii = []"),
+    ("actor-pii-unchecked", "    pii = find_pii(name)\n", "    pii = []\n"),
+    ("tail-not-redacted", '"tail": redact_pii(', '"tail": ('),
+    # G8.2: a timed-out check's whole process group is killed
+    ("timeout-kills-leader-only", "os.killpg(proc.pid, sig)", "proc.send_signal(sig)"),
+    ("timeout-same-session", "start_new_session=True,", "start_new_session=False,"),
+    # G8.2: bare 10-digit runs are ids or timestamps, 1+NANP is a phone number
+    ("pii-flags-bare-10-digits", r'r"(?<![\d-])\b1[2-9]\d{2}[2-9]\d{6}\b(?![\d-])"', r'r"(?<![\d-])\b1?\d{10}\b(?![\d-])"'),
+    ("pii-misses-nanp-11", r'r"(?<![\d-])\b1[2-9]\d{2}[2-9]\d{6}\b(?![\d-])"', r'r"(?!)"'),
 ]
 
 
