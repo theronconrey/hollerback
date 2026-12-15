@@ -43,7 +43,8 @@ Sessions start in mode "auto" (FAKE_ACP_MODES=none: no modes reported)
   anything     reply "echo: <text>" in two chunks
   "history"    reply with how many earlier prompts this session has seen
 Every request is appended to the file named by FAKE_ACP_LOG, if set
-(session/new, load and resume with their _meta as "meta").
+(session/new, load and resume with their _meta as "meta" and their ACP
+mcpServers names as "mcp_servers").
 With FAKE_ACP_STATE set, sessions persist in that JSON file across processes
 and the agent supports session/load, session/resume and session/list
 (FAKE_ACP_CAPS, comma-separated, narrows that: load, resume, list).
@@ -85,6 +86,12 @@ def _meta(kw):
     # the request's _meta arrives as extra keyword arguments (the SDK spreads it)
     known = {"mcp_servers", "additional_directories", "system_prompt", "config_options"}
     return {k: v for k, v in kw.items() if k not in known} or None
+
+
+def _mcp(kw):
+    # the ACP mcpServers list, by name (None: the request had none)
+    servers = kw.get("mcp_servers")
+    return None if servers is None else [getattr(x, "name", None) for x in servers]
 
 
 def _mode_names():
@@ -144,7 +151,7 @@ class FakeAgent:
 
     async def new_session(self, cwd, **kw):
         sid = f"session-{next(_ids)}" if not _state_path() else f"session-{uuid.uuid4().hex[:8]}"
-        _log("new_session", session=sid, cwd=cwd, meta=_meta(kw))
+        _log("new_session", session=sid, cwd=cwd, meta=_meta(kw), mcp_servers=_mcp(kw))
         if _state_path():
             state = _load_state()
             state[sid] = {"cwd": cwd, "prompts": 0}
@@ -164,7 +171,7 @@ class FakeAgent:
     async def load_session(self, cwd, session_id, **kw):
         from acp import RequestError
         from acp.schema import LoadSessionResponse
-        _log("load_session", session=session_id, cwd=cwd, meta=_meta(kw))
+        _log("load_session", session=session_id, cwd=cwd, meta=_meta(kw), mcp_servers=_mcp(kw))
         if session_id not in _load_state():
             raise RequestError.resource_not_found(session_id)
         # a real agent replays the conversation as session/update notifications
@@ -174,7 +181,7 @@ class FakeAgent:
     async def resume_session(self, session_id, cwd, **kw):
         from acp import RequestError
         from acp.schema import ResumeSessionResponse
-        _log("resume_session", session=session_id, cwd=cwd, meta=_meta(kw))
+        _log("resume_session", session=session_id, cwd=cwd, meta=_meta(kw), mcp_servers=_mcp(kw))
         if os.environ.get("FAKE_ACP_RESUME") == "error":
             raise RequestError.internal_error({"detail": "temporarily unavailable"})
         if session_id not in _load_state():

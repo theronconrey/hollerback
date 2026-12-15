@@ -70,13 +70,24 @@ SHARED_TOOLS = ("Read", "Glob", "Grep", "Write", "Edit", "NotebookEdit", "Bash",
                 "WebFetch", "WebSearch", "TaskCreate", "TaskGet", "TaskList", "TaskUpdate")
 SHARED_DISALLOWED_TOOLS = ("Agent", "Task", "SendMessage", "TaskOutput", "TaskStop", "Monitor",
                            "Workflow", "CronCreate", "CronDelete", "CronList", "ScheduleWakeup",
-                           "RemoteTrigger", "EnterWorktree", "ExitWorktree")
-SHARED_ENV = {"CLAUDE_CODE_DISABLE_BACKGROUND_TASKS": "1", "CLAUDE_CODE_DISABLE_CRON": "1"}
-# appended to the store key of the shared sessions: those stored by 0.5.5 or
-# earlier were made with every tool (and may hold a background agent), so
-# they are not resumed (and are pruned at start). The owner's DM key is
-# unchanged.
-SHARED_SESSIONS_VERSION = "tools:shared-1"
+                           "RemoteTrigger", "EnterWorktree", "ExitWorktree",
+                           # G8.3: every MCP tool (the SDK's server-level spec)
+                           "mcp__*")
+# G8.3: no MCP servers and none of the owner's claude.ai connectors either.
+# ENABLE_CLAUDEAI_MCP_SERVERS=0 makes the CLI skip the connector fetch
+# ("[claudeai-mcp] Disabled via env var"); with it, strictMcpConfig (only the
+# mcpServers passed, here none: no ~/.claude.json, .mcp.json, plugin or
+# agent-frontmatter servers), settings.disableClaudeAiConnectors (true in any
+# settings source wins, and it also stops a claudeai-proxy server passed
+# explicitly) and mcp__* in disallowedTools.
+SHARED_ENV = {"CLAUDE_CODE_DISABLE_BACKGROUND_TASKS": "1", "CLAUDE_CODE_DISABLE_CRON": "1",
+              "ENABLE_CLAUDEAI_MCP_SERVERS": "0"}
+# appended to the store key of the shared sessions, and bumped when what they
+# may use shrinks: tools:shared-1 (0.5.6) sessions were made with the owner's
+# connectors and MCP servers, those stored by 0.5.5 or earlier with every
+# tool (and may hold a background agent), so neither is resumed (and their
+# keys are pruned at start). The owner's DM key is unchanged.
+SHARED_SESSIONS_VERSION = "tools:shared-2"
 REOPEN_TIMEOUT = 60.0  # seconds for session/list pages and session/resume or load
 REOPEN_ATTEMPTS = 3  # transient reopen failures in a row before a new session is used
 MAX_LIST_PAGES = 50
@@ -270,14 +281,19 @@ class AcpStdioBackend:
     def _session_meta(self, conversation: str) -> dict:
         """The _meta of session/new, resume and load for the conversation: the
         owner's DM gets none (all the agent's tools); every other conversation
-        gets the restricted tool set (G6.12)."""
+        gets the restricted tool set (G6.12) and no MCP servers or connectors
+        (G8.3)."""
         if self._is_owner_dm(conversation):
             return {}
         return {"claudeCode": {"options": {
             "tools": list(SHARED_TOOLS),
             "disallowedTools": list(SHARED_DISALLOWED_TOOLS),
+            "strictMcpConfig": True,
+            "mcpServers": {},
             "env": dict(SHARED_ENV),
-            "settings": {**self._model_settings, "env": dict(SHARED_ENV)},
+            # ours last: the CLAUDE_MODEL_CONFIG fragment can't replace them
+            "settings": {**self._model_settings, "env": dict(SHARED_ENV),
+                         "disableClaudeAiConnectors": True},
         }}}
 
     def _is_owner_dm(self, conversation: str) -> bool:
@@ -473,7 +489,7 @@ class AcpStdioBackend:
                     cwd = self._cwd_for(conversation)
                     if cwd == self._shared_cwd:
                         await asyncio.to_thread(self._make_shared_cwd)  # re-checked per new session
-                    resp = await conn.new_session(cwd=cwd, **self._session_meta(conversation))
+                    resp = await conn.new_session(cwd=cwd, mcp_servers=[], **self._session_meta(conversation))
                     await self._set_mode(conn, resp, conversation)
                     sid = resp.session_id
                     await self._remember(conversation, sid)
@@ -637,9 +653,9 @@ class AcpStdioBackend:
                 await self._forget(conversation, stored)
                 return None
             if self._can_resume:
-                call = conn.resume_session(session_id=stored, cwd=cwd, **meta)
+                call = conn.resume_session(session_id=stored, cwd=cwd, mcp_servers=[], **meta)
             else:
-                call = conn.load_session(cwd=cwd, session_id=stored, **meta)
+                call = conn.load_session(cwd=cwd, session_id=stored, mcp_servers=[], **meta)
             resp = await asyncio.wait_for(call, REOPEN_TIMEOUT)
         except CONNECTION_ERRORS:
             raise

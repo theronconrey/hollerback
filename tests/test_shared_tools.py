@@ -39,7 +39,7 @@ def assert_restricted(meta):
     assert envs == SHARED_ENV
     assert envs["CLAUDE_CODE_DISABLE_BACKGROUND_TASKS"] == "1" and envs["CLAUDE_CODE_DISABLE_CRON"] == "1"
     # also in the flag-settings tier, above settings files in shared_cwd/.claude and ~/.claude
-    assert settings == {"env": SHARED_ENV}
+    assert settings["env"] == SHARED_ENV
 
 
 def by_session(events):
@@ -218,18 +218,20 @@ def test_shared_tools_keep_model_config(tmp_path, monkeypatch):
                         inherit_env=["CLAUDE_MODEL_CONFIG"])
     settings = b._session_meta(GROUP)["claudeCode"]["options"]["settings"]
     assert settings == {"modelOverrides": cfg["modelOverrides"], "availableModels": cfg["availableModels"],
-                        "env": SHARED_ENV}
+                        "env": SHARED_ENV, "disableClaudeAiConnectors": True}
     assert b._session_meta(OWNER) == {}
     # not inherited: the agent never sees it, so nothing is added
     b = AcpStdioBackend(["agent"], owner=OWNER, shared_cwd=tmp_path / "s", cwd=tmp_path)
-    assert b._session_meta(GROUP)["claudeCode"]["options"]["settings"] == {"env": SHARED_ENV}
+    assert b._session_meta(GROUP)["claudeCode"]["options"]["settings"] == {
+        "env": SHARED_ENV, "disableClaudeAiConnectors": True}
     # as the agent reads it: only set, truthy keys; a non-object adds nothing
     for raw, want in ((json.dumps({"modelOverrides": {}, "availableModels": None}), {"modelOverrides": {}}),
                       (json.dumps({"availableModels": []}), {"availableModels": []}),
                       ("[1]", {}), ("not json", {}), ("", {})):
         monkeypatch.setenv("CLAUDE_MODEL_CONFIG", raw)
         b = AcpStdioBackend(["agent"], owner=OWNER, cwd=tmp_path, inherit_env=["CLAUDE_MODEL_CONFIG"])
-        assert b._session_meta(GROUP)["claudeCode"]["options"]["settings"] == {**want, "env": SHARED_ENV}
+        assert b._session_meta(GROUP)["claudeCode"]["options"]["settings"] == {
+            **want, "env": SHARED_ENV, "disableClaudeAiConnectors": True}
 
 
 # ── shared_fresh ─────────────────────────────────────────────────────────────

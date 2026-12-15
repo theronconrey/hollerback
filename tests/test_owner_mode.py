@@ -14,7 +14,7 @@ import yaml
 
 from hollerback.backends import build_backend
 from hollerback.backends.acp_goose import AcpGooseBackend
-from hollerback.backends.acp_stdio import AcpStdioBackend
+from hollerback.backends.acp_stdio import SHARED_SESSIONS_VERSION, AcpStdioBackend
 from hollerback.config import _STATE, load_config
 from hollerback.session_map import SessionStore
 from test_guest_tools import GID, GUEST, OWNER, CONTACT, build, gmsg, until
@@ -294,7 +294,7 @@ async def test_shared_cwd_for_everyone_but_owner_dm(env):
         keys = json.loads(env.store._path.read_text())["agents"]
         owner_key = json.dumps(["+10000000000", [sys.executable, FAKE], str(env.cwd)])
         # G6.12: the shared key carries a version marker
-        shared_key = json.dumps(["+10000000000", [sys.executable, FAKE], str(env.shared), "tools:shared-1"])
+        shared_key = json.dumps(["+10000000000", [sys.executable, FAKE], str(env.shared), SHARED_SESSIONS_VERSION])
         assert owner_key != shared_key
         assert keys == {owner_key: {OWNER: owner_sid}, shared_key: {CONTACT: contact_sid, GROUP: group_sid}}
     finally:
