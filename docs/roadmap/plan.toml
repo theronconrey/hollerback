@@ -1649,7 +1649,7 @@ paths = ["src/hollerback", "tests", "README.md", "pyproject.toml"]
 id = "G6.GATE"
 milestone = "M6"
 title = "M6 exit gate"
-outcome = "All M6 goals closed, a full regression sweep passes at one commit, 0.5.2 built (0.5.0 was never released; G6.6 and G6.7 made it 0.5.2), tagged, released on GitHub and published to PyPI, live checked with a real guest, the next milestone rolled."
+outcome = "All M6 goals closed, a full regression sweep passes at one commit, 0.5.6 built (0.5.0 to 0.5.5 were never released; G6.6 to G6.12 and G8.1 made it 0.5.6), tagged, released on GitHub and published to PyPI, live checked with a real guest, the next milestone rolled."
 depends = ["G6.1", "G6.2", "G6.3", "G6.4", "G6.5", "G6.6", "G6.7", "G6.8", "G6.10", "G6.11", "G6.12"]
 paths = ["src", "tests", "pyproject.toml", "README.md"]
 
@@ -1676,7 +1676,7 @@ paths = ["src", "tests", "pyproject.toml", "README.md"]
   [[goal.check]]
   id = "live"
   kind = "manual"
-  desc = "the 0.5.2 build as the owner's gateway, with a second real person: their group request reaches the owner's DM, once a guest they are heard in a group with the owner, an approved tool runs without a prompt, their DM gets no agent, and removing them silences them"
+  desc = "the 0.5.2-or-later build as the owner's gateway, with a second real person: their group request reaches the owner's DM, once a guest they are heard in a group with the owner, an approved tool runs without a prompt, their DM gets no agent, and removing them silences them"
 
   [[goal.check]]
   id = "roll"

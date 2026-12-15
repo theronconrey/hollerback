@@ -231,11 +231,21 @@ The file rotates at 5 MB (three old copies are kept), is readable only by you, a
 
 ---
 
+## Upgrading from 0.4.0
+
+0.5.0 to 0.5.5 were never published, so if you are on 0.4.0 (the last release on PyPI) apply every section below, from "0.4.0 to 0.5.0" up to "0.5.5 to 0.5.6". Two changes need action before the gateway will start or behave as before:
+
+- If `agent.permission_mode` is `auto`, `acceptEdits`, `bypassPermissions`, `dontAsk`, `smart_approve` or `agent`, config loading now refuses it: those modes would apply to contacts, groups and guests. Move it to `agent.owner_permission_mode` (your own DM only), or set `agent.unprompted_others: true` if you really want everyone to run tools without asking.
+- "Your own DM" means the conversation with `access.owner`. Without `access.owner` set, every DM, yours included, is treated as someone else's: it gets `agent.shared_cwd`, the restricted tools and the contact note, `owner_permission_mode` does nothing (a warning is logged), and your old session is not resumed. Set `access.owner` to your Signal ACI first.
+
+---
+
 ## Upgrading from 0.5.5 to 0.5.6
 
 | What changed | What to do |
 |--------------|------------|
 | With claude-agent-acp, every conversation except your own DM (contacts' DMs, groups, guests' turns) now gets a restricted set of tools: `Read`, `Glob`, `Grep`, `Write`, `Edit`, `NotebookEdit`, `Bash`, `WebFetch`, `WebSearch` and the todo list (`TaskCreate`, `TaskGet`, `TaskList`, `TaskUpdate`). Subagents and background agents (`Agent`/`Task`), `SendMessage`, `TaskOutput`, `TaskStop`, `Monitor`, `Workflow`, `CronCreate`/`CronDelete`/`CronList`, `ScheduleWakeup`, `RemoteTrigger`, `EnterWorktree`/`ExitWorktree`, Bash's background mode and the cron scheduler are not available there, so a guest's turn can no longer resume or message a background agent started in that session. Your own DM keeps every tool. Contacts' DMs now reach the agent behind a one-line note saying who sent them, as group messages already did, so a contact's message never starts with `/` and can't run one of the agent's slash commands (such as `/list-agents`, which lists your other Claude sessions). Your own DM is passed on as before. See "Tools outside your DM" under Agent backends. | Nothing. |
+| While the agent works on a message, Signal shows the typing indicator in that conversation (DMs and groups), refreshed every 10 seconds and cleared when the reply is sent or the turn ends. New setting `agent.typing`, default true. | Nothing, or `agent.typing: false` to turn it off. |
 | Sessions of contacts' DMs and groups stored by 0.5.5 or earlier are not resumed (they were made with every tool and may hold a background agent): those conversations start afresh with the restricted tools, and the old entries are dropped from `agent.sessions_file` at start. Your own DM resumes its session. | Nothing. |
 
 ---
@@ -254,6 +264,7 @@ The file rotates at 5 MB (three old copies are kept), is readable only by you, a
 
 | What changed | What to do |
 |--------------|------------|
+| "Your own DM" below is the conversation with `access.owner`. Without `access.owner` set, every DM counts as someone else's: it gets `shared_cwd` and the others' mode, `owner_permission_mode` is ignored with a warning, and your old session is not resumed. | Set `access.owner` to your Signal ACI. |
 | `agent.permission_mode` now covers every conversation except your own DM: contacts' DMs, groups and guests. A mode that doesn't ask before every tool use (`auto`, `acceptEdits`, `bypassPermissions`, `dontAsk`, goose's `smart_approve`, or `agent`) is refused there at config load, unless `agent.unprompted_others: true`. | If you set `permission_mode: auto` (or another of those) for yourself, rename it to `owner_permission_mode` and restart. |
 | New `agent.owner_permission_mode`: the mode for your own DM with the gateway (`access.owner`) only. Any of the agent's modes. Unset, your DM asks like everyone else's. | Nothing, unless you want your own DM to run tools unasked. |
 | New `agent.shared_cwd` (default `~/.local/state/hollerback/agent-shared`, created 0700): the working directory for every session except your own DM, which keeps `agent.cwd`. It must be an absolute path (or start with `~`) and must not be or contain `agent.cwd` (your home when `agent.cwd` is unset); inside it is fine. An existing one that is a symlink, not a directory, not yours, or open to group or others is refused at start. | Nothing. Put files there that others' turns may use. |
