@@ -116,6 +116,7 @@ Optional, for the [Claude Code channel](#claude-code-channel) and [agent backend
 | Claude Code | 2.1.326 | the channel; also the login claude-agent-acp uses |
 | claude-agent-acp | 0.89.1 | `agent.backend: acp-stdio` (npm package `@agentclientprotocol/claude-agent-acp`) |
 | Goose (Desktop or CLI) | 1.62.0 | `agent.backend: acp-goose` (`goose serve`) |
+| bubblewrap (`bwrap`) | 0.13.1 | the [sandbox](#sandbox) that contacts', groups' and guests' agent sessions run in |
 
 ---
 
@@ -237,6 +238,17 @@ The file rotates at 5 MB (three old copies are kept), is readable only by you, a
 
 - If `agent.permission_mode` is `auto`, `acceptEdits`, `bypassPermissions`, `dontAsk`, `smart_approve` or `agent`, config loading now refuses it: those modes would apply to contacts, groups and guests. Move it to `agent.owner_permission_mode` (your own DM only), or set `agent.unprompted_others: true` if you really want everyone to run tools without asking.
 - "Your own DM" means the conversation with `access.owner`. Without `access.owner` set, every DM, yours included, is treated as someone else's: it gets `agent.shared_cwd`, the restricted tools and the contact note, `owner_permission_mode` does nothing (a warning is logged), and your old session is not resumed. Set `access.owner` to your Signal ACI first.
+
+---
+
+## Upgrading from 0.5.8 to 0.5.9
+
+| What changed | What to do |
+|--------------|------------|
+| With `agent.backend: acp-stdio`, every conversation except your own DM (contacts' DMs, groups, guests' turns) now runs in a second agent process inside a bubblewrap sandbox, which can't see your home, `agent.cwd`, `~/.claude`, `~/.ssh`, `~/.config/hollerback` or the gateway's state. See [Sandbox](#sandbox). Your own DM is unchanged. | Install bubblewrap if `hollerback doctor` says it is missing. |
+| The sandboxed agent can't use your Claude login. It needs an API key in `agent.shared_api_key_file` (a file of yours, mode 0600), or `agent.shared_login: owner` to copy your login in (which exposes its token to those sessions). Without one of them, or without bubblewrap, or if the sandbox self-test fails, those conversations get a fixed "unavailable" reply and the log says why; your own DM keeps working. | Create an API key, write it to a file, `chmod 600` it and set `agent.shared_api_key_file`. Or set `agent.sandbox: none` to keep running them unsandboxed (a warning at every start). |
+| With `agent.backend: acp-goose`, contacts', groups' and guests' conversations are unavailable unless `agent.sandbox: none`: goose serve runs every session as your user and can't be put in the sandbox. | Set `agent.sandbox: none` to keep using goose for them, knowing they run unsandboxed. |
+| Sessions of contacts' DMs and groups stored by 0.5.8 (made outside the sandbox, with their transcripts in your `~/.claude`) are not resumed: those conversations start afresh in the sandbox, and the old entries are dropped from `agent.sessions_file` at start. | Nothing. |
 
 ---
 
@@ -680,7 +692,40 @@ Reply yes to allow or no to deny (request abcde).
 
 The easiest answer is to reply to the prompt: use Signal's reply on that message and send `yes` or `no`. That answers exactly that request, even when several are open. `yes <code>` / `no <code>` also work. A plain `yes` or `no` that isn't a reply counts only when nothing could make it mean something else: it is the only open request, its prompt went out at least 2 seconds earlier, no other request ended unanswered in the last minute, none was answered since it went out or in the last 10 seconds (it could be a repeat), and nothing else (such as the agent's own question) was sent to you from 10 seconds before it on. Otherwise hollerback tells you why and decides nothing. A reply to a prompt that has timed out is told so, and a reply to a prompt already answered or to one of hollerback's notices decides nothing and doesn't go to the agent. With no request open, `yes` is an ordinary message to the agent, unless a request ended in the last minute, in which case you're told nothing was approved. Every decision is logged at INFO with the request's code, tool kind and conversation, never the tool's input. Only the owner's direct-message replies count, and they aren't passed to the agent as a message. An answer allows that one use, never "always". No answer within `agent.permission_timeout` (default 300 seconds), or no `access.owner` set, means no. Long input is cut at 1,200 characters and the prompt says so. If the agent repeats an identical request for the same tool call in the same turn (goose serve does), your answer is reused instead of asking again. If a session can't be put in its mode, hollerback doesn't use it and the sender gets an error reply; `owner_permission_mode: agent` (or `permission_mode: agent` with `unprompted_others: true`) accepts the agent's own mode instead.
 
+**Sandbox.** See [Sandbox](#sandbox) below: with claude-agent-acp, every conversation but your own DM runs in a bubblewrap sandbox.
+
 **Sessions survive restarts.** hollerback records each conversation's session in `agent.sessions_file` (default `~/.local/state/hollerback/agent-sessions.json`, mode 0600). After a gateway or agent restart, the next message resumes that session; if the agent no longer has it, a new one starts.
+
+### Sandbox
+
+With `agent.backend: acp-stdio`, every conversation except your own DM (contacts' DMs, groups, guests' turns) is served by a second agent process that hollerback starts under [bubblewrap](https://github.com/containers/bubblewrap) (`bwrap`). Your own DM keeps the unsandboxed process with your login and your files. One sandbox serves every non-owner conversation; they stay apart inside it through their own directories, the asking mode and the dot-path rules above.
+
+**Installing bubblewrap.** It is a system package, often already installed with Flatpak:
+
+| Distribution | Command |
+|--------------|---------|
+| Fedora | `sudo dnf install bubblewrap` |
+| Debian, Ubuntu | `sudo apt install bubblewrap` |
+| Arch | `sudo pacman -S bubblewrap` |
+
+It needs unprivileged user namespaces, which these distributions allow by default. Ubuntu 24.04 and later restrict them through AppArmor for unconfined programs; if `hollerback doctor` reports that the self-test fails with a permission error there, allow `bwrap` an AppArmor profile (Ubuntu's `bwrap-userns-restrict` profile, in `apparmor-profiles`, does) or use `agent.sandbox: none`.
+
+**What the sandbox sees.** Read-only: `/usr`, `/etc` and the links into `/usr` (`/bin`, `/lib`, ...), systemd-resolved's `stub-resolv.conf` if `/etc/resolv.conf` points there, the agent's install (for claude-agent-acp, its npm package directory, which bundles the `claude` CLI) and node's, with the symlinks leading to them. Read-write: `agent.shared_cwd` (the conversation directories) and a private sandbox home, `agent.sandbox_home` (default `~/.local/state/hollerback/sandbox-home`, created 0700; `HOME` inside, where Claude Code keeps its state and the transcripts of these sessions), both at their real paths. A fresh `/tmp`, its own `/proc` and `/dev`, its own PID, IPC and UTS namespaces, a new terminal session, and it is killed when the gateway exits. Hidden: your home and everything in it except those two directories (`~/.ssh`, `~/.claude`, your Claude login, `~/.config/hollerback`, the gateway's pairing and guest files and other state), the repo and `agent.cwd`, `/run` (D-Bus, your runtime directory), and the host's other processes. Its environment is only what hollerback sets: `PATH`, `HOME`, `USER`, `LANG`, `TMPDIR`, the tool switches above, the login below, and the `agent.inherit_env` names except those pointing into your home or at other logins (`CLAUDE_CONFIG_DIR`, `XDG_*`, `SSH_AUTH_SOCK`, `ANTHROPIC_API_KEY`, `CLAUDE_CODE_OAUTH_TOKEN`, ...). hollerback refuses to bind anything that is or contains your home, `agent.cwd` or the gateway's config or state directory, or lies inside `agent.cwd`, `~/.ssh`, `~/.claude` or `~/.config/hollerback`: an agent installed inside your repo can't be sandboxed.
+
+**The network stays on.** The agent needs the Claude API, and web fetch and search stay available (they still ask you). bubblewrap can't limit the network to some hosts, so an approved command in the sandbox can reach anything your machine can, including services on localhost (signal-cli's HTTP port, hollerback's MCP port, which needs a key it can't read). Keep approving commands with that in mind.
+
+**Its Claude login.** The sandboxed agent can't see your Claude Code login. Give it an API key, billed and revocable on its own, which can't reach your claude.ai account:
+
+```yaml
+agent:
+  shared_api_key_file: ~/.config/hollerback/shared-api-key   # one line: the key; chmod 600
+```
+
+The file must be a regular file (not a symlink) owned by you with nothing for group or others. It is read at every start and passed to the agent as `ANTHROPIC_API_KEY` in its environment, never on a command line or in a log. A shell command running in the sandbox can read that variable, so anyone you approve a command for could see the key: use a key you are prepared to revoke. Alternatively `agent.shared_login: owner` copies your Claude credentials file (`~/.claude/.credentials.json`, and nothing else) into the sandbox home, mode 0600, at every start, with a warning each time: it exposes your account token to anything running in those sessions, and a token refreshed in the sandbox may sign your own Claude Code out. Switching back to the key removes the copy. With neither, a key file that is missing or unsafe, or a missing login file, those conversations are unavailable.
+
+**Fail closed.** `agent.sandbox: bwrap` is the default. At every start hollerback runs a self-test under the same profile: a shell in it must not see a canary file it creates in your home (nor `~/.config/hollerback`, the gateway's state, `~/.ssh` or `~/.claude`) and must write and read back a file in `agent.shared_cwd`. If bubblewrap is missing, the login can't be read, the test fails or the sandboxed agent can't start, every conversation but your own DM gets a fixed reply ("Sorry, I can't answer here right now: ..."), with no agent turn, and the log says why once at start; your own DM keeps working. `agent.sandbox: none` runs those conversations in your own agent process, unsandboxed, as before 0.5.9, with a warning at every start. With `agent.backend: acp-goose` there is no process to sandbox (goose serve runs every session as you), so those conversations are unavailable unless `agent.sandbox: none`.
+
+**Checking it.** `hollerback doctor` reports the sandbox mode, whether `bwrap` is installed, whether the self-test passes and whether the sandbox's login is readable.
 
 ### Signal conversations in Goose Desktop
 
@@ -694,7 +739,7 @@ With `discover: true` and Goose Desktop open, hollerback uses Desktop's own `goo
 - **Trust follows the Signal account.** Pairing approvals are keyed on the sender's ACI, so a reassigned phone number doesn't inherit them. `access.allowed_users` can only match by number; keep it current.
 - **MCP auth uses per-agent Bearer keys.** Stored in `agent-keys/` (mode 0600), compared in constant time. Each key grants full Signal send/list/read; treat each like a password.
 - **The MCP server always needs a key.** The gateway refuses to start with MCP enabled and `mcp.agents` empty. `hollerback setup` always creates a `default` key.
-- **An agent backend acts on what trusted senders write.** Anyone you trust can ask the agent to do things with your user's permissions (starting in their conversation's own directory under `agent.shared_cwd`; only your own DM starts in `agent.cwd`, but the agent's tools are not confined to either), and can write text meant to mislead it (in a group, for example, a line claiming to be from someone else). Their tool use still needs the owner's yes on Signal; `owner_permission_mode` only changes your own DM, and only `agent.unprompted_others: true` lets others' tools run unasked.
+- **An agent backend acts on what trusted senders write.** Anyone you trust can ask the agent to do things with your user's permissions (in their conversation's own directory under `agent.shared_cwd`, inside the [sandbox](#sandbox) with claude-agent-acp, which hides your home and the gateway's state but not the network; only your own DM runs unsandboxed in `agent.cwd`; with `agent.sandbox: none` their tools are not confined), and can write text meant to mislead it (in a group, for example, a line claiming to be from someone else). Their tool use still needs the owner's yes on Signal; `owner_permission_mode` only changes your own DM, and only `agent.unprompted_others: true` lets others' tools run unasked.
 - **A group is not a trusted audience.** Replies in a group are read by every member, including people you never approved. Only you, your contacts and your guests can drive the agent there (under `dm_policy: open`, anyone in a trusted group), and only by addressing it.
 - **Only the owner approves tool use.** The channel sends Claude Code's permission requests to `access.owner` only, and only the owner's `yes`/`no` replies count as answers; from anyone else they arrive as ordinary messages.
 - **Treat `~/.config/hollerback/` like credentials.** `config.yaml` holds the same agent keys.

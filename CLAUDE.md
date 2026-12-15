@@ -163,6 +163,28 @@ interactive sessions only. Decisions: `docs/roadmap/decisions/channel-spike.md`.
   directories, each session reopened with its own cwd), so older shared
   sessions aren't resumed;
   resumed with session/resume or session/load.
+- Sandbox (G8.7, `backends/sandbox.py`, `docs/roadmap/decisions/sandbox.md`):
+  with `agent.sandbox: bwrap` (default) acp-stdio is a `SandboxedBackend`: the
+  owner's DM goes to an unsandboxed `AcpStdioBackend(serves="owner")`, every
+  other conversation to a second one (`serves="others"`) spawned as
+  `bwrap ... -- agent.command` (`Bwrap.argv`: ro /usr, /etc, top-level links,
+  resolv.conf's target, the agent's npm package and node via `plan_agent`; rw
+  `agent.shared_cwd` and `agent.sandbox_home` at their real paths; tmpfs /tmp,
+  --unshare-pid/ipc/uts, --new-session, --die-with-parent; network on). Never
+  bind anything that is or contains the home, agent.cwd, config or state dir,
+  or lies in agent.cwd, ~/.ssh, ~/.claude, ~/.config/hollerback (`_Forbidden`).
+  Env is exactly `sandbox_env` (no inherited HOME/XDG/logins). Login:
+  `agent.shared_api_key_file` (regular, ours, no group/other bits, one line)
+  as `ANTHROPIC_API_KEY` in env only, never argv or logs; or
+  `agent.shared_login: owner` copies only `.credentials.json` (0600, warned
+  every start; removed when back on the key). `self_test` (canary in the
+  owner's home must be invisible, shared_cwd writable) runs every start; bwrap
+  missing, bad login, failed test or agent start failure: others get
+  `SANDBOX_UNAVAILABLE_REPLY` with no turn, logged once; owner's DM works.
+  `agent.sandbox: none` = one process as before, WARNING every start. acp-goose
+  with bwrap: others unavailable. Shared store key adds
+  `SANDBOX_SESSIONS_MARKER`; both backends `keep_keys` each other's. `hollerback
+  doctor` rows: agent sandbox, bubblewrap installed, sandbox self-test, sandbox login.
 - Typing indicator (G8.1): `AgentRouter` takes a `typing(conversation, on)`
   callback (`Gateway._send_typing`: DM by ACI, group by groupId, signal-cli
   `sendTyping`, `stop` to clear). Started after the turn's trust check,
