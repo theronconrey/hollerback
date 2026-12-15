@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import os
 import re
 import sys
 from pathlib import Path
@@ -86,12 +87,13 @@ def real_backend(tmp_path, shared=None):
 
 async def test_guest_tool_auto_allowed_once_without_prompt(tmp_path, agent_log, caplog):
     import logging
-    shared = tmp_path / "shared"
-    g, _ = build(tmp_path, real_backend(tmp_path, shared), tools="read,edit")
+    backend = real_backend(tmp_path, tmp_path / "shared")
+    own = Path(backend._cwd_for(GROUP_PREFIX + GID))  # the group's own directory (G8.4)
+    g, _ = build(tmp_path, backend, tools="read,edit")
     await asyncio.wait_for(g._router.start(), 30)
     try:
         with caplog.at_level(logging.INFO, logger="hollerback.gateway"):
-            await g._handle(gmsg(GUEST, f"read {shared / 'x.txt'}", 1))
+            await g._handle(gmsg(GUEST, f"read {own / 'x.txt'}", 1))
             await until(lambda: agent_log("answer"))
         assert agent_log("answer")[0]["picked"] == "opt-allow"  # allow_once, never "always"
         g._signal.send.assert_not_called()  # no prompt to the owner
@@ -168,11 +170,13 @@ async def test_guest_tool_ask_guest_removed_mid_turn(tmp_path):
     asked = broker_spy(g)
     await running_turn(g, fake, GUEST)
     conv = GROUP_PREFIX + GID
-    inside = (str(tmp_path / "w.txt"),)
-    assert await g._ask_permission(PermissionRequest(conv, "R", "", kind="read", paths=inside)) is ALLOW_UNCACHED
+    own = str(tmp_path / "conv-own")  # the group's own directory under shared_cwd (G8.4)
+    inside = (os.path.join(own, "w.txt"),)
+    assert await g._ask_permission(PermissionRequest(conv, "R", "", kind="read", paths=inside, cwd=own)) \
+        is ALLOW_UNCACHED
     assert asked == []
     store.remove(GUEST)
-    assert await g._ask_permission(PermissionRequest(conv, "R", "", kind="read", paths=inside)) is False
+    assert await g._ask_permission(PermissionRequest(conv, "R", "", kind="read", paths=inside, cwd=own)) is False
     [req] = asked
     assert "no longer heard" in req.requested_by
     for gate in fake.gates.values():
@@ -269,12 +273,13 @@ async def test_guest_tool_ask_after_turn_ended(tmp_path):
 async def test_guest_tool_auto_repeat_is_checked_again(tmp_path, agent_log, caplog):
     # F5: the backend doesn't reuse an automatic allow for a repeat of the call
     import logging
-    shared = tmp_path / "shared"
-    g, _ = build(tmp_path, real_backend(tmp_path, shared), tools="read")
+    backend = real_backend(tmp_path, tmp_path / "shared")
+    own = Path(backend._cwd_for(GROUP_PREFIX + GID))  # the group's own directory (G8.4)
+    g, _ = build(tmp_path, backend, tools="read")
     await asyncio.wait_for(g._router.start(), 30)
     try:
         with caplog.at_level(logging.INFO, logger="hollerback.gateway"):
-            await g._handle(gmsg(GUEST, f"read-twice {shared / 'y.txt'}", 1))
+            await g._handle(gmsg(GUEST, f"read-twice {own / 'y.txt'}", 1))
             await until(lambda: len(agent_log("answer")) == 2)
         assert [a["picked"] for a in agent_log("answer")] == ["opt-allow", "opt-allow"]
         assert sum("Allowed read tool once for guest" in r.getMessage() for r in caplog.records) == 2

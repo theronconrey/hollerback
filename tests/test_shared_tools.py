@@ -5,6 +5,7 @@ _meta; shared sessions stored by 0.5.5 or earlier are not resumed."""
 
 import asyncio
 import json
+import os
 import sys
 
 import pytest
@@ -121,7 +122,7 @@ async def test_shared_tools_guest_turn(tmp_path, env):
         await g._handle(gmsg(GUEST, "session", 1))
         await until(lambda: g._signal.send_group.await_count >= 1)
         [new] = env.events("new_session")
-        assert new["cwd"] == str(env.shared)
+        assert os.path.dirname(new["cwd"]) == str(env.shared)  # its own directory there (G8.4)
         assert_restricted(new["meta"])
     finally:
         await g._router.stop()
@@ -208,6 +209,13 @@ def test_shared_tools_goose_backend_sends_nothing(tmp_path):
     assert_restricted(s._session_meta(GROUP))
 
 
+def _settings(b, conv):
+    """The session's flag settings without G8.4's per-directory deny rules."""
+    settings = dict(b._session_meta(conv)["claudeCode"]["options"]["settings"])
+    assert settings.pop("permissions")["deny"]
+    return settings
+
+
 def test_shared_tools_keep_model_config(tmp_path, monkeypatch):
     # options.settings replaces the settings claude-agent-acp builds from an
     # inherited CLAUDE_MODEL_CONFIG: the same fragment is merged in
@@ -216,13 +224,13 @@ def test_shared_tools_keep_model_config(tmp_path, monkeypatch):
     monkeypatch.setenv("CLAUDE_MODEL_CONFIG", json.dumps(cfg))
     b = AcpStdioBackend(["agent"], owner=OWNER, shared_cwd=tmp_path / "s", cwd=tmp_path,
                         inherit_env=["CLAUDE_MODEL_CONFIG"])
-    settings = b._session_meta(GROUP)["claudeCode"]["options"]["settings"]
+    settings = _settings(b, GROUP)
     assert settings == {"modelOverrides": cfg["modelOverrides"], "availableModels": cfg["availableModels"],
                         "env": SHARED_ENV, "disableClaudeAiConnectors": True}
     assert b._session_meta(OWNER) == {}
     # not inherited: the agent never sees it, so nothing is added
     b = AcpStdioBackend(["agent"], owner=OWNER, shared_cwd=tmp_path / "s", cwd=tmp_path)
-    assert b._session_meta(GROUP)["claudeCode"]["options"]["settings"] == {
+    assert _settings(b, GROUP) == {
         "env": SHARED_ENV, "disableClaudeAiConnectors": True}
     # as the agent reads it: only set, truthy keys; a non-object adds nothing
     for raw, want in ((json.dumps({"modelOverrides": {}, "availableModels": None}), {"modelOverrides": {}}),
@@ -230,7 +238,7 @@ def test_shared_tools_keep_model_config(tmp_path, monkeypatch):
                       ("[1]", {}), ("not json", {}), ("", {})):
         monkeypatch.setenv("CLAUDE_MODEL_CONFIG", raw)
         b = AcpStdioBackend(["agent"], owner=OWNER, cwd=tmp_path, inherit_env=["CLAUDE_MODEL_CONFIG"])
-        assert b._session_meta(GROUP)["claudeCode"]["options"]["settings"] == {
+        assert _settings(b, GROUP) == {
             **want, "env": SHARED_ENV, "disableClaudeAiConnectors": True}
 
 

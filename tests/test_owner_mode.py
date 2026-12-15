@@ -5,6 +5,7 @@ agent.unprompted_others, agent.shared_cwd)."""
 import asyncio
 import json
 import os
+import shutil
 import stat
 import sys
 from pathlib import Path
@@ -95,7 +96,7 @@ async def test_owner_mode_no_owner_means_everyone_is_others(env):
     try:
         assert await turn(b, OWNER, "mode") == "default"
         [new] = env.events("new_session")
-        assert new["cwd"] == str(env.shared)
+        assert os.path.dirname(new["cwd"]) == str(env.shared)  # its own directory there (G8.4)
     finally:
         await b.close()
 
@@ -159,7 +160,7 @@ async def test_owner_mode_guest_turn_gets_permission_mode(tmp_path, env):
         await until(lambda: g._signal.send_group.await_count >= 1)
         assert g._signal.send_group.await_args_list[0].args[1] == "default"
         [new] = env.events("new_session")
-        assert new["cwd"] == str(env.shared)
+        assert new["cwd"] == backend._cwd_for(GROUP) and os.path.dirname(new["cwd"]) == str(env.shared)
     finally:
         await g._router.stop()
 
@@ -172,7 +173,7 @@ async def test_owner_mode_goose_backend(tmp_path):
     b = AcpGooseBackend(url="ws://127.0.0.1:1/acp", owner=OWNER, owner_permission_mode="auto",
                         shared_cwd=tmp_path / "s", cwd=tmp_path)
     assert b._mode_for(OWNER) == "auto" and b._mode_for(CONTACT) == "approve"
-    assert b._cwd_for(OWNER) == str(tmp_path) and b._cwd_for(GROUP) == str(tmp_path / "s")
+    assert b._cwd_for(OWNER) == str(tmp_path) and os.path.dirname(b._cwd_for(GROUP)) == str(tmp_path / "s")
 
 
 async def test_owner_mode_goose_backend_turns(env, monkeypatch):
@@ -203,7 +204,7 @@ def test_owner_mode_wired_from_config(tmp_path):
     assert cfg.agent.owner_permission_mode == "auto"
     b = build_backend(cfg.agent, namespace="+10000000000", owner=cfg.access.owner)
     assert b._mode_for(OWNER) == "auto" and b._mode_for(CONTACT) == "default"
-    assert b._cwd_for(OWNER) == str(tmp_path) and b._cwd_for(GROUP) == str(tmp_path / "shared")
+    assert b._cwd_for(OWNER) == str(tmp_path) and os.path.dirname(b._cwd_for(GROUP)) == str(tmp_path / "shared")
 
 
 def test_owner_mode_wired_through_cli(tmp_path):
@@ -290,7 +291,9 @@ async def test_shared_cwd_for_everyone_but_owner_dm(env):
         contact_sid = await turn(b, CONTACT, "session")
         group_sid = await turn(b, GROUP, "session")
         cwd = {e["session"]: e["cwd"] for e in env.events("new_session")}
-        assert cwd == {owner_sid: str(env.cwd), contact_sid: str(env.shared), group_sid: str(env.shared)}
+        # G8.4: each other conversation in its own directory under shared_cwd
+        assert cwd == {owner_sid: str(env.cwd), contact_sid: b._cwd_for(CONTACT), group_sid: b._cwd_for(GROUP)}
+        assert {os.path.dirname(cwd[contact_sid]), os.path.dirname(cwd[group_sid])} == {str(env.shared)}
         keys = json.loads(env.store._path.read_text())["agents"]
         owner_key = json.dumps(["+10000000000", [sys.executable, FAKE], str(env.cwd)])
         # G6.12: the shared key carries a version marker
@@ -341,7 +344,8 @@ async def test_shared_cwd_resumes_and_lists_in_its_own_directory(env):
     try:
         await turn(b, GROUP, "session")
         [resume] = env.events("resume_session")
-        assert resume["session"] == sid and resume["cwd"] == str(env.shared)
+        assert resume["session"] == sid and resume["cwd"] == b._cwd_for(GROUP)
+        assert os.path.dirname(resume["cwd"]) == str(env.shared)
     finally:
         await b.close()
 
@@ -407,7 +411,7 @@ async def test_shared_cwd_replaced_after_start_refused_for_new_session(env):
     b = env.backend()
     await b.start()
     try:
-        env.shared.rmdir()
+        shutil.rmtree(env.shared)
         env.shared.symlink_to(env.cwd)
         with pytest.raises(SharedCwdError, match="symlink"):
             await turn(b, GROUP, "mode")
@@ -469,7 +473,7 @@ async def test_shared_cwd_checked_before_resume(env):
     b = env.backend()
     await b.start()
     try:
-        env.shared.rmdir()
+        shutil.rmtree(env.shared)
         env.shared.symlink_to(env.cwd)
         with pytest.raises(SharedCwdError, match="symlink"):
             await turn(b, GROUP, "session")
@@ -531,7 +535,7 @@ async def test_shared_cwd_inside_cwd_allowed(env):
     await b.start()
     try:
         await turn(b, GROUP, "mode")
-        assert [e["cwd"] for e in env.events("new_session")] == [str(inner)]
+        assert [os.path.dirname(e["cwd"]) for e in env.events("new_session")] == [str(inner)]
         assert stat.S_IMODE(inner.stat().st_mode) == 0o700
     finally:
         await b.close()
