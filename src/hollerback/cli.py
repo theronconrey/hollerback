@@ -438,13 +438,20 @@ def _mcp_doctor_checks(cfg, status_path: Path) -> list[tuple[str, bool, str]]:
         checks.append(("MCP server started", True, status["state"]))
     else:
         checks.append(("MCP server started", False, status.get("error") or f"state {status.get('state')!r}"))
-    host = "127.0.0.1" if cfg.mcp.host in ("0.0.0.0", "::") else cfg.mcp.host
-    try:
-        with socket.create_connection((host, cfg.mcp.port), timeout=2):
-            pass
-        checks.append(("MCP server reachable", True, f"{host}:{cfg.mcp.port}"))
-    except OSError as e:
-        checks.append(("MCP server reachable", False, f"{host}:{cfg.mcp.port}: {e.strerror or e}"))
+    # a wildcard address is probed on loopback; "::" on IPv4 and IPv6 loopback
+    hosts = {"0.0.0.0": ["127.0.0.1"], "::": ["127.0.0.1", "::1"]}.get(cfg.mcp.host, [cfg.mcp.host])
+    errors = []
+    for host in hosts:
+        shown = f"[{host}]:{cfg.mcp.port}" if ":" in host else f"{host}:{cfg.mcp.port}"
+        try:
+            with socket.create_connection((host, cfg.mcp.port), timeout=2):
+                pass
+            checks.append(("MCP server reachable", True, shown))
+            break
+        except OSError as e:
+            errors.append(f"{shown}: {e.strerror or e}")
+    else:
+        checks.append(("MCP server reachable", False, "; ".join(errors)))
     return checks
 
 

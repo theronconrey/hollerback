@@ -162,7 +162,8 @@ def build_mcp_server(
     token_verifier = None
     auth_settings = None
     if agents:
-        base_url = f"http://{host}:{port}"
+        # an IPv6 address goes in brackets ("::" was an invalid URL before G8.9)
+        base_url = f"http://[{host}]:{port}" if ":" in host else f"http://{host}:{port}"
         token_verifier = MultiKeyTokenVerifier(agents)
         auth_settings = AuthSettings(
             issuer_url=base_url,

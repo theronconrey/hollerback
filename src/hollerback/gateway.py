@@ -171,6 +171,8 @@ class Gateway:
         self._mcp_task: asyncio.Task | None = None
         self._mcp_server = None
         self._mcp_status_path = Path(mcp_status_path) if mcp_status_path else None
+        self._mcp_stopping = False
+        self._mcp_lifespan: _LifespanWatch | None = None
         # G8.9: why the MCP server isn't running ("ImportError: ..."), or None
         self.mcp_error: str | None = None
         self._stop_task: asyncio.Task | None = None
@@ -271,6 +273,7 @@ class Gateway:
 
         # after the drain and before the notice: agent sends already in
         # flight finish (up to the grace period) before Signal is closed
+        self._mcp_stopping = True  # from here on the MCP server ending is ours
         if self._mcp_task and not self._mcp_task.done():
             if self._mcp_server is not None:
                 self._mcp_server.should_exit = True
@@ -303,7 +306,16 @@ class Gateway:
         except (Exception, SystemExit) as e:  # uvicorn calls sys.exit on some start-up errors
             self._mcp_failed(e)
             return
-        if self._accepting and (self._mcp_server is None or not self._mcp_server.should_exit):
+        server, watch = self._mcp_server, self._mcp_lifespan
+        if server is not None and not server.started:
+            # uvicorn returns normally when the app's lifespan start fails
+            # (FastMCP starts its streamable-HTTP session manager there)
+            if watch is not None and watch.exc is not None:
+                self._mcp_failed(watch.exc)
+            else:
+                detail = f": {watch.message}" if watch is not None and watch.message else ""
+                self._mcp_failed(RuntimeError(f"the MCP app failed to start{detail}"))
+        elif not self._mcp_stopping:
             self._mcp_failed(RuntimeError("the server stopped on its own"))
         else:
             self._write_mcp_status("stopped")
@@ -330,6 +342,10 @@ class Gateway:
         except OSError as e:
             log.warning("Could not write the MCP server status to %s: %s", self._mcp_status_path, e)
 
+    def _watch_lifespan(self, app):
+        self._mcp_lifespan = _LifespanWatch(app)
+        return self._mcp_lifespan
+
     async def _serve_mcp(self, agents: list):
         import socket
         import uvicorn
@@ -347,7 +363,7 @@ class Gateway:
             guest_access=self._guest_access(),
         )
         config = uvicorn.Config(
-            mcp.streamable_http_app(),
+            self._watch_lifespan(mcp.streamable_http_app()),
             host=self._mcp_host,
             port=self._mcp_port,
             log_level="warning",
@@ -358,8 +374,11 @@ class Gateway:
         # bound here, so a port in use is an OSError naming it (uvicorn would
         # log it and call sys.exit)
         family = socket.AF_INET6 if ":" in self._mcp_host else socket.AF_INET
+        # "::" listens on IPv4 too, as uvicorn's own bind does
+        dualstack = self._mcp_host == "::" and socket.has_dualstack_ipv6()
         try:
-            sock = socket.create_server((self._mcp_host, self._mcp_port), family=family)
+            sock = socket.create_server((self._mcp_host, self._mcp_port), family=family,
+                                        dualstack_ipv6=dualstack)
         except OSError as e:
             raise OSError(e.errno, f"cannot listen on {self._mcp_host}:{self._mcp_port}: "
                                    f"{_bind_reason(e)}") from e
@@ -851,6 +870,34 @@ async def _await_quietly(task: asyncio.Task) -> None:
             raise
     except Exception as e:
         log.debug("%s ended with %r during shutdown", task.get_name(), e)
+
+
+class _LifespanWatch:
+    """Wraps the MCP ASGI app to keep why its lifespan start failed: uvicorn
+    only logs it and returns from serve() normally."""
+
+    def __init__(self, app):
+        self.app = app
+        self.exc: BaseException | None = None
+        self.message: str | None = None
+
+    def __getattr__(self, name):  # anything else the app offers
+        return getattr(self.app, name)
+
+    async def __call__(self, scope, receive, send):
+        if scope.get("type") != "lifespan":
+            return await self.app(scope, receive, send)
+
+        async def watched(message):
+            if message.get("type") == "lifespan.startup.failed" and self.message is None:
+                self.message = " ".join(str(message.get("message") or "").split())[-200:] or None
+            await send(message)
+        try:
+            return await self.app(scope, receive, watched)
+        except Exception as e:
+            if self.exc is None:
+                self.exc = e
+            raise
 
 
 def _bind_reason(e: OSError) -> str:

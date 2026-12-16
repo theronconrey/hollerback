@@ -103,3 +103,90 @@ def test_mcp_start_failure_doctor_reports_it(tmp_path):
     assert ok and "no status" in detail
     cfg.mcp.enabled = False
     assert _mcp_doctor_checks(cfg, path) == []
+
+
+# ── review round 1 ───────────────────────────────────────────────────────────
+
+class _FailingLifespanMCP:
+    """build_mcp_server stand-in: a Starlette app whose lifespan start raises,
+    as FastMCP's would if its session manager couldn't start."""
+
+    def streamable_http_app(self):
+        import contextlib
+
+        from starlette.applications import Starlette
+
+        @contextlib.asynccontextmanager
+        async def lifespan(app):
+            raise RuntimeError("session manager could not start")
+            yield
+
+        return Starlette(lifespan=lifespan)
+
+
+async def test_mcp_start_failure_lifespan(tmp_path, fake_signal, caplog, monkeypatch):
+    import hollerback.mcp_server as mcp_server
+    monkeypatch.setattr(mcp_server, "build_mcp_server", lambda **kw: _FailingLifespanMCP())
+    gw = await _fails_loudly(tmp_path, fake_signal, caplog, free_port(), "session manager could not start")
+    assert gw.mcp_error.startswith("RuntimeError")
+
+
+async def test_mcp_start_failure_stops_on_its_own(tmp_path, fake_signal, caplog, monkeypatch):
+    # a server that ends while the gateway still runs is a failure too
+    from hollerback import gateway as gw_mod
+    real = gw_mod._mcp_server_class
+
+    def quitting():
+        cls = real()
+
+        class Quits(cls):
+            async def main_loop(self):
+                return  # ends at once, as if something told it to exit
+
+        return Quits
+    monkeypatch.setattr(gw_mod, "_mcp_server_class", quitting)
+    await _fails_loudly(tmp_path, fake_signal, caplog, free_port(), "stopped on its own")
+
+
+def _ipv6_loopback() -> bool:
+    try:
+        with socket.socket(socket.AF_INET6) as s:
+            s.bind(("::1", 0))
+        return True
+    except OSError:
+        return False
+
+
+@pytest.mark.skipif(not _ipv6_loopback(), reason="no IPv6 loopback")
+async def test_mcp_start_failure_dualstack_wildcard(tmp_path, fake_signal):
+    # "::" listens on IPv4 and IPv6, like uvicorn's own bind (not IPv6-only)
+    port = free_port()
+    gw = build_gateway(tmp_path, mcp_enabled=True, mcp_host="::", mcp_port=port,
+                       mcp_agents=[AgentEntry(name="test", key="k" * 32)],
+                       mcp_status_path=tmp_path / "mcp-status.json")
+    stop = asyncio.Event()
+    run = asyncio.create_task(gw.run(stop))
+    path = tmp_path / "mcp-status.json"
+    try:
+        await until(lambda: path.exists() and json.loads(path.read_text())["state"] == "running")
+        for host in ("127.0.0.1", "::1"):
+            _, w = await asyncio.open_connection(host, port)
+            w.close()
+    finally:
+        stop.set()
+        await asyncio.wait_for(run, 10)
+
+
+@pytest.mark.skipif(not _ipv6_loopback(), reason="no IPv6 loopback")
+def test_mcp_start_failure_doctor_probes_ipv6_for_wildcard(tmp_path):
+    from types import SimpleNamespace
+
+    from hollerback.cli import _mcp_doctor_checks
+    with socket.socket(socket.AF_INET6) as srv:
+        srv.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+        srv.bind(("::1", 0))
+        srv.listen()
+        cfg = SimpleNamespace(mcp=SimpleNamespace(enabled=True, host="::", port=srv.getsockname()[1]))
+        [(_, ok, detail)] = [c for c in _mcp_doctor_checks(cfg, tmp_path / "none.json")
+                             if c[0] == "MCP server reachable"]
+        assert ok and "[::1]" in detail  # 127.0.0.1 refused, ::1 answers
