@@ -173,7 +173,10 @@ async def test_agent_group_permission_goes_to_owner_dm(tmp_path, agent_log):
         [call] = g._signal.send.await_args_list
         assert call.args[0] == OWNER
         assert 'Signal group "Test group"' in call.args[1]
-        g._signal.send_group.assert_not_called()  # nothing about it in the group
+        # nothing about the request in the group: at most the fixed note
+        # that it waits for the owner (G8.6), which names no tool
+        from hollerback.agent_router import WAITING_NOTE
+        assert all(c.args == (GID, WAITING_NOTE) for c in g._signal.send_group.await_args_list)
         code = re.search(r'(?:request |"yes )([a-km-z]{5})', call.args[1]).group(1)
         # an answer in the group doesn't count, even from the owner, bare or not
         g._broker._pending[code].sent_at -= 60  # past the bare-answer grace

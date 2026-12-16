@@ -277,6 +277,13 @@ class AcpStdioBackend:
     REOPEN_RESTRICTS_TOOLS = True
 
     @property
+    def running(self) -> bool:
+        """The agent is connected now (for the owner's `status`). False before
+        start, after close, or once the agent exited: the next turn starts it
+        again."""
+        return self._conn is not None and self._exited is not None and not self._exited.is_set()
+
+    @property
     def shared_cwd(self) -> str | None:
         """agent.shared_cwd, where every conversation but the owner's DM runs;
         None when there is no separate one (everyone shares agent.cwd)."""

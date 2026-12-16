@@ -171,6 +171,30 @@ interactive sessions only. Decisions: `docs/roadmap/decisions/channel-spike.md`.
   refresh in flight is cancelled, so at most one `TYPING_TIMEOUT` call);
   failures and timeouts are logged at DEBUG only.
   `agent.typing: false` passes no callback.
+- Progress notes (G8.6): `AgentRouter` starts a per-turn task with the
+  turn (after its trust check): sleeps `agent.progress_after` (default 60,
+  0 = no notes at all), sends `PROGRESS_NOTE`, then one per
+  `agent.progress_every` (default 300, 0 = only the first), at most
+  `agent.progress_max` (default 3), each after `_allowed` and bounded by
+  `NOTE_TIMEOUT`; cancelled (not awaited) as soon as the turn ends, before
+  the reply (a send already in flight may land just after it). `Gateway._ask_owner` calls `router.waiting(conv)` before
+  `PermissionBroker.ask` unless the conversation or the turn's sender is
+  the owner: `WAITING_NOTE` once per turn, no tool or input. Notes are fixed
+  gateway strings sent by `Gateway._send_progress_note` (DM by ACI, group by
+  groupId); in the owner's DM their timestamp goes to
+  `broker.note_own_message` so they don't make a bare yes doubtful.
+  Failures at DEBUG.
+- Status (G8.6): the owner's DM (`access.owner`) saying exactly `status`
+  (trimmed, any case; `Gateway._is_status`, after trust and dedup in
+  `_handle`) gets `Gateway._status_report()`: built from memory only,
+  plain text, never buffered, never a turn, never a verdict. Version,
+  uptime, `signal.status` (StreamStatus), backend `running` (property on
+  AcpStdioBackend) and optional `sandbox_status`, MCP state, running turns
+  and queues (`AgentRouter.status()`), open requests
+  (`PermissionBroker.open_requests()`: code, kind, age). Conversations by
+  kind only (`_label`: your DM / contact <ACI prefix> / group "<scrubbed
+  name>"); no message text, tool input or phone numbers. Anyone else, or a
+  group, saying `status` is ordinary chat.
 - Discovery only uses a same-user `goose serve` that itself holds the
   listening socket; secrets are never logged (websockets' DEBUG handshake
   log is clamped).

@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from dataclasses import dataclass, field
 from typing import Awaitable, Callable
 
@@ -26,6 +27,13 @@ STOP_GRACE = 5.0  # the same at shutdown, kept short: stop() waits for it
 AGENT_ERROR_REPLY = "Sorry, the agent couldn't answer that. Try again in a moment."
 TYPING_INTERVAL = 10.0  # seconds between typing refreshes; Signal clears one after about 15 s
 TYPING_TIMEOUT = 5.0  # seconds a typing call may take before it is given up
+# progress notes (G8.6): fixed gateway text, never the agent's
+PROGRESS_NOTE = "Still working on it."
+WAITING_NOTE = "Still working on it: waiting for the owner's approval."
+NOTE_TIMEOUT = 10.0  # seconds a note's trust check, and then its send, may take
+PROGRESS_AFTER = 60.0  # agent.progress_after default: seconds before the first note (0: no notes)
+PROGRESS_EVERY = 300.0  # agent.progress_every default: seconds between notes (0: only one)
+PROGRESS_MAX = 3  # agent.progress_max default: notes per turn
 
 SendReply = Callable[[str, str], Awaitable[None]]
 # is_allowed(conversation, sender): a DM's sender is the conversation itself;
@@ -47,6 +55,24 @@ class _Conversation:
     starting: bool = False  # dequeued, trust check in progress, turn not started yet
     sender: str | None = None  # whose message the running turn answers
     superseded: asyncio.Event = field(default_factory=asyncio.Event)
+    started_at: float | None = None  # monotonic time the running turn started
+    notes: "_Notes | None" = None  # the running turn's progress notes
+
+
+@dataclass
+class _Notes:
+    """One turn's progress notes: the timer task, and the waiting note (sent
+    at most once per turn)."""
+    task: asyncio.Task | None = None
+    waiting: asyncio.Task | None = None
+
+
+@dataclass(frozen=True)
+class ConversationStatus:
+    """What `status` reports for one conversation: never message text."""
+    conversation: str
+    running_for: float | None  # seconds the running turn has run, None if idle
+    queued: int
 
 
 @dataclass
@@ -59,13 +85,23 @@ class _Typing:
 
 class AgentRouter:
     def __init__(self, backend: AgentBackend, send_reply: SendReply, busy: str = "queue",
-                 is_allowed: IsAllowed = _always, typing: Typing | None = None):
+                 is_allowed: IsAllowed = _always, typing: Typing | None = None,
+                 progress_after: float = PROGRESS_AFTER, progress_every: float = PROGRESS_EVERY,
+                 progress_max: int = PROGRESS_MAX, send_note: SendReply | None = None):
         """`is_allowed(conversation, sender)` is asked before every turn and
         before every reply, so a sender (or group) revoked meanwhile neither
         reaches the agent nor hears back. `typing(conversation, on)`, if
         given, shows the typing indicator while a turn runs (from after its
         trust check, refreshed every TYPING_INTERVAL) and clears it once
-        however the turn ends; its failures never affect the turn."""
+        however the turn ends; its failures never affect the turn.
+
+        Progress notes (G8.6): a turn still running after `progress_after`
+        seconds gets PROGRESS_NOTE, then one more after each
+        `progress_every` seconds (0: only the first), at most `progress_max`
+        per turn, each after a trust re-check, sent with `send_note`
+        (default: `send_reply`). `waiting(conversation)` sends WAITING_NOTE
+        once per turn. progress_after 0 turns all notes off. Notes stop as
+        soon as the turn ends, before its reply, and never delay it."""
         if busy not in BUSY_POLICIES:
             raise ValueError(f"agent.busy must be one of {', '.join(BUSY_POLICIES)}, got {busy!r}")
         self._backend = backend
@@ -73,6 +109,10 @@ class AgentRouter:
         self._busy = busy
         self._is_allowed = is_allowed
         self._typing = typing
+        self._progress_after = progress_after
+        self._progress_every = progress_every
+        self._progress_max = progress_max
+        self._send_note = send_note if send_note is not None else send_reply
         self._conversations: dict[str, _Conversation] = {}
         self._closed = False
 
@@ -86,6 +126,30 @@ class AgentRouter:
         if c is None or c.turn is None or c.turn.done():
             return None
         return c.sender
+
+    def status(self) -> list[ConversationStatus]:
+        """Running turns and queued messages per conversation (for the
+        owner's `status`). Conversations with neither are left out."""
+        now = time.monotonic()
+        out = []
+        for conv, c in self._conversations.items():
+            running = c.turn is not None and not c.turn.done() and c.started_at is not None
+            queued = c.queue.qsize()
+            if running or queued:
+                out.append(ConversationStatus(conv, now - c.started_at if running else None, queued))
+        return out
+
+    def waiting(self, conversation: str) -> None:
+        """A permission request for this conversation's running turn is
+        waiting on the owner: tell the conversation so, once per turn. The
+        gateway calls this only for conversations other than the owner's DM.
+        Never blocks: the note is sent by its own task."""
+        c = self._conversations.get(conversation)
+        if (c is None or c.notes is None or c.notes.waiting is not None
+                or c.turn is None or c.turn.done() or c.sender is None):
+            return
+        c.notes.waiting = asyncio.create_task(self._note(conversation, c.sender, WAITING_NOTE),
+                                              name=f"agent-waiting-{conversation}")
 
     def submit(self, conversation: str, text: str, sender: str | None = None) -> None:
         """Queue a message for the conversation's agent session. Never blocks.
@@ -139,9 +203,12 @@ class AgentRouter:
             return  # a newer message replaced this one before it started
         c.sender = sender
         typing = self._start_typing(conversation, sender)
+        notes = None
         try:
             c.turn = asyncio.create_task(self._backend.prompt(conversation, text),
                                          name=f"agent-turn-{conversation}")
+            c.started_at = time.monotonic()
+            c.notes = notes = self._start_notes(conversation, sender)
             superseded = asyncio.create_task(c.superseded.wait())
             try:
                 await asyncio.wait({c.turn, superseded}, return_when=asyncio.FIRST_COMPLETED)
@@ -156,6 +223,9 @@ class AgentRouter:
                 if not c.turn.done():  # the worker itself was cancelled (stop())
                     c.turn.cancel()
                 c.sender = None
+                c.notes = None
+                # before the reply goes out: no new note after it (one in flight may land just after)
+                self._stop_notes(notes)
             if reply and await self._allowed(conversation, sender):
                 try:
                     await self._send_reply(conversation, reply)
@@ -164,8 +234,55 @@ class AgentRouter:
             elif reply:
                 log.info("Not sending agent reply to %s: no longer trusted", conversation)
         finally:
+            self._stop_notes(notes)
             if typing is not None:
                 await self._stop_typing(conversation, typing)
+
+    # ── progress notes ───────────────────────────────────────────────────────
+
+    def _start_notes(self, conversation: str, sender: str) -> _Notes | None:
+        if not self._progress_after or self._progress_after <= 0:
+            return None
+        n = _Notes()
+        if self._progress_max > 0:
+            n.task = asyncio.create_task(self._notes_loop(conversation, sender),
+                                         name=f"agent-progress-{conversation}")
+        return n
+
+    async def _notes_loop(self, conversation: str, sender: str) -> None:
+        await asyncio.sleep(self._progress_after)
+        for i in range(self._progress_max):
+            if i:
+                if not self._progress_every or self._progress_every <= 0:
+                    return
+                await asyncio.sleep(self._progress_every)
+            await self._note(conversation, sender, PROGRESS_NOTE)
+
+    async def _note(self, conversation: str, sender: str, text: str) -> None:
+        """Send one note after re-checking trust. Bounded; failures are the
+        turn's business only at DEBUG."""
+        try:
+            allowed = await asyncio.wait_for(self._allowed(conversation, sender), NOTE_TIMEOUT)
+        except asyncio.TimeoutError:
+            allowed = False
+        if not allowed:
+            log.debug("Progress note for %s not sent: no longer trusted", conversation)
+            return
+        try:
+            await asyncio.wait_for(self._send_note(conversation, text), NOTE_TIMEOUT)
+        except Exception as e:  # CancelledError passes
+            log.debug("Progress note for %s failed: %r", conversation, e)
+
+    @staticmethod
+    def _stop_notes(n: _Notes | None) -> None:
+        """Cancel without waiting: a send in flight never holds up the reply.
+        Cancelling it doesn't stop signal-cli delivering it, so such a note
+        may arrive just after the reply (accepted: README, G8.6 review F2)."""
+        if n is None:
+            return
+        for task in (n.task, n.waiting):
+            if task is not None and not task.done():
+                task.cancel()
 
     # ── typing indicator ─────────────────────────────────────────────────────
 
