@@ -19,6 +19,8 @@ import yaml
 
 DEFAULT_CONFIG_PATH = Path.home() / ".config" / "hollerback" / "config.yaml"
 _STATE = Path.home() / ".local" / "state" / "hollerback"
+# G8.9: the running gateway's MCP server state, for `hollerback doctor`
+MCP_STATUS_FILE = _STATE / "mcp-status.json"
 
 DEFAULT_SIGNAL_CLI_HOST = "127.0.0.1"
 DEFAULT_SIGNAL_CLI_PORT = 8080
