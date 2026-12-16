@@ -342,15 +342,16 @@ def test_progress_notes_config_wired_through_cli(tmp_path):
 class AskingBackend(FakeBackend):
     """Each turn asks for `asks` tools before answering."""
 
-    def __init__(self, asks=1):
+    def __init__(self, asks=1, kind="edit"):
         super().__init__()
         self.asks = asks
+        self.kind = kind
         self.set_permission_callback = lambda cb: setattr(self, "ask", cb)
 
     async def prompt(self, conversation, text):
         self.prompts.append((conversation, text))
         oks = [await self.ask(PermissionRequest(conversation, "Write secret.txt",
-                                                "write /tmp/secret.txt", kind="edit"))
+                                                "write /tmp/secret.txt", kind=self.kind))
                for _ in range(self.asks)]
         return f"allowed={oks}"
 
@@ -448,3 +449,90 @@ async def test_progress_waiting_does_not_delay_the_prompt(tmp_path):
 def msg_from(sender_aci, text, ts=1000):
     from hollerback.signal_client import IncomingMessage
     return IncomingMessage(sender_aci=sender_aci, sender_number=None, text=text, timestamp=ts)
+
+
+# ── review round 1: the waiting note's exclusions, no notes for unheard ────
+
+def _group_notes(g):
+    return [c.args for c in g._signal.send_group.call_args_list]
+
+
+async def test_progress_waiting_none_in_a_group_turn_started_by_the_owner(tmp_path):
+    from test_guest_tools import GID, OWNER as GOWNER, build, gmsg
+    fake = AskingBackend()
+    g, _ = build(tmp_path, fake, trusted=[GID])
+    await g._handle(gmsg(GOWNER, "write it", 1))
+    await until(lambda: any(c.args[0] == GOWNER and c.args[1].startswith("Agent request")
+                            for c in g._signal.send.call_args_list))
+    await asyncio.sleep(0.1)
+    assert _group_notes(g) == []  # the owner has the prompt
+    await g._router.stop()
+
+
+async def test_progress_waiting_none_on_the_guest_auto_allow_path(tmp_path):
+    from test_guest_tools import GID, GUEST, build, gmsg
+    fake = AskingBackend(kind="read")
+    g, _ = build(tmp_path, fake, tools="read")
+    g._in_conversation_dir = lambda req: True  # the read is inside the group's own directory
+    await g._handle(gmsg(GUEST, "read it", 1))
+    await until(lambda: _group_notes(g))
+    assert _group_notes(g) == [(GID, "allowed=[ALLOW_UNCACHED]")]  # the reply only
+    assert not any(c.args[1].startswith("Agent request") for c in g._signal.send.call_args_list)
+    await g._router.stop()
+
+
+async def test_progress_waiting_none_when_sender_no_longer_heard(tmp_path):
+    from test_guest_tools import CONTACT, GID, OWNER as GOWNER, build, gmsg
+    fake = AskingBackend()
+    g, _ = build(tmp_path, fake, trusted=[GID])
+    real_role = g._group_role
+    heard = {"yes": True}
+
+    async def role(gid, aci, number):
+        return await real_role(gid, aci, number) if heard["yes"] else None
+    g._group_role = role
+
+    async def always(conv, sender):  # only the exclusion can stop the note
+        return True
+
+    orig_prompt = fake.prompt
+
+    async def prompt(conversation, text):
+        heard["yes"] = False  # removed from the group as the turn starts
+        g._router._is_allowed = always
+        return await orig_prompt(conversation, text)
+    fake.prompt = prompt
+    await g._handle(gmsg(CONTACT, "write it", 1))
+    await until(lambda: any(c.args[0] == GOWNER and "no longer heard" in c.args[1]
+                            for c in g._signal.send.call_args_list))
+    await asyncio.sleep(0.1)
+    assert WAITING_NOTE not in [text for _, text in _group_notes(g)]
+    await g._router.stop()
+
+
+async def test_progress_notes_none_for_a_guest_dm(tmp_path):
+    from test_guest_tools import GUEST, build, dm
+    from hollerback.gateway import GUEST_DM_MESSAGE
+    fake = FakeBackend(hold=True)
+    g, _ = build(tmp_path, fake)
+    g._router._progress_after, g._router._progress_every = T, T
+    await g._handle(dm(GUEST, "hello", 1))
+    await asyncio.sleep(0.3)
+    assert fake.prompts == []
+    assert [c.args[1] for c in g._signal.send.call_args_list] == [GUEST_DM_MESSAGE]
+    await g._router.stop()
+
+
+async def test_progress_notes_none_for_an_unheard_group_message(tmp_path):
+    from test_guest_tools import build, gmsg
+    stranger = "dddddddd-0000-4000-8000-000000000004"
+    fake = FakeBackend(hold=True)
+    g, _ = build(tmp_path, fake)  # the group is not trusted; the stranger is no guest
+    g._requests = None  # no guest request to the owner either
+    g._router._progress_after, g._router._progress_every = T, T
+    await g._handle(gmsg(stranger, "hello", 1))
+    await asyncio.sleep(0.3)
+    assert fake.prompts == []
+    g._signal.send_group.assert_not_called()
+    assert all(c.args[1] != PROGRESS_NOTE for c in g._signal.send.call_args_list)
+    await g._router.stop()

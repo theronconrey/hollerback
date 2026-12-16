@@ -223,7 +223,7 @@ class AgentRouter:
                     c.turn.cancel()
                 c.sender = None
                 c.notes = None
-                # before the reply goes out: no note after it
+                # before the reply goes out: no new note after it (one in flight may land just after)
                 self._stop_notes(notes)
             if reply and await self._allowed(conversation, sender):
                 try:
@@ -274,7 +274,9 @@ class AgentRouter:
 
     @staticmethod
     def _stop_notes(n: _Notes | None) -> None:
-        """Cancel without waiting: a send in flight never holds up the reply."""
+        """Cancel without waiting: a send in flight never holds up the reply.
+        Cancelling it doesn't stop signal-cli delivering it, so such a note
+        may arrive just after the reply (accepted: README, G8.6 review F2)."""
         if n is None:
             return
         for task in (n.task, n.waiting):

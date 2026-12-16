@@ -177,7 +177,7 @@ interactive sessions only. Decisions: `docs/roadmap/decisions/channel-spike.md`.
   `agent.progress_every` (default 300, 0 = only the first), at most
   `agent.progress_max` (default 3), each after `_allowed` and bounded by
   `NOTE_TIMEOUT`; cancelled (not awaited) as soon as the turn ends, before
-  the reply. `Gateway._ask_owner` calls `router.waiting(conv)` before
+  the reply (a send already in flight may land just after it). `Gateway._ask_owner` calls `router.waiting(conv)` before
   `PermissionBroker.ask` unless the conversation or the turn's sender is
   the owner: `WAITING_NOTE` once per turn, no tool or input. Notes are fixed
   gateway strings sent by `Gateway._send_progress_note` (DM by ACI, group by
