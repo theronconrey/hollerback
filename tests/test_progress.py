@@ -27,6 +27,12 @@ OWNER = "aaaaaaaa-0000-4000-8000-0000000000ff"
 T = 0.05  # a short progress interval for tests
 
 
+@pytest.fixture(autouse=True)
+def short_stop_grace(monkeypatch):
+    # AskingBackend's turns ignore cancel(): don't wait out the real grace at teardown
+    monkeypatch.setattr(agent_router, "STOP_GRACE", 0.2)
+
+
 def router(fake, after=T, every=T, most=3, allowed=None, busy="queue", note_fail=None):
     replies, notes = [], []
 
@@ -536,3 +542,62 @@ async def test_progress_notes_none_for_an_unheard_group_message(tmp_path):
     g._signal.send_group.assert_not_called()
     assert all(c.args[1] != PROGRESS_NOTE for c in g._signal.send.call_args_list)
     await g._router.stop()
+
+
+# ── post-merge review (G8.9): no notes once stop() has begun ───────────────
+
+class SlowCancelBackend(FakeBackend):
+    """cancel() takes a while before the turn ends, as a real one may during
+    stop()'s grace; meanwhile the turn is still running."""
+
+    async def cancel(self, conversation):
+        await asyncio.sleep(0.3)
+        await super().cancel(conversation)
+
+
+async def test_progress_notes_none_after_stop_begins():
+    fake = SlowCancelBackend(hold=True)
+    r, replies, notes = router(fake, most=1000)
+    r.submit(CONV, "job")
+    await until(lambda: notes)
+    stopping = asyncio.create_task(r.stop())
+    await asyncio.sleep(0)  # stop() has begun: closed, notes cancelled
+    n = len(notes)
+    await asyncio.wait_for(stopping, 5)
+    assert len(notes) == n  # several progress_every passed during the grace: none sent
+    assert replies == []
+
+
+async def test_progress_notes_waiting_note_none_after_stop_begins():
+    fake = SlowCancelBackend(hold=True)
+    r, replies, notes = router(fake, after=60)
+    r.submit(CONV, "job")
+    await until(lambda: fake.prompts)
+    stopping = asyncio.create_task(r.stop())
+    await asyncio.sleep(0)
+    r.waiting(CONV)  # a permission request raised while the turn is being cancelled
+    await asyncio.wait_for(stopping, 5)
+    assert notes == []
+
+
+async def test_progress_notes_none_when_stop_begins_during_the_trust_check():
+    fake = SlowCancelBackend(hold=True)
+    gate, checks = asyncio.Event(), []
+
+    async def allowed(conv, sender):
+        checks.append(conv)
+        if len(checks) > 1:  # the note's own check
+            await gate.wait()
+        return True
+
+    r, replies, notes = router(fake, allowed=allowed, every=0)
+    r.submit(CONV, "job")
+    await until(lambda: len(checks) == 2)
+    note_task = r._conversations[CONV].notes.task
+    r._closed = True  # as stop() does first; the check then passes
+    r._stop_notes = lambda n: None  # leave the note task running to see it skip the send
+    gate.set()
+    await asyncio.wait({note_task}, timeout=1)
+    assert notes == []
+    del r._stop_notes
+    await r.stop()
