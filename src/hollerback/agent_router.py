@@ -145,7 +145,7 @@ class AgentRouter:
         gateway calls this only for conversations other than the owner's DM.
         Never blocks: the note is sent by its own task."""
         c = self._conversations.get(conversation)
-        if (c is None or c.notes is None or c.notes.waiting is not None
+        if (self._closed or c is None or c.notes is None or c.notes.waiting is not None
                 or c.turn is None or c.turn.done() or c.sender is None):
             return
         c.notes.waiting = asyncio.create_task(self._note(conversation, c.sender, WAITING_NOTE),
@@ -260,13 +260,17 @@ class AgentRouter:
 
     async def _note(self, conversation: str, sender: str, text: str) -> None:
         """Send one note after re-checking trust. Bounded; failures are the
-        turn's business only at DEBUG."""
+        turn's business only at DEBUG. None once stop() has begun."""
+        if self._closed:
+            return
         try:
             allowed = await asyncio.wait_for(self._allowed(conversation, sender), NOTE_TIMEOUT)
         except asyncio.TimeoutError:
             allowed = False
         if not allowed:
             log.debug("Progress note for %s not sent: no longer trusted", conversation)
+            return
+        if self._closed:  # stop() began during the trust check
             return
         try:
             await asyncio.wait_for(self._send_note(conversation, text), NOTE_TIMEOUT)
@@ -367,8 +371,9 @@ class AgentRouter:
         wrap-up, such as clearing the typing indicator) up to STOP_GRACE
         seconds in all to end, then cancel what is left and close the
         backend. Queued messages are dropped."""
-        self._closed = True  # workers take no further messages
+        self._closed = True  # workers take no further messages, and no notes go out
         for c in self._conversations.values():
+            self._stop_notes(c.notes)  # turns may run on for STOP_GRACE: no notes meanwhile
             while not c.queue.empty():
                 c.queue.get_nowait()
         running = [(conv, c.turn) for conv, c in self._conversations.items()

@@ -920,12 +920,15 @@ class Gateway:
     def _mcp_state(self) -> str:
         if not self._mcp_enabled:
             return "off"
+        # _run_mcp catches every failure and keeps it in mcp_error (G8.9):
+        # the task then ends normally, so the error is what tells
+        if self.mcp_error:
+            from .channel import _one_line
+            return f"failed ({_one_line(self.mcp_error, 120)})"
         task, server = self._mcp_task, self._mcp_server
         if task is not None and task.done():
-            if not task.cancelled() and task.exception() is not None:
-                return "stopped (it failed, see the log)"
             return "stopped"
-        if server is not None and getattr(server, "started", False):
+        if task is not None and server is not None and getattr(server, "started", False):
             return f"running on port {self._mcp_port}"
         return "starting"
 

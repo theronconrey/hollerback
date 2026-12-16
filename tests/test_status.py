@@ -12,6 +12,7 @@ from hollerback.gateway import STATUS_COMMAND
 from hollerback.signal_client import IncomingMessage
 from hollerback.signal_lint import detect_structural_markdown
 from test_agent_backend import FakeBackend, gateway, sent, until
+from test_gateway import fake_signal  # noqa: F401 (fixture)
 
 OWNER = "aaaaaaaa-0000-4000-8000-0000000000ff"
 OWNER_NUMBER = "+15550001111"
@@ -195,3 +196,61 @@ async def test_status_reply_without_owner_is_ordinary_chat(tmp_path):
 def gw_status():
     from hollerback.signal_client import StreamStatus
     return StreamStatus()
+
+
+# ── post-merge review (G8.9): a failed MCP server shows as failed ──────────
+
+async def _mcp_status_after_failure(tmp_path, fake_signal, port, reason):
+    from test_mcp_start import gateway as mcp_gateway
+    from test_mcp_start import until as long_until
+    gw = mcp_gateway(tmp_path, port)
+    gw._owner = OWNER
+    stop = asyncio.Event()
+    run = asyncio.create_task(gw.run(stop))
+    try:
+        await long_until(lambda: gw.mcp_error is not None)
+        await long_until(lambda: gw._mcp_task is not None and gw._mcp_task.done())
+        line = [ln for ln in gw._status_report().splitlines() if ln.startswith("MCP server:")][0]
+        assert line.startswith("MCP server: failed (") and reason in line
+        assert "running" not in line and "stopped" not in line
+        assert detect_structural_markdown(gw._status_report()) is None
+    finally:
+        stop.set()
+        await asyncio.wait_for(run, 10)
+    return line
+
+
+async def test_status_reply_mcp_failed_port_in_use(tmp_path, fake_signal):
+    import socket
+    with socket.socket() as busy:
+        busy.bind(("127.0.0.1", 0))
+        busy.listen()
+        await _mcp_status_after_failure(tmp_path, fake_signal, busy.getsockname()[1], "in use")
+
+
+async def test_status_reply_mcp_failed_lifespan(tmp_path, fake_signal, monkeypatch):
+    import hollerback.mcp_server as mcp_server
+    from test_mcp_start import _FailingLifespanMCP
+    from test_gateway import free_port
+    monkeypatch.setattr(mcp_server, "build_mcp_server", lambda **kw: _FailingLifespanMCP())
+    await _mcp_status_after_failure(tmp_path, fake_signal, free_port(), "session manager could not start")
+
+
+async def test_status_reply_mcp_running_only_when_started(tmp_path, fake_signal):
+    from test_gateway import free_port
+    from test_mcp_start import gateway as mcp_gateway
+    from test_mcp_start import until as long_until
+    gw = mcp_gateway(tmp_path, free_port())
+    assert "MCP server: starting" in gw._status_report()
+    stop = asyncio.Event()
+    run = asyncio.create_task(gw.run(stop))
+    try:
+        await long_until(lambda: gw._mcp_server is not None and gw._mcp_server.started)
+        assert f"MCP server: running on port {gw._mcp_port}" in gw._status_report()
+    finally:
+        stop.set()
+        await asyncio.wait_for(run, 10)
+    assert "MCP server: stopped" in gw._status_report()
+    # an error, however it ended, is reported as such, never as running
+    gw.mcp_error = "OSError: boom\nsecond line"
+    assert "MCP server: failed (OSError: boom second line)" in gw._status_report()
