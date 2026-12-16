@@ -630,6 +630,9 @@ agent:
   # owner_permission_mode: auto   # your own DM runs tools unasked; others still ask
   inherit_env: []             # extra environment variables to pass, e.g. [ANTHROPIC_API_KEY]
   # typing: false             # no "typing..." indicator while the agent works (default: true)
+  # progress_after: 60        # first "Still working on it." after this many seconds (0: no notes)
+  # progress_every: 300       # another after each further this many seconds (0: only the first)
+  # progress_max: 3           # at most this many per turn
 ```
 
 claude-agent-acp uses your Claude Code login. The agent process gets a trimmed environment (`HOME`, `PATH`, `USER`, `SHELL`, `TERM`, `LOGNAME`); name anything else it needs in `inherit_env`.
@@ -648,6 +651,20 @@ Or `discover: true` instead of `url` and `secret`: hollerback finds a `goose ser
 **Conversations.** Each sender gets their own agent session. One turn runs at a time per sender: with `agent.busy: queue` (default) later messages wait their turn; with `cancel` a new message cancels the running turn. The agent's reply is sent as one Signal message: its final message only (the text after its last tool call, so narration such as "Let me check" isn't sent), without SDK notices (logged instead), and with Markdown headings, lists, code fences and links rewritten as plain text.
 
 **Typing indicator.** While the agent works on a turn, the conversation shows Signal's "typing..." indicator: to the sender in a DM, to the whole group in a group. hollerback sends it when the turn starts (after the sender's trust check; never for a dropped or skipped message), again every 10 seconds (Signal clears it after about 15) as long as the sender (and, in a group, the group) is still trusted, and clears it when the reply has been sent or the turn ends any other way (an error, a cancel, the sender no longer trusted, shutdown). A failed typing message is only logged at DEBUG and never changes the turn or delays its reply. Each typing message is given up after 5 seconds, so a stalled signal-cli can hold up the next queued turn in that conversation, or shutdown, by at most those 5 seconds of the final clear. Set `agent.typing: false` to turn it off.
+
+**Progress notes.** A turn that is still running after `agent.progress_after` seconds (default 60) sends the conversation a short note, "Still working on it.", then another after each further `agent.progress_every` seconds (default 300; 0 sends only the first), at most `agent.progress_max` notes per turn (default 3). When a turn in someone else's conversation (a contact's DM, or a group turn that isn't yours) is waiting for you to answer a permission request, that conversation is told once per turn "Still working on it: waiting for the owner's approval." It never says which tool or what input; your own DM gets no such note, since you have the prompt. Notes are fixed text from hollerback, never the agent's words, go where the reply goes (a DM by ACI, a group by its groupId), and each is sent only after the sender (and, in a group, the group) is checked again. They stop as soon as the turn ends, before its reply is sent, and a failed or slow note (given up after 10 seconds) never delays the reply. `agent.progress_after: 0` turns all notes off, the waiting note included. Values other than 0 must be 10 to 86400 seconds.
+
+**Status.** Send your own DM with the gateway the single word `status` (any case) and hollerback answers it itself: version and uptime, whether the Signal stream is connected (or its last error), whether the agent backend is running, the MCP server's state, the running turns (your DM, a contact by the first 8 characters of their ACI, or a group by its name) and how long each has run, queued messages per conversation, the open permission requests (code, tool kind, age) and the sandbox state when there is one. It names no message text, tool input or phone numbers. The word is never buffered, never given to the agent and never taken as an answer to a permission request. From anyone else, or in a group, `status` is ordinary chat. For example:
+
+```
+hollerback 0.5.8, up 2h 14m.
+Signal stream: connected, last event 3s ago.
+Agent backend: running.
+MCP server: running on port 7322.
+Running turns: 2: your DM 4m 10s; group "Family" 35s.
+Queued messages: your DM 1.
+Open permission requests: kqzpw (edit, group "Family", 30s).
+```
 
 **Your DM and everyone else's.** Your own DM with the gateway (the conversation with `access.owner`) and every other conversation (contacts' DMs, groups, guests' turns) get separate permission modes and working directories:
 
@@ -725,9 +742,9 @@ With `discover: true` and Goose Desktop open, hollerback uses Desktop's own `goo
 
 Planned work, and the reasoning behind it, lives in [`docs/roadmap/`](docs/roadmap/README.md). The current milestone, M8, is about the gap between your own DM and everyone else's conversations, and about telling a working agent from a hung one:
 
-- **Done:** the typing indicator while the agent works; no MCP servers or connectors outside your DM; a directory per conversation; a stricter roadmap gate tool.
+- **Done:** the typing indicator while the agent works; progress notes and a `status` reply during long turns; no MCP servers or connectors outside your DM; a directory per conversation; a stricter roadmap gate tool.
 - **Next:** a bubblewrap sandbox for every conversation except your own DM, with its own Claude API key, its own network namespace with no access to your machine's local services, and no view of your home ([decision](docs/roadmap/decisions/sandbox.md)).
-- **Then:** trust profiles, so a conversation can be given specific MCP servers and tools with their own credentials (allow, ask or deny per tool; [decision](docs/roadmap/decisions/connectors.md)); your own mode for your turns in groups where everyone else is trusted; progress notes and a `status` reply during long turns.
+- **Then:** trust profiles, so a conversation can be given specific MCP servers and tools with their own credentials (allow, ask or deny per tool; [decision](docs/roadmap/decisions/connectors.md)); your own mode for your turns in groups where everyone else is trusted.
 
 ---
 
