@@ -91,27 +91,57 @@ def build_backend(agent_cfg, ask_permission: PermissionCallback | None = None,
     name = agent_cfg if isinstance(agent_cfg, str) else agent_cfg.backend
     if name == "none":
         return None
+    sandbox = getattr(agent_cfg, "sandbox", "none") if not isinstance(agent_cfg, str) else "none"
     if name == "acp-stdio":
         if isinstance(agent_cfg, str):
             raise ValueError("agent.backend acp-stdio needs agent.command")
         from ..session_map import SessionStore
-        from .acp_stdio import AcpStdioBackend
-        return AcpStdioBackend(agent_cfg.command, cwd=agent_cfg.cwd,
-                               inherit_env=agent_cfg.inherit_env, ask_permission=ask_permission,
-                               permission_mode=agent_cfg.permission_mode,
-                               session_store=SessionStore(agent_cfg.sessions_file),
-                               namespace=namespace, **_split(agent_cfg, owner))
+        from .acp_stdio import SHARED_SESSIONS_VERSION, AcpStdioBackend
+        from .sandbox import SANDBOX_SESSIONS_MARKER, SANDBOX_WARNING_NONE, SandboxedBackend, settings_from
+        store = SessionStore(agent_cfg.sessions_file)
+
+        def make(**kw):
+            return AcpStdioBackend(agent_cfg.command, cwd=agent_cfg.cwd,
+                                   inherit_env=agent_cfg.inherit_env, ask_permission=ask_permission,
+                                   permission_mode=agent_cfg.permission_mode, session_store=store,
+                                   namespace=namespace, **_split(agent_cfg, owner), **kw)
+        if sandbox == "none":
+            # G8.7: everyone in the one unsandboxed process, as before 0.5.9
+            return make(unsandboxed_warning=SANDBOX_WARNING_NONE)
+        owner_backend = make(serves="owner")
+        # the sandboxed agent's sessions: their own key, so unsandboxed ones
+        # (made in the owner's ~/.claude) are pruned rather than resumed
+        shared_key = owner_backend._key(owner_backend._shared_cwd, SHARED_SESSIONS_VERSION,
+                                        SANDBOX_SESSIONS_MARKER)
+        owner_backend.keep_keys({shared_key})
+
+        def make_shared(env, argv, process_cwd):
+            shared = make(serves="others", env=env, spawn=argv, process_cwd=process_cwd,
+                          shared_marker=(SANDBOX_SESSIONS_MARKER,),
+                          deny_roots=(str(agent_cfg.sandbox_home),))
+            shared.keep_keys({owner_backend._agent_key})
+            return shared
+        return SandboxedBackend(owner_backend, make_shared, settings_from(agent_cfg))
     if name == "acp-goose":
         if isinstance(agent_cfg, str):
             raise ValueError("agent.backend acp-goose needs agent.url or agent.discover")
         from ..session_map import SessionStore
         from .acp_goose import AcpGooseBackend
-        return AcpGooseBackend(url=agent_cfg.url, secret=agent_cfg.secret, discover=agent_cfg.discover,
-                               tls_cert=agent_cfg.tls_cert,
-                               cwd=agent_cfg.cwd, ask_permission=ask_permission,
-                               permission_mode=agent_cfg.permission_mode,
-                               session_store=SessionStore(agent_cfg.sessions_file), namespace=namespace,
-                               **_split(agent_cfg, owner))
+        from .sandbox import SANDBOX_WARNING_NONE, SandboxedBackend
+        goose = AcpGooseBackend(url=agent_cfg.url, secret=agent_cfg.secret, discover=agent_cfg.discover,
+                                tls_cert=agent_cfg.tls_cert,
+                                cwd=agent_cfg.cwd, ask_permission=ask_permission,
+                                permission_mode=agent_cfg.permission_mode,
+                                session_store=SessionStore(agent_cfg.sessions_file), namespace=namespace,
+                                **_split(agent_cfg, owner),
+                                **({"unsandboxed_warning": SANDBOX_WARNING_NONE} if sandbox == "none" else {}))
+        if sandbox == "none":
+            return goose
+        # goose serve runs every session in its own process, as the owner's
+        # user: nothing to put in a sandbox, so non-owner conversations fail closed
+        return SandboxedBackend(goose, None, unavailable=(
+            "agent.backend acp-goose can't be sandboxed (goose serve runs every session as your user); "
+            "set agent.sandbox: none to let contacts, groups and guests use it unsandboxed"))
     if name in BACKENDS:
         raise ValueError(f"agent.backend {name!r} is not available in this version yet")
     raise ValueError(f"agent.backend must be one of {', '.join(BACKENDS)}, got {name!r}")

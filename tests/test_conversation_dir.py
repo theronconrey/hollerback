@@ -15,7 +15,8 @@ import sys
 import pytest
 
 from hollerback.backends import ALLOW_UNCACHED, PermissionRequest
-from hollerback.backends.acp_stdio import SHARED_SESSIONS_VERSION, AcpStdioBackend, SharedCwdError
+from hollerback.backends.acp_stdio import (SHARED_SESSIONS_VERSION, AcpStdioBackend, SharedCwdError,
+                                           wide_settings_rules)
 from test_agent_backend import FakeBackend
 from test_guest_tools import CONTACT, GUEST, OWNER, broker_spy, build, running_turn
 from test_owner_mode import FAKE, GROUP, env, turn  # noqa: F401 (env is a fixture)
@@ -427,7 +428,12 @@ async def test_conversation_dir_wide_settings_checked_at_start(env, monkeypatch,
     with caplog.at_level(logging.WARNING, logger="hollerback.backends.acp_stdio"):
         await b.start()
     try:
-        assert len(_warnings(caplog)) == 1
+        # G8.7 review F6: non-owner sessions load no settings files at all
+        # (settingSources []), so no rule in them can widen those sessions
+        # and nothing is warned; the rule is still recognised
+        assert _warnings(caplog) == []
+        assert b._session_meta(CONTACT)["claudeCode"]["options"]["settingSources"] == []
+        assert wide_settings_rules(home / ".claude" / "settings.json", str(env.shared), str(home))
     finally:
         await b.close()
     # goose serve loads no Claude settings: not checked

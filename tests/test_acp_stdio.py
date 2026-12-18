@@ -141,6 +141,10 @@ def test_acp_stdio_config(tmp_path):
     cfg = load_config(path)
     assert cfg.agent.command == ["claude-agent-acp", "--flag"]
     b = build_backend(cfg.agent)
+    # G8.7: the sandbox (default) wraps the owner's agent; none is the agent itself
+    assert b._owner_backend._command == ["claude-agent-acp", "--flag"]
+    cfg.agent.sandbox = "none"
+    b = build_backend(cfg.agent)
     assert isinstance(b, AcpStdioBackend) and b._command == ["claude-agent-acp", "--flag"]
 
 

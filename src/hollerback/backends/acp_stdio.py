@@ -17,6 +17,7 @@ import hashlib
 import json
 import logging
 import os
+import shutil
 import stat
 from types import SimpleNamespace
 from importlib.metadata import version as _pkg_version
@@ -81,8 +82,12 @@ SHARED_DISALLOWED_TOOLS = ("Agent", "Task", "SendMessage", "TaskOutput", "TaskSt
 # agent-frontmatter servers), settings.disableClaudeAiConnectors (true in any
 # settings source wins, and it also stops a claudeai-proxy server passed
 # explicitly) and mcp__* in disallowedTools.
+# G8.7 review F9: auto-memory (~/.claude/projects/<cwd>/memory/MEMORY.md) loads
+# even with settingSources [], and any approved command could plant one for
+# another conversation: CLAUDE_CODE_DISABLE_AUTO_MEMORY, and autoMemoryEnabled
+# false in the flag settings
 SHARED_ENV = {"CLAUDE_CODE_DISABLE_BACKGROUND_TASKS": "1", "CLAUDE_CODE_DISABLE_CRON": "1",
-              "ENABLE_CLAUDEAI_MCP_SERVERS": "0"}
+              "ENABLE_CLAUDEAI_MCP_SERVERS": "0", "CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1"}
 # appended to the store key of the shared sessions, and bumped when what they
 # may use shrinks: tools:shared-1 (0.5.6) sessions were made with the owner's
 # connectors and MCP servers, those stored by 0.5.5 or earlier with every
@@ -95,6 +100,12 @@ SHARED_SESSIONS_VERSION = "tools:shared-3"
 # CONVERSATION_DIR_PREFIX + the first 32 hex digits of sha256 of the gateway
 # account and the conversation id: stable, and it reveals neither.
 CONVERSATION_DIR_PREFIX = "conv-"
+# G8.7 review F6: the Claude Code setting sources a non-owner session loads
+# (claude-agent-acp's default is user, project, local; its options are spread
+# after that default). Checked with the CLI of claude-agent-acp 0.89.1: with
+# none, no settings file hooks or CLAUDE.md (user, ancestors, project) are
+# loaded, while the flag settings (hooks, env, permissions) still apply.
+NON_OWNER_SETTING_SOURCES: tuple[str, ...] = ()
 REOPEN_TIMEOUT = 60.0  # seconds for session/list pages and session/resume or load
 REOPEN_ATTEMPTS = 3  # transient reopen failures in a row before a new session is used
 MAX_LIST_PAGES = 50
@@ -126,6 +137,19 @@ class SharedCwdError(RuntimeError):
 
 class PermissionModeError(RuntimeError):
     """The session can't be put in a mode that asks before using tools."""
+
+
+def no_new_privs(command: list[str]) -> list[str]:
+    """command under setpriv --no-new-privs: the agent, and everything it
+    runs for Signal senders, can't gain privileges through setuid or
+    file-capability programs. (The gateway itself runs without it, since it
+    would keep pasta out of its SELinux domain; the sandbox's agent gets it
+    from bwrap.) No setpriv: the agent doesn't start."""
+    setpriv = shutil.which("setpriv")
+    if not setpriv:
+        raise RuntimeError("setpriv (util-linux) is not installed; hollerback starts the agent under "
+                           "setpriv --no-new-privs")
+    return [setpriv, "--no-new-privs", "--", *command]
 
 
 class _Client:
@@ -208,12 +232,33 @@ class AcpStdioBackend:
                  namespace: str = "",
                  owner: str | None = None,
                  owner_permission_mode: str | None = None,
-                 shared_cwd: str | Path | None = None):
+                 shared_cwd: str | Path | None = None,
+                 serves: str = "all",
+                 spawn: list[str] | None = None,
+                 env: dict[str, str] | None = None,
+                 process_cwd: str | None = None,
+                 shared_marker: tuple[str, ...] = (),
+                 deny_roots: tuple[str, ...] = (),
+                 unsandboxed_warning: str | None = None):
         if not command:
             raise ValueError("agent.command is required for agent.backend acp-stdio")
         self._command = [str(Path(command[0]).expanduser()), *command[1:]]
         self._cwd = str(Path(cwd).expanduser()) if cwd else str(Path.home())
-        self._env = {k: os.environ[k] for k in (inherit_env or []) if k in os.environ}
+        self._env = dict(env) if env is not None else \
+            {k: os.environ[k] for k in (inherit_env or []) if k in os.environ}
+        # G8.7: "all" conversations (agent.sandbox none, goose), the "owner"'s
+        # DM only, or every conversation but it ("others": the sandboxed
+        # agent). spawn: the full command line actually run (bwrap ... --
+        # agent.command); the store keys keep using agent.command
+        if serves not in ("all", "owner", "others"):
+            raise ValueError(f"serves must be all, owner or others, got {serves!r}")
+        self._serves = serves
+        self._spawn_argv = list(spawn) if spawn else None
+        self._process_cwd = process_cwd
+        self._unsandboxed_warning = unsandboxed_warning
+        # G8.7 review F3: directories no non-owner session's file tools may
+        # read or edit at all (the sandbox home: agent config, transcripts)
+        self._deny_roots = tuple(deny_roots)
         # sending options.settings replaces the settings claude-agent-acp would
         # build from CLAUDE_MODEL_CONFIG, so the restricted sessions carry them
         self._model_settings = _model_config_settings(self._env.get("CLAUDE_MODEL_CONFIG"))
@@ -236,7 +281,8 @@ class AcpStdioBackend:
         # host from sharing a sender's session
         self._namespace = namespace
         self._agent_key = self._key(self._cwd)  # the owner's DM
-        self._shared_key = self._key(self._shared_cwd, SHARED_SESSIONS_VERSION)  # everyone else
+        self._shared_key = self._key(self._shared_cwd, SHARED_SESSIONS_VERSION, *shared_marker)  # everyone else
+        self._keep_keys: set[str] = set()  # another backend's keys in the same store (G8.7)
         self._can_load = self._can_resume = self._can_list = False
         self._listed_cache: dict[str, set[str]] = {}  # cwd -> the agent's session ids there
         self._wanted_mode: dict[str, str] = {}  # session id -> the mode it must stay in
@@ -303,12 +349,18 @@ class AcpStdioBackend:
             "tools": list(SHARED_TOOLS),
             "disallowedTools": list(SHARED_DISALLOWED_TOOLS),
             "strictMcpConfig": True,
+            # G8.7 review F6: no settings files and no CLAUDE.md at all (user,
+            # project, local: ~/.claude, every ancestor of the cwd, shared_cwd's
+            # .claude), which any approved command in one conversation could
+            # plant for all the others; the flag settings below still apply
+            "settingSources": list(NON_OWNER_SETTING_SOURCES),
             "mcpServers": {},
             "env": dict(SHARED_ENV),
             # ours last: the CLAUDE_MODEL_CONFIG fragment can't replace them
             "settings": {**self._model_settings, "env": dict(SHARED_ENV),
-                         "disableClaudeAiConnectors": True,
-                         "permissions": {"deny": self._dot_deny(self._cwd_for(conversation))}},
+                         "disableClaudeAiConnectors": True, "autoMemoryEnabled": False,
+                         "permissions": {"deny": self._dot_deny(self._cwd_for(conversation))
+                                         + self._root_deny(self._deny_roots)}},
         }}}
 
     @staticmethod
@@ -326,6 +378,15 @@ class AcpStdioBackend:
             roots.append(real)
         return [f"{tool}(/{root}/{pattern})" for root in roots for tool in ("Read", "Edit")
                 for pattern in ("**/.*", "**/.*/**")]
+
+    @staticmethod
+    def _root_deny(roots) -> list[str]:
+        """Deny rules for everything below each root (and its real path)."""
+        out = []
+        for root in roots:
+            for r in dict.fromkeys([os.path.normpath(root), os.path.realpath(root)]):
+                out += [f"{tool}(/{r}/**)" for tool in ("Read", "Edit")]
+        return out
 
     def _is_owner_dm(self, conversation: str) -> bool:
         # a DM's conversation is the sender's ACI; a group's is "group:<id>"
@@ -473,10 +534,28 @@ class AcpStdioBackend:
     # settingSources user, project, local); goose serve doesn't
     LOADS_CLAUDE_SETTINGS = True
 
+    def store_keys(self) -> set[str]:
+        """The session store keys this backend uses: the owner's DM's and the others'."""
+        return {self._agent_key, self._shared_key}
+
+    def keep_keys(self, keys) -> None:
+        """Keys of another backend sharing the session store: not pruned."""
+        self._keep_keys |= set(keys)
+
+    def _check_serves(self, conversation: str) -> None:
+        owner = self._is_owner_dm(conversation)
+        if (self._serves == "owner" and not owner) or (self._serves == "others" and owner):
+            raise RuntimeError(f"this agent ({self._serves}) does not serve that conversation")
+
     async def start(self) -> None:
-        await asyncio.to_thread(self._make_shared_cwd)
-        if self.LOADS_CLAUDE_SETTINGS and self._separate_cwd:
-            await asyncio.to_thread(self._warn_wide_settings)
+        if self._unsandboxed_warning:
+            log.warning(self._unsandboxed_warning)
+        if self._serves != "owner":
+            await asyncio.to_thread(self._make_shared_cwd)
+            # with no setting sources for non-owner sessions nothing in a
+            # settings file can widen them: the G8.4 warning is moot then
+            if self.LOADS_CLAUDE_SETTINGS and self._separate_cwd and NON_OWNER_SETTING_SOURCES:
+                await asyncio.to_thread(self._warn_wide_settings)
         await self._prune_stale_sessions()
         async with self._lock:
             await self._spawn()
@@ -494,7 +573,7 @@ class AcpStdioBackend:
                 return False
         try:
             dropped = await asyncio.to_thread(
-                self._store.prune, {self._agent_key, self._shared_key}, ours)
+                self._store.prune, {self._agent_key, self._shared_key, *self._keep_keys}, ours)
         except OSError as e:
             log.warning("Could not prune old agent sessions: %s", e)
             return
@@ -504,16 +583,17 @@ class AcpStdioBackend:
     async def _open(self, stack: contextlib.AsyncExitStack):
         """Connect to the agent: (connection, process or None, exited event).
         The stdio backend spawns agent.command; subclasses connect elsewhere."""
+        argv = self._spawn_argv or no_new_privs(self._command)
         conn, proc = await stack.enter_async_context(spawn_agent_process(
-            _Client(self), self._command[0], *self._command[1:],
-            env=self._env, cwd=self._cwd))
+            _Client(self), argv[0], *argv[1:],
+            env=self._env, cwd=self._process_cwd or self._cwd))
         exited = asyncio.Event()
         self._watch = [asyncio.create_task(self._wait_exit(proc, exited)),
                        asyncio.create_task(self._drain_stderr(proc))]
         return conn, proc, exited
 
     def _label(self) -> str:
-        return self._command[0]
+        return self._command[0] + (" (in the bubblewrap sandbox)" if self._spawn_argv else "")
 
     async def _spawn(self) -> None:
         await self._teardown()
@@ -622,6 +702,7 @@ class AcpStdioBackend:
         # cleared before anything awaits: a cancel from here on (while the agent
         # starts or the session opens) belongs to this turn
         self._cancel_before_start.discard(conversation)
+        self._check_serves(conversation)
         conn, exited = await self._ensure_running()
         sid = await self._session(conn, exited, conversation)
         if conversation in self._cancel_before_start:

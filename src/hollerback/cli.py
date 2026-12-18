@@ -203,7 +203,10 @@ def _start_detached():
         "RestartSec=5s\n"
         "StandardOutput=journal\n"
         "StandardError=journal\n"
-        "NoNewPrivileges=true\n"
+        # no NoNewPrivileges=true: it would stop pasta (the sandbox's network)
+        # entering its SELinux domain, pasta_t. hollerback sets no_new_privs
+        # on every agent process it starts instead (setpriv --no-new-privs
+        # for your own agent, bwrap for the sandbox)
         "\n"
         "[Install]\n"
         "WantedBy=default.target\n"
@@ -397,7 +400,15 @@ def _run_doctor(config_path: Path) -> list[tuple[str, bool, str]]:
         except Exception as e:
             check("pairing approvals", False, f"cannot read {cfg.pairing.storage}: {e}")
 
-    # 11. the MCP server (G8.9): the gateway's recorded state, and the port
+    # 11. the sandbox for non-owner agent sessions (G8.7)
+    from .backends.sandbox import status as sandbox_status
+    try:
+        for row in sandbox_status(cfg.agent):
+            check(*row)
+    except Exception as e:
+        check("sandbox self-test", False, f"could not run: {e}")
+
+    # 11b. the MCP server (G8.9): the gateway's recorded state, and the port
     for label, ok, detail in _mcp_doctor_checks(cfg, MCP_STATUS_FILE):
         check(label, ok, detail)
 
@@ -1081,7 +1092,12 @@ def client_instructions(cfg: Config, config_path: Path, key_file: Path, key: str
         "    hollerback start               (foreground)",
         "    hollerback start --detach      (systemd user unit)",
         "",
-        "Verify health:",
+        "Agent backends run contacts', groups' and guests' sessions in a bubblewrap",
+        "sandbox (agent.sandbox: bwrap, the default): install bubblewrap and passt",
+        "(dnf/apt/pacman install bubblewrap passt) and set agent.shared_api_key_file;",
+        "see README, Sandbox.",
+        "",
+        "Verify health (includes the sandbox self-test):",
         "    hollerback doctor",
     ]
 

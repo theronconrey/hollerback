@@ -226,12 +226,12 @@ def test_shared_tools_keep_model_config(tmp_path, monkeypatch):
                         inherit_env=["CLAUDE_MODEL_CONFIG"])
     settings = _settings(b, GROUP)
     assert settings == {"modelOverrides": cfg["modelOverrides"], "availableModels": cfg["availableModels"],
-                        "env": SHARED_ENV, "disableClaudeAiConnectors": True}
+                        "env": SHARED_ENV, "disableClaudeAiConnectors": True, "autoMemoryEnabled": False}
     assert b._session_meta(OWNER) == {}
     # not inherited: the agent never sees it, so nothing is added
     b = AcpStdioBackend(["agent"], owner=OWNER, shared_cwd=tmp_path / "s", cwd=tmp_path)
     assert _settings(b, GROUP) == {
-        "env": SHARED_ENV, "disableClaudeAiConnectors": True}
+        "env": SHARED_ENV, "disableClaudeAiConnectors": True, "autoMemoryEnabled": False}
     # as the agent reads it: only set, truthy keys; a non-object adds nothing
     for raw, want in ((json.dumps({"modelOverrides": {}, "availableModels": None}), {"modelOverrides": {}}),
                       (json.dumps({"availableModels": []}), {"availableModels": []}),
@@ -239,7 +239,7 @@ def test_shared_tools_keep_model_config(tmp_path, monkeypatch):
         monkeypatch.setenv("CLAUDE_MODEL_CONFIG", raw)
         b = AcpStdioBackend(["agent"], owner=OWNER, cwd=tmp_path, inherit_env=["CLAUDE_MODEL_CONFIG"])
         assert _settings(b, GROUP) == {
-            **want, "env": SHARED_ENV, "disableClaudeAiConnectors": True}
+            **want, "env": SHARED_ENV, "disableClaudeAiConnectors": True, "autoMemoryEnabled": False}
 
 
 # ── shared_fresh ─────────────────────────────────────────────────────────────

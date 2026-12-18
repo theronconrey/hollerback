@@ -163,6 +163,55 @@ interactive sessions only. Decisions: `docs/roadmap/decisions/channel-spike.md`.
   directories, each session reopened with its own cwd), so older shared
   sessions aren't resumed;
   resumed with session/resume or session/load.
+- Sandbox (G8.7, `backends/sandbox.py`, `docs/roadmap/decisions/sandbox.md`):
+  with `agent.sandbox: bwrap` (default) acp-stdio is a `SandboxedBackend`: the
+  owner's DM goes to an unsandboxed `AcpStdioBackend(serves="owner")`, every
+  other conversation to a second one (`serves="others"`) spawned as
+  `bwrap ... -- agent.command` (`Bwrap.argv`: ro /usr, /etc, top-level links,
+  resolv.conf's target, the agent's npm package and node via `plan_agent`; rw
+  `agent.shared_cwd` and `agent.sandbox_home` at their real paths; tmpfs /tmp,
+  --unshare-pid/ipc/uts, --new-session, --die-with-parent) inside
+  `--cap-drop ALL` and `--remount-ro /` (review F7, F6), inside
+  `setpriv --pdeathsig KILL -- unshare --user --map-current-user --pid --mount-proc --fork
+  --kill-child -- unshare --fork -- pasta --config-net --ipv4-only -t none -u none -T none -U none
+  --map-host-loopback none --no-map-gw --dns-forward 169.254.1.53 --dns-host <ns> -- unshare --fork --`
+  (review F1: no host loopback, e.g. signal-cli's 8080; never pasta's defaults),
+  with our resolv.conf bound over the system's. pasta's own PID namespace is
+  what kills the sandbox with the gateway (a pdeathsig on pasta is cleared
+  by its SELinux domain change; the self-test proves the lifeline). pasta's
+  child is a plain unshare (pasta_t may not deliver bwrap's death signal).
+  The unit has no NoNewPrivileges (it keeps pasta out of pasta_t); the
+  owner's agent runs under `setpriv --no-new-privs` (`no_new_privs` in
+  acp_stdio.py) and bwrap sets it in the sandbox. pasta, setpriv and unshare
+  (util-linux 2.35+, --map-current-user) are required
+  like bwrap. A node outside /usr is bound alone (never its prefix). Never
+  bind anything that is or contains the home, agent.cwd, config or state dir,
+  or lies in agent.cwd, ~/.ssh, ~/.claude, ~/.config/hollerback (`_Forbidden`).
+  Env is exactly `sandbox_env` with `agent.shared_inherit_env` (not
+  inherit_env; no HOME/XDG/logins). At every start `reset_agent_config` clears
+  the sandbox home's .claude config (CLAUDE.md, agents, commands, skills,
+  plugins, hooks, MCP files; settings.json rewritten), refusing symlinks; all
+  gateway file ops there use dir fds with O_NOFOLLOW (review F2), and
+  non-owner sessions get Read/Edit deny rules for the sandbox home. Every
+  non-owner session (sandboxed or not) gets `settingSources: []`
+  (`NON_OWNER_SETTING_SOURCES`): no settings files or CLAUDE.md, only the
+  flag settings; so the G8.4 wide-settings start-up warning is not run.
+  Auto-memory loads even then (review F9): `CLAUDE_CODE_DISABLE_AUTO_MEMORY=1`
+  is in `SHARED_ENV` and `autoMemoryEnabled: false` in the flag settings, and
+  `reset_agent_config` removes `.claude/projects/*/memory` (no symlinks). Login:
+  `agent.shared_api_key_file` (regular, ours, no group/other bits, one line)
+  as `ANTHROPIC_API_KEY` in env only, never argv or logs; or
+  `agent.shared_login: owner` copies only `.credentials.json` (0600, warned
+  every start; removed when back on the key). `self_test` (canary in the
+  owner's home invisible, shared_cwd writable, CapEff 0, a dual-stack listener
+  unreachable via 127.0.0.1, ::1, the gateway and every host address, DNS
+  resolving) runs every start; bwrap/pasta
+  missing, bad login, failed test or agent start failure: others get
+  `SANDBOX_UNAVAILABLE_REPLY` with no turn, logged once; owner's DM works.
+  `agent.sandbox: none` = one process as before, WARNING every start. acp-goose
+  with bwrap: others unavailable. Shared store key adds
+  `SANDBOX_SESSIONS_MARKER`; both backends `keep_keys` each other's. `hollerback
+  doctor` rows: agent sandbox, bubblewrap installed, sandbox self-test, sandbox login.
 - Typing indicator (G8.1): `AgentRouter` takes a `typing(conversation, on)`
   callback (`Gateway._send_typing`: DM by ACI, group by groupId, signal-cli
   `sendTyping`, `stop` to clear). Started after the turn's trust check,

@@ -21,7 +21,10 @@ RestartSec=5s
 StandardOutput=journal
 StandardError=journal
 
-NoNewPrivileges=true
+# No NoNewPrivileges=true: it would keep pasta, which gives the agent
+# sandbox its own network, out of its SELinux domain (pasta_t on Fedora).
+# hollerback sets no_new_privs on every agent process it starts instead
+# (setpriv --no-new-privs for your own agent, bwrap for the sandbox).
 
 [Install]
 WantedBy=default.target
