@@ -49,7 +49,7 @@ def bwrap_works() -> str | None:
                        capture_output=True, text=True)
     if r.returncode != 0:
         return f"bwrap can't create a sandbox here (unprivileged user namespaces?): {r.stderr.strip()[:200]}"
-    for tool, pkg in (("pasta", "passt"), ("setpriv", "util-linux")):
+    for tool, pkg in (("pasta", "passt"), ("setpriv", "util-linux"), ("unshare", "util-linux")):
         if not shutil.which(tool):
             return f"{tool} ({pkg}) is not installed"
     r = subprocess.run(["pasta", "--config-net", "--quiet", "-t", "none", "-u", "none", "-T", "none", "-U", "none",
@@ -123,7 +123,7 @@ class Env:
         return b
 
     def passthrough(self, name):
-        """A stand-in pasta or setpriv: records argv, runs what follows the first "--"."""
+        """A stand-in pasta, setpriv or unshare: records argv, runs what follows the first "--"."""
         path = self.tmp / "bin" / name
         path.parent.mkdir(exist_ok=True)
         path.write_text(f"""#!{sys.executable}
@@ -140,6 +140,7 @@ os.execv(args[cut + 1], args[cut + 1:])
         monkeypatch.setattr(sbx, "find_bwrap", self.fake_bwrap)
         monkeypatch.setattr(sbx, "find_pasta", lambda: self.passthrough("pasta"))
         monkeypatch.setattr(sbx, "find_setpriv", lambda: self.passthrough("setpriv"))
+        monkeypatch.setattr(sbx, "find_unshare", lambda: self.passthrough("unshare"))
 
     def fake_bwrap(self):
         """A stand-in bwrap: records argv and environment, then runs the
@@ -346,7 +347,8 @@ def real_box(env, extra_ro=(), network=True):
         d.mkdir(mode=0o700, parents=True, exist_ok=True)
     net = {}
     if network:
-        net = dict(pasta=shutil.which("pasta"), setpriv=shutil.which("setpriv"), dns_host=sbx.host_nameserver(),
+        net = dict(pasta=shutil.which("pasta"), setpriv=shutil.which("setpriv"), unshare=shutil.which("unshare"),
+                   dns_host=sbx.host_nameserver(),
                    resolv=(sbx.write_resolv(env.state / sbx.RESOLV_FILE), sbx.resolv_target()))
     return Bwrap(bwrap=shutil.which("bwrap"), shared_cwd=str(env.shared), home=str(env.sandbox_home),
                  ro=tuple(extra_ro), **net)
@@ -731,11 +733,16 @@ def test_sandbox_doctor_self_test_fails_with_a_leaky_bwrap(env, monkeypatch):
 
 def test_sandbox_launch_network_wrapper_is_pasta_with_every_forwarding_off(env):
     box = Bwrap(bwrap="/usr/bin/bwrap", shared_cwd=str(env.shared), home=str(env.sandbox_home),
-                pasta="/usr/bin/pasta", setpriv="/usr/bin/setpriv", dns_host="127.0.0.53",
+                pasta="/usr/bin/pasta", setpriv="/usr/bin/setpriv", unshare="/usr/bin/unshare",
+                dns_host="127.0.0.53",
                 resolv=("/state/sandbox-resolv.conf", "/run/systemd/resolve/stub-resolv.conf"))
     argv = box.argv(["/agent"])
-    assert argv[:4] == ["/usr/bin/setpriv", "--pdeathsig", "KILL", "--"]
-    net = argv[4:argv.index("/usr/bin/bwrap")]
+    # pasta's PID namespace, whose init dies with the gateway (see test_sandbox_real_dies_with_the_gateway)
+    assert argv[:argv.index("/usr/bin/pasta")] == [
+        "/usr/bin/setpriv", "--pdeathsig", "KILL", "--",
+        "/usr/bin/unshare", "--user", "--map-current-user", "--pid", "--mount-proc", "--fork", "--kill-child", "--",
+        "/usr/bin/unshare", "--fork", "--"]
+    net = argv[argv.index("/usr/bin/pasta"):argv.index("/usr/bin/bwrap")]
     assert net[0] == "/usr/bin/pasta" and net[-1] == "--"
     for opt, val in (("-t", "none"), ("-u", "none"), ("-T", "none"), ("-U", "none"),
                      ("--map-host-loopback", "none"), ("--dns-forward", sbx.SANDBOX_DNS),
@@ -751,6 +758,9 @@ def test_sandbox_launch_network_wrapper_is_pasta_with_every_forwarding_off(env):
     assert head[i + 1] == "/" and i > max(j for j, a in enumerate(head) if a in ("--bind", "--ro-bind", "--symlink"))
     with pytest.raises(SandboxError):
         Bwrap(bwrap="b", shared_cwd="/s", home="/h", pasta="/usr/bin/pasta").argv(["x"])
+    with pytest.raises(SandboxError):  # no unshare: no PID namespace tying pasta to the gateway
+        Bwrap(bwrap="b", shared_cwd="/s", home="/h", pasta="/usr/bin/pasta", setpriv="/usr/bin/setpriv",
+              dns_host="127.0.0.53").argv(["x"])
 
 
 def test_sandbox_launch_host_dns_and_gateway(tmp_path):
@@ -769,7 +779,7 @@ def test_sandbox_launch_host_dns_and_gateway(tmp_path):
     assert sbx.host_gateway(str(route)) == "192.168.186.1"
 
 
-@pytest.mark.parametrize("missing", ["pasta", "setpriv"])
+@pytest.mark.parametrize("missing", ["pasta", "setpriv", "unshare"])
 async def test_sandbox_unavailable_without_pasta_or_setpriv(env, caplog, monkeypatch, missing):
     env.use_fakes(monkeypatch)
     monkeypatch.setattr(sbx, f"find_{missing}", lambda: None)
@@ -849,30 +859,125 @@ def test_sandbox_real_no_abstract_unix_sockets(env):
         srv.close()
 
 
-@real_bwrap
-def test_sandbox_real_dies_with_the_gateway(env, tmp_path):
-    marker = f"hollerback-g87-marker-{os.getpid()}"
-    argv = real_box(env).argv(["/bin/sh", "-c", f"sleep 300 & sleep 300; : {marker}"])
-    parent = subprocess.Popen([sys.executable, "-c",
-                               "import subprocess,sys,time,json\n"
-                               "subprocess.Popen(json.loads(sys.argv[1]))\ntime.sleep(300)", json.dumps(argv)])
+def _tree(root: int) -> dict[tuple[int, str], str]:
+    """Every process below root: {(pid, start time): command name}. The start
+    time tells a process from a later one that reuses its PID."""
+    kids: dict[int, list[int]] = {}
+    for entry in Path("/proc").iterdir():
+        if entry.name.isdigit():
+            try:
+                stat_ = (entry / "stat").read_text()
+            except OSError:
+                continue
+            ppid = int(stat_.rsplit(")", 1)[1].split()[1])
+            kids.setdefault(ppid, []).append(int(entry.name))
+    found, todo = {}, list(kids.get(root, []))
+    while todo:
+        pid = todo.pop()
+        try:
+            stat_ = Path(f"/proc/{pid}/stat").read_text()
+        except OSError:
+            continue
+        comm, rest = stat_.split("(", 1)[1].rsplit(")", 1)
+        found[(pid, rest.split()[19])] = comm
+        todo += kids.get(pid, [])
+    return found
+
+
+def _alive(procs) -> dict[tuple[int, str], str]:
+    """Those of procs still running (not gone, not a zombie, PID not reused)."""
+    left = {}
+    for (pid, start), comm in procs.items():
+        try:
+            fields = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
+        except OSError:
+            continue
+        if fields[19] == start and fields[0] != "Z":
+            left[(pid, start)] = comm
+    return left
+
+
+def _kill_all(procs) -> None:
+    for pid, _ in _alive(procs):
+        try:
+            os.kill(pid, 9)
+        except OSError:
+            pass
+
+
+def _wait_for(cond, seconds: float) -> bool:
+    import time
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        if cond():
+            return True
+        time.sleep(0.05)
+    return cond()
+
+
+def _sandbox_tree(env, parent_code: str):
+    """Start the production command line (pasta and bwrap around a shell
+    that starts two sleeps) from a stand-in gateway running parent_code with
+    `argv` set; wait until the whole tree is up. (gateway, its processes)."""
+    marker = os.urandom(8).hex()
+    argv = real_box(env).argv(["/bin/sh", "-c", f"sleep 300 & sleep 301; : {marker}"])
+    gateway = subprocess.Popen([sys.executable, "-c", "import json,subprocess,sys,time\n"
+                                f"argv = json.loads(sys.argv[1])\n{parent_code}\ntime.sleep(300)",
+                                json.dumps(argv)], stdin=subprocess.DEVNULL)
+
+    def up():
+        # setpriv has exec'd into the outer unshare; pasta may run as pasta.avx2
+        comms = sorted(_tree(gateway.pid).values())
+        return (comms.count("unshare") == 2 and comms.count("sleep") == 2 and "bwrap" in comms
+                and any(c.startswith("pasta") for c in comms))
     try:
-        for _ in range(100):
-            if subprocess.run(["pgrep", "-f", marker], capture_output=True).returncode == 0:
-                break
-            import time
-            time.sleep(0.1)
-        assert subprocess.run(["pgrep", "-f", marker], capture_output=True).returncode == 0
-        parent.kill()  # the gateway dies without cleaning up
-        parent.wait()
-        import time
-        for _ in range(50):
-            if subprocess.run(["pgrep", "-f", marker], capture_output=True).returncode != 0:
-                break
-            time.sleep(0.1)
-        assert subprocess.run(["pgrep", "-f", marker], capture_output=True).returncode != 0
+        assert _wait_for(up, 15), _tree(gateway.pid)
+    except BaseException:
+        _kill_all(_tree(gateway.pid))
+        gateway.kill()
+        gateway.wait()
+        raise
+    return gateway, _tree(gateway.pid)
+
+
+@real_bwrap
+@pytest.mark.parametrize("how", ["gateway", "launcher"])
+def test_sandbox_real_dies_with_the_gateway(env, how):
+    """SIGKILL of the gateway (no cleanup at all), or of the process it
+    started (what close() and the self-test's timeout end with), leaves no
+    unshare, pasta, bwrap or sandboxed process behind."""
+    gateway, procs = _sandbox_tree(env, "subprocess.Popen(argv, stdin=subprocess.DEVNULL)")
+    try:
+        if how == "gateway":
+            gateway.kill()
+            gateway.wait()
+        else:  # the gateway's one child: setpriv, exec'd into the outer unshare
+            (top,) = Path(f"/proc/{gateway.pid}/task/{gateway.pid}/children").read_text().split()
+            os.kill(int(top), 9)
+        assert _wait_for(lambda: not _alive(procs), 10), _alive(procs)
+        if how == "launcher":
+            assert gateway.poll() is None  # only the sandbox died
     finally:
-        subprocess.run(["pkill", "-9", "-f", marker])
+        _kill_all(procs)
+        gateway.kill()
+        gateway.wait()
+
+
+@real_bwrap
+def test_sandbox_real_unavailable_without_the_pid_namespace(env, tmp_path):
+    """No PID namespace for pasta (an unshare that fails, as where
+    unprivileged namespaces are blocked): the sandbox never runs, and the
+    self-test fails, so non-owner conversations are unavailable."""
+    failing = tmp_path / "unshare"
+    failing.write_text("#!/bin/sh\necho 'unshare: unshare failed: Operation not permitted' >&2\nexit 1\n")
+    failing.chmod(0o700)
+    box = real_box(env)
+    box.unshare = str(failing)
+    ran = env.shared / "ran"
+    r = run_in(box, 'echo yes > "$1"', str(ran))
+    assert r.returncode != 0 and not ran.exists()
+    reason = sbx.self_test(box, env.home, sbx.sandbox_env(box.home, box.path, []))
+    assert reason and "Operation not permitted" in reason, reason
 
 
 # F2: never follow a symlink the sandbox planted in its home

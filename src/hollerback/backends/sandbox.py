@@ -96,6 +96,10 @@ def find_setpriv() -> str | None:
     return shutil.which("setpriv")
 
 
+def find_unshare() -> str | None:
+    return shutil.which("unshare")
+
+
 def host_nameserver(resolv: str = "/etc/resolv.conf") -> str | None:
     """The host's first nameserver (systemd-resolved's stub, 127.0.0.53, when
     /etc/resolv.conf is its stub file): where pasta sends the sandbox's DNS."""
@@ -430,24 +434,40 @@ class Bwrap:
     # its own network (review F1): pasta gives the sandbox a network namespace
     # with outbound access but no way to the host's loopback, its gateway
     # mapping or abstract unix sockets; DNS goes to SANDBOX_DNS, which pasta
-    # forwards to dns_host. setpriv makes pasta die with the gateway, and
-    # bwrap --die-with-parent then kills the sandbox.
+    # forwards to dns_host. setpriv and unshare tie everything to the
+    # gateway's life (see net_argv).
     pasta: str | None = None
     setpriv: str | None = None
+    unshare: str | None = None
     dns_host: str | None = None
     resolv: tuple[str, str] | None = None  # (our resolv.conf, where the system's is): bound over it
 
     def net_argv(self) -> list[str]:
         if not self.pasta:
             return []
-        if not (self.setpriv and self.dns_host):
-            raise SandboxError("the sandbox network needs setpriv and the host's nameserver")
+        if not (self.setpriv and self.unshare and self.dns_host):
+            raise SandboxError("the sandbox network needs setpriv, unshare and the host's nameserver")
+        # dying with the gateway, SIGKILL included: a death signal on pasta
+        # itself doesn't hold, since the kernel clears it when pasta's exec
+        # changes its credentials (SELinux's pasta_t on Fedora, without
+        # no_new_privs). So pasta runs in a PID namespace of its own whose
+        # init (the inner unshare, which only waits) gets SIGKILL when the
+        # outer unshare dies (--kill-child), and the outer unshare when the
+        # gateway dies (setpriv --pdeathsig). When that init dies the kernel
+        # kills every process in the namespace: pasta, bwrap and the agent,
+        # whatever their credentials. The user namespace is only what an
+        # unprivileged PID namespace needs (the user maps to itself), and
+        # --mount-proc gives pasta a /proc that matches its PID namespace.
+        life = [self.setpriv, "--pdeathsig", "KILL", "--",
+                self.unshare, "--user", "--map-current-user", "--pid", "--mount-proc", "--fork",
+                "--kill-child", "--",
+                self.unshare, "--fork", "--"]
         # every forwarding off: pasta's defaults (-T/-U auto, the gateway
         # mapped to the host) would reach the host's loopback services
         # IPv4 only (review F8): over IPv6 the host's own link-local and
         # global addresses are reachable, and so are its services on [::],
         # without passing its firewall
-        return [self.setpriv, "--pdeathsig", "KILL", "--",
+        return life + [
                 self.pasta, "--config-net", "--quiet", "--ipv4-only",
                 "-t", "none", "-u", "none", "-T", "none", "-U", "none",
                 "--map-host-loopback", "none", "--no-map-gw",
@@ -849,6 +869,9 @@ def prepare(settings: SandboxSettings, with_login: bool = True) -> tuple[Bwrap, 
     setpriv = find_setpriv()
     if not setpriv:
         raise SandboxError("setpriv (util-linux) is not installed; it ties the sandbox's life to the gateway's")
+    unshare = find_unshare()
+    if not unshare:
+        raise SandboxError("unshare (util-linux) is not installed; it ties the sandbox's life to the gateway's")
     dns_host = host_nameserver()
     if not dns_host:
         raise SandboxError("/etc/resolv.conf names no nameserver, so the sandbox could not resolve names")
@@ -877,7 +900,7 @@ def prepare(settings: SandboxSettings, with_login: bool = True) -> tuple[Bwrap, 
     plan = plan_agent(settings.command, owner_home, settings.owner_cwd, settings.extra_ro)
     box = Bwrap(bwrap=bwrap, shared_cwd=os.path.abspath(settings.shared_cwd),
                 home=os.path.abspath(settings.home), ro=plan.ro, links=plan.links, path=plan.path,
-                pasta=pasta, setpriv=setpriv, dns_host=dns_host, resolv=(resolv, resolv_target()))
+                pasta=pasta, setpriv=setpriv, unshare=unshare, dns_host=dns_host, resolv=(resolv, resolv_target()))
     env = sandbox_env(box.home, plan.path, settings.inherit_env, api_key)
     return box, plan, env
 
