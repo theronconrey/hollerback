@@ -174,11 +174,16 @@ interactive sessions only. Decisions: `docs/roadmap/decisions/channel-spike.md`.
   `--cap-drop ALL` and `--remount-ro /` (review F7, F6), inside
   `setpriv --pdeathsig KILL -- unshare --user --map-current-user --pid --mount-proc --fork
   --kill-child -- unshare --fork -- pasta --config-net --ipv4-only -t none -u none -T none -U none
-  --map-host-loopback none --no-map-gw --dns-forward 169.254.1.53 --dns-host <ns>`
+  --map-host-loopback none --no-map-gw --dns-forward 169.254.1.53 --dns-host <ns> -- unshare --fork --`
   (review F1: no host loopback, e.g. signal-cli's 8080; never pasta's defaults),
   with our resolv.conf bound over the system's. pasta's own PID namespace is
   what kills the sandbox with the gateway (a pdeathsig on pasta is cleared
-  by its SELinux domain change). pasta, setpriv and unshare are required
+  by its SELinux domain change; the self-test proves the lifeline). pasta's
+  child is a plain unshare (pasta_t may not deliver bwrap's death signal).
+  The unit has no NoNewPrivileges (it keeps pasta out of pasta_t); the
+  owner's agent runs under `setpriv --no-new-privs` (`no_new_privs` in
+  acp_stdio.py) and bwrap sets it in the sandbox. pasta, setpriv and unshare
+  (util-linux 2.35+, --map-current-user) are required
   like bwrap. A node outside /usr is bound alone (never its prefix). Never
   bind anything that is or contains the home, agent.cwd, config or state dir,
   or lies in agent.cwd, ~/.ssh, ~/.claude, ~/.config/hollerback (`_Forbidden`).

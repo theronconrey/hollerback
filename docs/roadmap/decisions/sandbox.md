@@ -73,6 +73,32 @@ gateway's own state.
    unchanged by this fix). The outer unshare ignores SIGTERM while it waits,
    so stopping an agent that ignores its closed stdin takes the SDK's
    SIGKILL, 2 s after its SIGTERM; the namespace then goes with it.
+   Review round 5 (owner, 2026-12-17): pasta runs confined in `pasta_t`, as
+   the policy intends and rootless Podman runs it, with no SELinux denials
+   in normal operation, while what acts on Signal input keeps
+   no_new_privs. So the unit (`hollerback start --detach`,
+   systemd/hollerback.service) drops NoNewPrivileges=true, and hollerback
+   sets no_new_privs per process: the owner's agent runs under `setpriv
+   --no-new-privs` (no setpriv: it doesn't start); bwrap sets it for the
+   sandbox; pasta sets it on itself once up. setpriv and the two unshares
+   in front of pasta run without it, since a process with no_new_privs
+   can't exec into `pasta_t`; they are fixed system programs that take no
+   Signal input and only wait. The gateway process itself also runs
+   without it now (its children that act on Signal input have it); a
+   unit from before 0.5.9 still works, with pasta unconfined and a warning
+   at every start (`pasta_confinement_warning`). pasta's child is a plain
+   `unshare --fork`, and bwrap comes after it: pasta sets PR_SET_PDEATHSIG
+   on its child, and when pasta died first (the PID namespace being torn
+   down) the kernel's delivery of bwrap's --die-with-parent SIGKILL, sent
+   as `pasta_t` to the gateway's domain, was denied and logged; an exec
+   out of `pasta_t` clears pasta's own one, and unshare sets none. (This
+   is also why, before, bwrap outlived a killed pasta.) The self-test now
+   proves the lifeline too (R5-2): a sandbox started by a stand-in for the
+   gateway must be gone once the stand-in is killed with SIGKILL, or
+   non-owner conversations are unavailable. unshare needs
+   --map-current-user, util-linux 2.35 or later (R5-4); an older one is
+   named as such. util-linux 2.39 also fixed a startup race in
+   `--kill-child` with `--pid`.
    F7: bwrap `--cap-drop ALL` (pasta's child is uid 0 with CAP_SYS_ADMIN and
    CAP_NET_ADMIN in its user namespace), checked by the self-test. F6: the
    root is remounted read-only, and non-owner sessions get
