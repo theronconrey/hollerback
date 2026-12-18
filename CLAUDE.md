@@ -172,10 +172,13 @@ interactive sessions only. Decisions: `docs/roadmap/decisions/channel-spike.md`.
   `agent.shared_cwd` and `agent.sandbox_home` at their real paths; tmpfs /tmp,
   --unshare-pid/ipc/uts, --new-session, --die-with-parent) inside
   `--cap-drop ALL` and `--remount-ro /` (review F7, F6), inside
-  `setpriv --pdeathsig KILL -- pasta --config-net --ipv4-only -t none -u none -T none -U none
+  `setpriv --pdeathsig KILL -- unshare --user --map-current-user --pid --mount-proc --fork
+  --kill-child -- unshare --fork -- pasta --config-net --ipv4-only -t none -u none -T none -U none
   --map-host-loopback none --no-map-gw --dns-forward 169.254.1.53 --dns-host <ns>`
   (review F1: no host loopback, e.g. signal-cli's 8080; never pasta's defaults),
-  with our resolv.conf bound over the system's. pasta and setpriv are required
+  with our resolv.conf bound over the system's. pasta's own PID namespace is
+  what kills the sandbox with the gateway (a pdeathsig on pasta is cleared
+  by its SELinux domain change). pasta, setpriv and unshare are required
   like bwrap. A node outside /usr is bound alone (never its prefix). Never
   bind anything that is or contains the home, agent.cwd, config or state dir,
   or lies in agent.cwd, ~/.ssh, ~/.claude, ~/.config/hollerback (`_Forbidden`).

@@ -35,9 +35,8 @@ gateway's own state.
    required dependency like bubblewrap: `pasta --config-net -t none -u none
    -T none -U none --map-host-loopback none --no-map-gw --dns-forward
    169.254.1.53 --dns-host <host nameserver>` (pasta's defaults, -T auto and
-   the gateway mapped to the host, are unsafe and never used), under
-   `setpriv --pdeathsig KILL` so it dies with the gateway and bwrap's
-   --die-with-parent then kills the sandbox. Outbound connections to the
+   the gateway mapped to the host, are unsafe and never used). It dies with
+   the gateway (see the fix of 2026-12-17 below). Outbound connections to the
    internet and the LAN work; the host's loopback does not. The self-test
    checks that a throwaway listener on 127.0.0.1 can't be reached, directly
    or through the gateway address, and that names resolve. Neither tool can
@@ -46,6 +45,34 @@ gateway's own state.
    services on `[::]` without the firewall (the host has no IPv6 default
    route; on a host that needs IPv6 for the API this is to be revisited); the
    self-test also probes every host address against a dual-stack listener.
+   Fix of 2026-12-17 (dying with the gateway): pasta was first run under
+   `setpriv --pdeathsig KILL`, with bwrap's --die-with-parent below it. The
+   kernel clears a death signal when an exec changes the process's
+   credentials, and on Fedora exec'ing pasta enters SELinux's `pasta_t`
+   (AT_SECURE), so a gateway killed with SIGKILL left pasta, bwrap and the
+   agent running. It only held under no_new_privs (the systemd unit's
+   NoNewPrivileges, or a sandboxed shell, which is how the check passed on
+   2026-12-15: the audit log shows pasta's `nnp_transition` denied then),
+   where the transition doesn't happen. Now pasta runs in a PID namespace
+   of its own: `setpriv --pdeathsig KILL -- unshare --user --map-current-user
+   --pid --mount-proc --fork --kill-child -- unshare --fork -- pasta ...`.
+   The inner unshare is that namespace's init and only waits for pasta; it
+   gets SIGKILL when the outer unshare dies, which gets it when the gateway
+   dies, and when the init dies the kernel kills every process in the
+   namespace (pasta, bwrap, the agent) whatever their credentials. The user
+   namespace maps the user to itself and is only what an unprivileged PID
+   namespace needs. unshare (util-linux) is required like setpriv. Rejected:
+   bwrap first with pasta attached to its namespace by PID (pasta needs a
+   root-mapped user namespace there, and in `pasta_t` it can't watch
+   /proc/PID/ns, so it exits at once or, with --no-netns-quit, never);
+   an outer bwrap as the PID namespace (bwrap sets no_new_privs, which would
+   keep pasta out of `pasta_t` even where the gateway runs without it); a
+   lifeline pipe or our own supervisor (more code for what the kernel
+   does). Notes: the unit's NoNewPrivileges already keeps pasta in the
+   gateway's domain, not `pasta_t` (audit logs `nnp_transition` denials;
+   unchanged by this fix). The outer unshare ignores SIGTERM while it waits,
+   so stopping an agent that ignores its closed stdin takes the SDK's
+   SIGKILL, 2 s after its SIGTERM; the namespace then goes with it.
    F7: bwrap `--cap-drop ALL` (pasta's child is uid 0 with CAP_SYS_ADMIN and
    CAP_NET_ADMIN in its user namespace), checked by the self-test. F6: the
    root is remounted read-only, and non-owner sessions get
