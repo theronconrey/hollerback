@@ -203,7 +203,10 @@ def _start_detached():
         "RestartSec=5s\n"
         "StandardOutput=journal\n"
         "StandardError=journal\n"
-        "NoNewPrivileges=true\n"
+        # no NoNewPrivileges=true: it would stop pasta (the sandbox's network)
+        # entering its SELinux domain, pasta_t. hollerback sets no_new_privs
+        # on every agent process it starts instead (setpriv --no-new-privs
+        # for your own agent, bwrap for the sandbox)
         "\n"
         "[Install]\n"
         "WantedBy=default.target\n"

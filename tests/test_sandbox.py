@@ -129,6 +129,9 @@ class Env:
         path.write_text(f"""#!{sys.executable}
 import json, os, sys
 args = sys.argv[1:]
+if args == ["--help"]:
+    print(" -c, --map-current-user    map current user to itself (implies --user)")
+    sys.exit(0)
 json.dump(args, open({str(self.tmp / (name + "-argv.json"))!r}, "w"))
 cut = args.index("--")
 os.execv(args[cut + 1], args[cut + 1:])
@@ -749,6 +752,8 @@ def test_sandbox_launch_network_wrapper_is_pasta_with_every_forwarding_off(env):
                      ("--dns-host", "127.0.0.53")):
         assert (opt, val) in pairs(net, opt, 2) or (val,) in pairs(net, opt, 1), opt
     assert "--no-map-gw" in net and "--config-net" in net and "--ipv4-only" in net  # F8
+    # pasta's child holds no death signal (SELinux would deny pasta_t sending it)
+    assert argv[argv.index("/usr/bin/bwrap") - 3:argv.index("/usr/bin/bwrap")] == ["/usr/bin/unshare", "--fork", "--"]
     head = before_inner(argv[argv.index("/usr/bin/bwrap"):])
     assert ("/state/sandbox-resolv.conf", "/run/systemd/resolve/stub-resolv.conf") in pairs(head, "--ro-bind")
     assert "--unshare-net" not in head  # pasta's namespace is the sandbox's network
@@ -859,50 +864,7 @@ def test_sandbox_real_no_abstract_unix_sockets(env):
         srv.close()
 
 
-def _tree(root: int) -> dict[tuple[int, str], str]:
-    """Every process below root: {(pid, start time): command name}. The start
-    time tells a process from a later one that reuses its PID."""
-    kids: dict[int, list[int]] = {}
-    for entry in Path("/proc").iterdir():
-        if entry.name.isdigit():
-            try:
-                stat_ = (entry / "stat").read_text()
-            except OSError:
-                continue
-            ppid = int(stat_.rsplit(")", 1)[1].split()[1])
-            kids.setdefault(ppid, []).append(int(entry.name))
-    found, todo = {}, list(kids.get(root, []))
-    while todo:
-        pid = todo.pop()
-        try:
-            stat_ = Path(f"/proc/{pid}/stat").read_text()
-        except OSError:
-            continue
-        comm, rest = stat_.split("(", 1)[1].rsplit(")", 1)
-        found[(pid, rest.split()[19])] = comm
-        todo += kids.get(pid, [])
-    return found
-
-
-def _alive(procs) -> dict[tuple[int, str], str]:
-    """Those of procs still running (not gone, not a zombie, PID not reused)."""
-    left = {}
-    for (pid, start), comm in procs.items():
-        try:
-            fields = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
-        except OSError:
-            continue
-        if fields[19] == start and fields[0] != "Z":
-            left[(pid, start)] = comm
-    return left
-
-
-def _kill_all(procs) -> None:
-    for pid, _ in _alive(procs):
-        try:
-            os.kill(pid, 9)
-        except OSError:
-            pass
+_tree, _alive, _kill_all = sbx.process_tree, sbx.still_running, sbx.kill_all
 
 
 def _wait_for(cond, seconds: float) -> bool:
@@ -926,10 +888,11 @@ def _sandbox_tree(env, parent_code: str):
                                 json.dumps(argv)], stdin=subprocess.DEVNULL)
 
     def up():
-        # setpriv has exec'd into the outer unshare; pasta may run as pasta.avx2
-        comms = sorted(_tree(gateway.pid).values())
-        return (comms.count("unshare") == 2 and comms.count("sleep") == 2 and "bwrap" in comms
-                and any(c.startswith("pasta") for c in comms))
+        # the sandboxed shell has started both sleeps: everything around it is up.
+        # Nothing about the launchers in front of bwrap: the test is that
+        # whatever the command line starts is gone afterwards
+        comms = list(_tree(gateway.pid).values())
+        return comms.count("sleep") == 2 and "bwrap" in comms
     try:
         assert _wait_for(up, 15), _tree(gateway.pid)
     except BaseException:
@@ -1359,3 +1322,228 @@ def test_sandbox_status_line_for_the_owners_status_reply():
     assert box.sandbox_status() == "bubblewrap, on"
     box._shared = _Running(False)
     assert box.sandbox_status() == "bubblewrap, on (agent restarts with the next message)"
+
+
+# ── no_new_privs and pasta's SELinux domain (after review round 5) ──────────
+# The unit no longer sets NoNewPrivileges (it kept pasta out of pasta_t);
+# hollerback sets no_new_privs on the agents it starts instead.
+
+def _nnp(status_text: str) -> str:
+    import re
+    m = re.search(r"NoNewPrivs:\s*(\d)", status_text)
+    return m.group(1) if m else "?"
+
+
+async def test_sandbox_launch_owner_agent_has_no_new_privs(tmp_path):
+    """Your own (unsandboxed) agent runs under setpriv --no-new-privs."""
+    b = AcpStdioBackend([sys.executable, FAKE], cwd=tmp_path)
+    await asyncio.wait_for(b.start(), 30)
+    try:
+        assert _nnp(await asyncio.wait_for(b.prompt("aci-1", "cat /proc/self/status"), 30)) == "1"
+    finally:
+        await b.close()
+
+
+async def test_sandbox_unavailable_owner_agent_without_setpriv(tmp_path, monkeypatch):
+    """No setpriv: the agent doesn't start without no_new_privs, and says why."""
+    import hollerback.backends.acp_stdio as acp_stdio
+    real = shutil.which
+    monkeypatch.setattr(acp_stdio.shutil, "which", lambda name, *a, **k: None if name == "setpriv" else real(name))
+    b = AcpStdioBackend([sys.executable, FAKE], cwd=tmp_path)
+    with pytest.raises(RuntimeError, match="setpriv"):
+        await asyncio.wait_for(b.start(), 30)
+    await b.close()
+
+
+@real_bwrap
+def test_sandbox_real_sandboxed_processes_have_no_new_privs(env):
+    # bwrap sets it for everything inside; the agent and what it runs inherit it
+    r = run_in(real_box(env), "grep NoNewPrivs /proc/self/status; sleep 5 & grep NoNewPrivs /proc/$!/status; "
+                              "grep NoNewPrivs /proc/1/status; kill $!")
+    lines = r.stdout.splitlines()
+    assert len(lines) == 3 and all(_nnp(line) == "1" for line in lines), r.stdout + r.stderr
+
+
+def _selinux_pasta_domain() -> str | None:
+    """None when pasta is expected in pasta_t here, else why it isn't."""
+    try:
+        if Path("/sys/fs/selinux/enforce").read_text().strip() != "1":
+            return "SELinux is not enforcing"
+        label = os.getxattr(os.path.realpath(shutil.which("pasta") or "/nonexistent"), "security.selinux")
+    except OSError:
+        return "no SELinux, or no pasta"
+    if b"pasta_exec_t" not in label:
+        return "the SELinux policy has no pasta domain (pasta is not labelled pasta_exec_t)"
+    if sbx._no_new_privs():
+        return "the tests run with no_new_privs, which keeps pasta out of pasta_t"
+    return None
+
+
+@real_bwrap
+def test_sandbox_real_pasta_runs_confined_in_pasta_t(env):
+    why = _selinux_pasta_domain()
+    if why:
+        pytest.skip(why)
+    gateway, procs = _sandbox_tree(env, "subprocess.Popen(argv, stdin=subprocess.DEVNULL)")
+    try:
+        labels = {}
+        for (pid, _), comm in procs.items():
+            try:
+                labels[comm] = Path(f"/proc/{pid}/attr/current").read_text().strip("\0\n")
+            except OSError:
+                pass
+        pasta = [v for k, v in labels.items() if k.startswith("pasta")]
+        assert pasta and all(":pasta_t:" in v for v in pasta), labels
+        # pasta's child goes back to the caller's domain for bwrap and the agent
+        assert ":pasta_t:" not in labels["bwrap"] and ":pasta_t:" not in labels["sleep"], labels
+        # and pasta itself sets no_new_privs once it is up
+        for (pid, _), comm in procs.items():
+            if comm.startswith("pasta"):
+                assert _nnp(Path(f"/proc/{pid}/status").read_text()) == "1"
+    finally:
+        _kill_all(procs)
+        gateway.kill()
+        gateway.wait()
+
+
+def _audit_readable() -> bool:
+    if not shutil.which("journalctl"):
+        return False
+    r = subprocess.run(["journalctl", "_TRANSPORT=audit", "-n", "1", "-q", "--no-pager"],
+                       capture_output=True, text=True)
+    return r.returncode == 0 and bool(r.stdout.strip())
+
+
+@real_bwrap
+def test_sandbox_real_no_selinux_denials_for_the_sandbox(env):
+    """A full self-test (probe and lifeline) logs no SELinux denial for pasta
+    or the processes around it (read from the journal: no root needed when
+    the user may read the audit messages there)."""
+    if not _audit_readable():
+        pytest.skip("the journal's audit messages are not readable here (no root, no journal access)")
+    if sbx._no_new_privs():
+        pytest.skip("the tests run with no_new_privs: pasta's nnp_transition is denied, as hollerback warns")
+    import time
+    since = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(time.time() - 1))
+    box = real_box(env)
+    assert sbx.self_test(box, env.home, sbx.sandbox_env(box.home, box.path, [])) is None
+    time.sleep(1)  # audit records reach the journal shortly after
+    r = subprocess.run(["journalctl", "_TRANSPORT=audit", "--since", since, "-q", "--no-pager"],
+                       capture_output=True, text=True)
+    ours = ("pasta", "setpriv", "unshare", "bwrap")
+    denials = [line for line in r.stdout.splitlines() if "avc:" in line and "denied" in line
+               and (":pasta_t:" in line or any(f'comm="{c}' in line for c in ours))]
+    assert not denials, denials
+
+
+def test_sandbox_launch_warns_when_the_gateway_has_no_new_privs(tmp_path):
+    status, enforce = tmp_path / "status", tmp_path / "enforce"
+    status.write_text("Name:\tpython\nNoNewPrivs:\t1\n")
+    enforce.write_text("1\n")
+    pasta = shutil.which("pasta")
+    try:
+        labelled = pasta and b"pasta_exec_t" in os.getxattr(os.path.realpath(pasta), "security.selinux")
+    except OSError:
+        labelled = False
+    w = sbx.pasta_confinement_warning(pasta, str(status), str(enforce))
+    if labelled:
+        assert w and "start --detach" in w and "pasta_t" in w
+    else:
+        assert w is None
+    status.write_text("NoNewPrivs:\t0\n")
+    assert sbx.pasta_confinement_warning(pasta, str(status), str(enforce)) is None
+    status.write_text("NoNewPrivs:\t1\n")
+    enforce.write_text("0\n")
+    assert sbx.pasta_confinement_warning(pasta, str(status), str(enforce)) is None
+    assert sbx.pasta_confinement_warning(None, str(status), str(enforce)) is None
+
+
+async def test_sandbox_unavailable_logs_the_pasta_confinement_warning(env, caplog, monkeypatch):
+    env.use_fakes(monkeypatch)
+    monkeypatch.setattr(sbx, "self_test", lambda *a, **k: None)
+    monkeypatch.setattr(sbx, "pasta_confinement_warning", lambda pasta: "pasta runs unconfined (test)")
+    b = env.backend(extra_ro=python_ro())
+    with caplog.at_level(logging.WARNING):
+        await b.start()
+    try:
+        assert [r.getMessage() for r in caplog.records].count("pasta runs unconfined (test)") == 1
+    finally:
+        await b.close()
+
+
+# R5-2: the self-test proves the lifeline, so a host where it doesn't hold fails closed
+
+@real_bwrap
+def test_sandbox_real_self_test_catches_a_sandbox_outliving_the_gateway(env):
+    class NoLifeline(Bwrap):  # no pasta chain, and bwrap no longer dies with its parent
+        def argv(self, inner):
+            a = super().argv(inner)
+            return [x for x in a if x != "--die-with-parent"]
+    box = real_box(env, network=False)
+    leaky = NoLifeline(**box.__dict__)
+    reason = sbx.self_test(leaky, env.home, sbx.sandbox_env(box.home, box.path, []), network=False)
+    assert reason and "outlived" in reason and "would not die with the gateway" in reason, reason
+    assert not (env.shared / sbx.LIFELINE_FILE).exists()
+    assert subprocess.run(["pgrep", "-f", "sleep 60[01]$"], capture_output=True).returncode != 0  # cleaned up
+
+
+@real_bwrap
+def test_sandbox_real_lifeline_test_passes(env):
+    box = real_box(env)
+    assert sbx.lifeline_test(box, sbx.sandbox_env(box.home, box.path, [])) is None
+    assert not (env.shared / sbx.LIFELINE_FILE).exists()
+
+
+# R5-4: an unshare without --map-current-user (util-linux before 2.35)
+
+def _old_unshare(tmp_path) -> str:
+    old = tmp_path / "old-unshare"
+    old.write_text("#!/bin/sh\n"
+                   "if [ \"$1\" = --help ]; then echo ' -r, --map-root-user'; exit 0; fi\n"
+                   "echo \"unshare: unrecognized option '--map-current-user'\" >&2; exit 1\n")
+    old.chmod(0o700)
+    return str(old)
+
+
+async def test_sandbox_unavailable_with_an_unshare_too_old(env, caplog, monkeypatch, tmp_path):
+    env.use_fakes(monkeypatch)
+    monkeypatch.setattr(sbx, "find_unshare", lambda: _old_unshare(tmp_path))
+    await _unavailable(env, caplog, "util-linux 2.35 or later")
+
+
+@real_bwrap
+def test_sandbox_real_self_test_names_an_unshare_too_old(env, tmp_path):
+    box = real_box(env)
+    box.unshare = _old_unshare(tmp_path)
+    reason = sbx.self_test(box, env.home, sbx.sandbox_env(box.home, box.path, []))
+    assert reason == sbx.UNSHARE_TOO_OLD
+
+
+@real_bwrap
+def test_sandbox_real_dies_with_pasta(env):
+    """pasta dying on its own (a crash) takes the sandbox with it: the PID
+    namespace's init exits with pasta."""
+    gateway, procs = _sandbox_tree(env, "subprocess.Popen(argv, stdin=subprocess.DEVNULL)")
+    try:
+        (pasta,) = [pid for (pid, _), comm in procs.items() if comm.startswith("pasta")]
+        os.kill(pasta, 9)
+        assert _wait_for(lambda: not _alive(procs), 10), _alive(procs)
+        assert gateway.poll() is None
+    finally:
+        _kill_all(procs)
+        gateway.kill()
+        gateway.wait()
+
+
+def test_sandbox_launch_unit_has_no_no_new_privileges(tmp_path, monkeypatch):
+    """The unit start --detach writes (and the reference copy) lets pasta
+    enter pasta_t: no NoNewPrivileges=true."""
+    from hollerback import cli
+    monkeypatch.setattr(cli.Path, "home", lambda: tmp_path)
+    monkeypatch.setattr(cli.subprocess, "run",
+                        lambda *a, **k: subprocess.CompletedProcess(a[0], 0, stdout="active\n", stderr=""))
+    cli._start_detached()
+    unit = (tmp_path / ".config" / "systemd" / "user" / "hollerback.service").read_text()
+    assert "ExecStart=" in unit and "NoNewPrivileges" not in unit
+    ref = (Path(__file__).parent.parent / "systemd" / "hollerback.service").read_text()
+    assert not [line for line in ref.splitlines() if line.startswith("NoNewPrivileges")]

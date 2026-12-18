@@ -30,6 +30,7 @@ import secrets
 import shutil
 import stat
 import subprocess
+import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -98,6 +99,49 @@ def find_setpriv() -> str | None:
 
 def find_unshare() -> str | None:
     return shutil.which("unshare")
+
+
+UNSHARE_TOO_OLD = ("unshare (util-linux) has no --map-current-user option, which ties the sandbox's life "
+                   "to the gateway's; util-linux 2.35 or later is needed")
+
+
+def unshare_maps_current_user(unshare: str) -> bool:
+    """unshare knows --map-current-user (util-linux 2.35, 2020)."""
+    try:
+        r = subprocess.run([unshare, "--help"], capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return "--map-current-user" in r.stdout
+
+
+def _no_new_privs(status: str = "/proc/self/status") -> bool:
+    try:
+        for line in Path(status).read_text().splitlines():
+            if line.startswith("NoNewPrivs:"):
+                return line.split(":", 1)[1].strip() == "1"
+    except OSError:
+        pass
+    return False
+
+
+def pasta_confinement_warning(pasta: str | None, status: str = "/proc/self/status",
+                              enforce: str = "/sys/fs/selinux/enforce") -> str | None:
+    """Why pasta won't run in its SELinux domain, or None. With no_new_privs
+    on the gateway (the NoNewPrivileges=true of a unit written before 0.5.9)
+    the exec into pasta_t is refused, and pasta runs unconfined, as the gateway."""
+    if not pasta or not _no_new_privs(status):
+        return None
+    try:
+        if Path(enforce).read_text().strip() != "1":
+            return None
+        label = os.getxattr(os.path.realpath(pasta), "security.selinux")
+    except OSError:
+        return None
+    if b"pasta_exec_t" not in label:
+        return None
+    return ("hollerback runs with no_new_privs (a unit from before 0.5.9 sets NoNewPrivileges=true), so pasta, "
+            "the sandbox's network, can't enter its SELinux domain pasta_t and runs unconfined; run "
+            "hollerback start --detach again to rewrite the unit")
 
 
 def host_nameserver(resolv: str = "/etc/resolv.conf") -> str | None:
@@ -467,11 +511,19 @@ class Bwrap:
         # IPv4 only (review F8): over IPv6 the host's own link-local and
         # global addresses are reachable, and so are its services on [::],
         # without passing its firewall
+        # pasta in SELinux's pasta_t may not signal its child, which runs
+        # in the gateway's domain: when pasta died first, the kernel's
+        # delivery of bwrap's --die-with-parent SIGKILL (sent as pasta) was
+        # denied and logged. So pasta's child is a plain unshare --fork,
+        # which holds no death signal, and bwrap dies with that one. Should
+        # pasta die alone, the inner unshare above exits with it, and the
+        # PID namespace takes bwrap and the agent along.
         return life + [
                 self.pasta, "--config-net", "--quiet", "--ipv4-only",
                 "-t", "none", "-u", "none", "-T", "none", "-U", "none",
                 "--map-host-loopback", "none", "--no-map-gw",
-                "--dns-forward", SANDBOX_DNS, "--dns-host", self.dns_host, "--"]
+                "--dns-forward", SANDBOX_DNS, "--dns-host", self.dns_host, "--",
+                self.unshare, "--fork", "--"]
 
     def argv(self, inner: list[str]) -> list[str]:
         """The command line around inner: pasta (the network), then bwrap.
@@ -751,7 +803,7 @@ def _host_resolves(name: str) -> bool:
 
 def self_test(box: Bwrap, owner_home: str | Path, env: dict[str, str],
               timeout: float = SELF_TEST_TIMEOUT, network: bool | None = None,
-              caps: bool = True) -> str | None:
+              caps: bool = True, lifeline: bool = True) -> str | None:
     '''Run a shell under the profile. It must not see a canary file created
     in the owner's home (nor ~/.config/hollerback, the gateway's state, ~/.ssh
     or ~/.claude, when they exist), and must write and read back a file in
@@ -759,7 +811,9 @@ def self_test(box: Bwrap, owner_home: str | Path, env: dict[str, str],
     network (network: default when the profile has pasta) it must also fail
     to connect to a throwaway listener on the host's 127.0.0.1, directly and
     through the default gateway's address, and must resolve a name when the
-    host can. None when it passes, else why not.'''
+    host can. Then (lifeline) a sandbox started by a stand-in for the gateway
+    must be gone, every process in it and pasta, once the stand-in is killed
+    with SIGKILL. None when it passes, else why not.'''
     import select
     import socket
     owner_home = Path(owner_home)
@@ -809,6 +863,8 @@ def self_test(box: Bwrap, owner_home: str | Path, env: dict[str, str],
         if r.returncode == 8:
             return f"names don't resolve in the sandbox ({name}), though they do on the host"
         if r.returncode != 0 or out != "OK":
+            if "map-current-user" in r.stderr:
+                return UNSHARE_TOO_OLD
             err = (r.stderr or out).strip().splitlines()
             return f"the sandbox failed (exit {r.returncode}): {err[-1][:300] if err else 'no output'}"
         try:
@@ -816,6 +872,10 @@ def self_test(box: Bwrap, owner_home: str | Path, env: dict[str, str],
                 return "a file written in agent.shared_cwd inside the sandbox is not there outside"
         except OSError:
             return "a file written in agent.shared_cwd inside the sandbox is not there outside"
+        if lifeline:
+            reason = lifeline_test(box, env, timeout)
+            if reason:
+                return reason
         if network and not name:
             log.warning("The sandbox self-test could not check DNS: %s doesn't resolve on this host",
                         DNS_PROBE_NAME)
@@ -831,6 +891,115 @@ def self_test(box: Bwrap, owner_home: str | Path, env: dict[str, str],
                     os.unlink(p)
                 except OSError:
                     pass
+
+
+# the lifeline test: every process in the sandbox holds the FIFO open, so its
+# reader sees end-of-file only once all of them are gone
+LIFELINE_FILE = ".hollerback-sandbox-lifeline"
+_LIFELINE = 'exec 9>"$1" || exit 1; echo up >&9; sleep 600 & sleep 601'
+_STAND_IN = ("import json, subprocess, sys, time\n"
+             "subprocess.Popen(json.loads(sys.argv[1]), stdin=subprocess.DEVNULL)\n"
+             "time.sleep(600)")
+LIFELINE_GRACE = 10.0  # seconds for the kernel to clear the sandbox away
+
+
+def process_tree(root: int) -> dict[tuple[int, str], str]:
+    """Every process below root: {(pid, start time): command name}. The start
+    time tells a process from a later one that reuses its PID."""
+    kids: dict[int, list[int]] = {}
+    for entry in Path("/proc").iterdir():
+        if entry.name.isdigit():
+            try:
+                fields = (entry / "stat").read_text().rsplit(")", 1)[1].split()
+            except OSError:
+                continue
+            kids.setdefault(int(fields[1]), []).append(int(entry.name))
+    found, todo = {}, list(kids.get(root, []))
+    while todo:
+        pid = todo.pop()
+        try:
+            text = Path(f"/proc/{pid}/stat").read_text()
+        except OSError:
+            continue
+        comm, rest = text.split("(", 1)[1].rsplit(")", 1)
+        found[(pid, rest.split()[19])] = comm
+        todo += kids.get(pid, [])
+    return found
+
+
+def still_running(procs) -> dict[tuple[int, str], str]:
+    """Those of procs (from process_tree) still running: not gone, not a
+    zombie, the PID not reused."""
+    left = {}
+    for (pid, start), comm in procs.items():
+        try:
+            fields = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
+        except OSError:
+            continue
+        if fields[19] == start and fields[0] != "Z":
+            left[(pid, start)] = comm
+    return left
+
+
+def kill_all(procs) -> None:
+    for pid, _ in still_running(procs):
+        with contextlib.suppress(OSError):
+            os.kill(pid, 9)
+
+
+def lifeline_test(box: Bwrap, env: dict[str, str], timeout: float = SELF_TEST_TIMEOUT) -> str | None:
+    """A stand-in for the gateway starts the profile's command line around
+    a shell and two sleeps, and is killed with SIGKILL: every process it
+    started (the shell and sleeps, bwrap, pasta, the unshares) must be gone
+    within LIFELINE_GRACE seconds. None when they are, else why not."""
+    import time
+    fifo = os.path.join(box.shared_cwd, LIFELINE_FILE)
+    with contextlib.suppress(FileNotFoundError):
+        os.unlink(fifo)
+    os.mkfifo(fifo, 0o600)
+    rfd = os.open(fifo, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)
+    stand_in = None
+    procs: dict = {}
+    try:
+        argv = box.argv(["/bin/sh", "-c", _LIFELINE, "sh", fifo])
+        stand_in = subprocess.Popen([sys.executable, "-I", "-S", "-c", _STAND_IN, json.dumps(argv)], env=env,
+                                    cwd=box.shared_cwd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                    stderr=subprocess.DEVNULL)
+        deadline = time.monotonic() + timeout
+        got = b""
+        while b"up" not in got:
+            if time.monotonic() > deadline or stand_in.poll() is not None:
+                return "the lifeline test sandbox did not start"
+            try:
+                got += os.read(rfd, 64)
+            except BlockingIOError:
+                pass
+            time.sleep(0.02)
+        procs = process_tree(stand_in.pid)
+        stand_in.kill()
+        stand_in.wait()
+        deadline = time.monotonic() + LIFELINE_GRACE
+        while True:
+            try:
+                eof = os.read(rfd, 64) == b""
+            except BlockingIOError:
+                eof = False
+            if eof and not still_running(procs):
+                return None
+            if time.monotonic() > deadline:
+                left = sorted(set(still_running(procs).values())) or ["a process holding its pipe"]
+                return (f"the sandbox outlived the process that started it, killed with SIGKILL "
+                        f"({', '.join(left)} still running), so it would not die with the gateway")
+            time.sleep(0.02)
+    finally:
+        if stand_in is not None and stand_in.poll() is None:
+            procs = procs or process_tree(stand_in.pid)
+            stand_in.kill()
+            stand_in.wait()
+        kill_all(procs)
+        os.close(rfd)
+        with contextlib.suppress(OSError):
+            os.unlink(fifo)
 
 
 def _mkcanary(owner_home: Path, token: str):
@@ -872,6 +1041,8 @@ def prepare(settings: SandboxSettings, with_login: bool = True) -> tuple[Bwrap, 
     unshare = find_unshare()
     if not unshare:
         raise SandboxError("unshare (util-linux) is not installed; it ties the sandbox's life to the gateway's")
+    if not unshare_maps_current_user(unshare):
+        raise SandboxError(UNSHARE_TOO_OLD)
     dns_host = host_nameserver()
     if not dns_host:
         raise SandboxError("/etc/resolv.conf names no nameserver, so the sandbox could not resolve names")
@@ -982,6 +1153,9 @@ class SandboxedBackend:
     async def _start_shared(self):
         s = self._settings
         box, plan, env = await asyncio.to_thread(prepare, s)
+        warning = pasta_confinement_warning(box.pasta)
+        if warning:
+            log.warning("%s", warning)
         # the directory the profile binds must exist and pass the shared_cwd checks
         await asyncio.to_thread(self._owner_backend._make_shared_cwd)
         reason = await asyncio.to_thread(self_test, box, s.owner_home or str(Path.home()), env)

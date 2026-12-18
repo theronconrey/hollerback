@@ -17,6 +17,7 @@ import hashlib
 import json
 import logging
 import os
+import shutil
 import stat
 from types import SimpleNamespace
 from importlib.metadata import version as _pkg_version
@@ -136,6 +137,19 @@ class SharedCwdError(RuntimeError):
 
 class PermissionModeError(RuntimeError):
     """The session can't be put in a mode that asks before using tools."""
+
+
+def no_new_privs(command: list[str]) -> list[str]:
+    """command under setpriv --no-new-privs: the agent, and everything it
+    runs for Signal senders, can't gain privileges through setuid or
+    file-capability programs. (The gateway itself runs without it, since it
+    would keep pasta out of its SELinux domain; the sandbox's agent gets it
+    from bwrap.) No setpriv: the agent doesn't start."""
+    setpriv = shutil.which("setpriv")
+    if not setpriv:
+        raise RuntimeError("setpriv (util-linux) is not installed; hollerback starts the agent under "
+                           "setpriv --no-new-privs")
+    return [setpriv, "--no-new-privs", "--", *command]
 
 
 class _Client:
@@ -569,7 +583,7 @@ class AcpStdioBackend:
     async def _open(self, stack: contextlib.AsyncExitStack):
         """Connect to the agent: (connection, process or None, exited event).
         The stdio backend spawns agent.command; subclasses connect elsewhere."""
-        argv = self._spawn_argv or self._command
+        argv = self._spawn_argv or no_new_privs(self._command)
         conn, proc = await stack.enter_async_context(spawn_agent_process(
             _Client(self), argv[0], *argv[1:],
             env=self._env, cwd=self._process_cwd or self._cwd))
