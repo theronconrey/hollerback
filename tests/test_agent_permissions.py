@@ -170,8 +170,10 @@ async def test_acp_permission_timeout_and_cancel_cancel_answers_cancelled(gw, ag
     await until(lambda: sends(gw, OWNER))
     code = code_of(sends(gw, OWNER)[0])
     await gw._router.stop()  # cancels the running turn at the agent
-    await until(lambda: agent_log("answer"))
-    assert agent_log("answer")[0]["picked"] == "cancelled"
+    # G8.9: stop() lets the cancelled turn end before closing the agent, so
+    # the agent has its "cancelled" answer by the time stop() returns (it was
+    # a race with the teardown under load before)
+    assert agent_log("answer") and agent_log("answer")[0]["picked"] == "cancelled"
     assert agent_log("cancel")
     # the withdrawn code: consumed, and the owner is told nothing was approved
     assert gw._broker.take_verdict(OWNER, f"yes {code}")

@@ -102,6 +102,21 @@ class PermissionBroker:
         without a timestamp still counts."""
         self._owner_sends.append((time.monotonic(), _ts(ts)))
 
+    def note_own_message(self, ts=None) -> None:
+        """A message the gateway itself sent to the owner's DM that asks
+        nothing (a progress note, a status report): like the broker's own
+        notices, it doesn't make a later unquoted yes/no doubtful."""
+        if (ts := _ts(ts)) is not None:
+            self._own_ts.append(ts)
+
+    def open_requests(self) -> list[tuple[str, str, str, float | None]]:
+        """(code, tool kind, conversation, seconds since the prompt went out
+        or None while it is being sent) of each open request, oldest first.
+        Never the tool's title or input."""
+        now = time.monotonic()
+        return [(code, p.kind, p.conversation, now - p.sent_at if p.sent_at is not None else None)
+                for code, p in self._pending.items() if not p.answer.done()]
+
     def _new_code(self) -> str:
         while True:
             code = "".join(secrets.choice(_ALPHABET) for _ in range(5))

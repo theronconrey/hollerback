@@ -26,7 +26,7 @@ from .pairing import (
     PairingStore,
 )
 from .backends import ALLOW_UNCACHED
-from .agent_router import AgentRouter
+from .agent_router import PROGRESS_AFTER, PROGRESS_EVERY, PROGRESS_MAX, AgentRouter
 from .backends import AgentBackend
 from .signal_client import IncomingMessage, SignalClient
 from .guests import UNASKED_KINDS
@@ -46,6 +46,8 @@ GROUP_PREFIX = "group:"  # agent conversation id of a Signal group: "group:<grou
 
 GUEST_DM_MESSAGE = "I only talk with you in the groups we share. Mention me there."
 GUEST_DM_REPLY_INTERVAL = 600.0  # seconds between two such replies to one guest
+
+STATUS_COMMAND = "status"  # the owner's DM, trimmed and lower-cased: the gateway's own report (G8.6)
 
 OPEN_GROUPS_WARNING = ("dm_policy is open and groups are trusted: under open everyone counts as "
                        "trusted, so ANY member of a trusted group who addresses the gateway is heard")
@@ -91,11 +93,15 @@ class Gateway:
         agent_backend: AgentBackend | None = None,
         agent_busy: str = "queue",
         agent_typing: bool = True,  # Signal's typing indicator while an agent turn runs
+        progress_after: float = PROGRESS_AFTER,  # progress notes in long turns (G8.6); 0: none
+        progress_every: float = PROGRESS_EVERY,
+        progress_max: int = PROGRESS_MAX,
         owner: str | None = None,
         permission_timeout: float = 300.0,
         trusted_groups=None,  # groups.TrustedGroups; None: every group message is dropped
         group_prefix: str | None = None,
         guests=None,  # guests.GuestStore; None: no guests. Never consulted for a DM
+        mcp_status_path: Path | None = None,  # where the MCP server's state is written for doctor
     ):
         if mcp_enabled and not mcp_agents:
             raise ValueError(
@@ -111,6 +117,7 @@ class Gateway:
         self._guest_access_obj = None  # built on first use, once the Signal client exists
         self._guest_dm_replied: dict[str, float] = {}  # guest aci -> monotonic time of last reply
         self._clock = time.monotonic
+        self._started_at = time.monotonic()  # for `status`; reset by start()
         from .guest_requests import GuestRequests
         # group members asking to be guests (G6.4); needs guests.json and an owner
         self._requests = GuestRequests() if guests is not None and self._owner else None
@@ -150,7 +157,9 @@ class Gateway:
         self._agent_backend = agent_backend
         self._router = AgentRouter(agent_backend, self._send_agent_reply, agent_busy,
                                    is_allowed=self._agent_sender_trusted,
-                                   typing=self._send_typing if agent_typing else None) \
+                                   typing=self._send_typing if agent_typing else None,
+                                   progress_after=progress_after, progress_every=progress_every,
+                                   progress_max=progress_max, send_note=self._send_progress_note) \
             if agent_backend is not None else None
         self._agent_numbers: dict[str, str | None] = {}  # aci -> number, for the trust re-check
         self._group_names: dict[str, str | None] = {}  # group id -> last seen name, for prompts
@@ -169,6 +178,11 @@ class Gateway:
         self._intake_task: asyncio.Task | None = None
         self._mcp_task: asyncio.Task | None = None
         self._mcp_server = None
+        self._mcp_status_path = Path(mcp_status_path) if mcp_status_path else None
+        self._mcp_stopping = False
+        self._mcp_lifespan: _LifespanWatch | None = None
+        # G8.9: why the MCP server isn't running ("ImportError: ..."), or None
+        self.mcp_error: str | None = None
         self._stop_task: asyncio.Task | None = None
 
     # ── lifecycle ─────────────────────────────────────────────────────────────
@@ -176,6 +190,7 @@ class Gateway:
     async def start(self):
         if not self._accepting:  # stopped before it started (F1, G2.6 review)
             return
+        self._started_at = time.monotonic()
         if not is_loopback_host(self._signal_cli_host):
             log.warning(SIGNAL_CLI_REMOTE_WARNING)
         self._signal = SignalClient(self._signal_account, host=self._signal_cli_host, port=self._signal_cli_port)
@@ -263,10 +278,11 @@ class Gateway:
             await asyncio.gather(*self._tasks, return_exceptions=True)
 
         if self._router is not None:
-            await self._router.stop()  # running agent turns are cancelled, not awaited
+            await self._router.stop()  # running agent turns are cancelled (each gets STOP_GRACE to end)
 
         # after the drain and before the notice: agent sends already in
         # flight finish (up to the grace period) before Signal is closed
+        self._mcp_stopping = True  # from here on the MCP server ending is ours
         if self._mcp_task and not self._mcp_task.done():
             if self._mcp_server is not None:
                 self._mcp_server.should_exit = True
@@ -287,6 +303,60 @@ class Gateway:
     # ── MCP server ───────────────────────────────────────────────────────────
 
     async def _run_mcp(self, agents: list):
+        """The MCP server task. A failure (an import error, the port in use, a
+        crash) is logged at ERROR with the exception as it happens and kept in
+        mcp_error and the status file; the task then ends normally, so the
+        gateway (Signal intake, agent backends) keeps running without MCP."""
+        self._write_mcp_status("starting")
+        try:
+            await self._serve_mcp(agents)
+        except asyncio.CancelledError:
+            raise
+        except (Exception, SystemExit) as e:  # uvicorn calls sys.exit on some start-up errors
+            self._mcp_failed(e)
+            return
+        server, watch = self._mcp_server, self._mcp_lifespan
+        if server is not None and not server.started:
+            # uvicorn returns normally when the app's lifespan start fails
+            # (FastMCP starts its streamable-HTTP session manager there)
+            if watch is not None and watch.exc is not None:
+                self._mcp_failed(watch.exc)
+            else:
+                detail = f": {watch.message}" if watch is not None and watch.message else ""
+                self._mcp_failed(RuntimeError(f"the MCP app failed to start{detail}"))
+        elif not self._mcp_stopping:
+            self._mcp_failed(RuntimeError("the server stopped on its own"))
+        else:
+            self._write_mcp_status("stopped")
+
+    def _mcp_failed(self, e: BaseException) -> None:
+        reason = _short_reason(e)
+        self.mcp_error = reason
+        log.error("MCP server failed: %s. The gateway keeps running without it: MCP clients and the "
+                  "channel can't connect, agent backends still answer.", reason, exc_info=e)
+        self._write_mcp_status("failed", reason)
+
+    def _write_mcp_status(self, state: str, error: str | None = None) -> None:
+        """Best effort: `hollerback doctor` reads it from another process."""
+        if self._mcp_status_path is None:
+            return
+        import json
+        try:
+            path = self._mcp_status_path
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_name(path.name + ".tmp")
+            tmp.write_text(json.dumps({"state": state, "error": error, "port": self._mcp_port,
+                                       "pid": os.getpid(), "at": int(time.time())}))
+            os.replace(tmp, path)
+        except OSError as e:
+            log.warning("Could not write the MCP server status to %s: %s", self._mcp_status_path, e)
+
+    def _watch_lifespan(self, app):
+        self._mcp_lifespan = _LifespanWatch(app)
+        return self._mcp_lifespan
+
+    async def _serve_mcp(self, agents: list):
+        import socket
         import uvicorn
         from .mcp_server import build_mcp_server
         mcp = build_mcp_server(
@@ -302,7 +372,7 @@ class Gateway:
             guest_access=self._guest_access(),
         )
         config = uvicorn.Config(
-            mcp.streamable_http_app(),
+            self._watch_lifespan(mcp.streamable_http_app()),
             host=self._mcp_host,
             port=self._mcp_port,
             log_level="warning",
@@ -310,7 +380,26 @@ class Gateway:
         )
         server = _mcp_server_class()(config)
         self._mcp_server = server
-        await server.serve()
+        # bound here, so a port in use is an OSError naming it (uvicorn would
+        # log it and call sys.exit)
+        family = socket.AF_INET6 if ":" in self._mcp_host else socket.AF_INET
+        # "::" listens on IPv4 too, as uvicorn's own bind does
+        dualstack = self._mcp_host == "::" and socket.has_dualstack_ipv6()
+        try:
+            sock = socket.create_server((self._mcp_host, self._mcp_port), family=family,
+                                        dualstack_ipv6=dualstack)
+        except OSError as e:
+            raise OSError(e.errno, f"cannot listen on {self._mcp_host}:{self._mcp_port}: "
+                                   f"{_bind_reason(e)}") from e
+        try:
+            serving = asyncio.create_task(server.serve(sockets=[sock]))
+            while not server.started and not serving.done():
+                await asyncio.sleep(0.05)
+            if server.started:
+                self._write_mcp_status("running")
+            await serving
+        finally:
+            sock.close()
 
     # ── main loop ─────────────────────────────────────────────────────────────
 
@@ -374,8 +463,14 @@ class Gateway:
                 self._owner_number = number  # so sends to it are seen as sends to the owner
 
             pairing_reply = reply_to_guest
+            status_reply = None
             if reply_to_guest is not None:
                 pass  # nothing buffered, no pairing code
+            elif trusted and self._is_status(aci, text):
+                # the owner asking the gateway itself: not buffered, not a
+                # turn, not a verdict; built from memory only (under the lock)
+                log.info("Owner asked for status")
+                status_reply = self._status_report()
             elif not trusted:
                 try:
                     code = await asyncio.to_thread(self._pairing.request_code, aci, number)
@@ -407,7 +502,11 @@ class Gateway:
 
         # reply to the account, not the number: numbers can be reassigned
         try:
-            if pairing_reply is not None:
+            if status_reply is not None:
+                ts = await self._signal.send(aci, status_reply)
+                if self._broker is not None:
+                    self._broker.note_own_message(ts)
+            elif pairing_reply is not None:
                 await self._signal.send(aci, pairing_reply)
             else:
                 await self._signal.send_read_receipt(aci, [msg.timestamp])
@@ -415,7 +514,8 @@ class Gateway:
             if pairing_reply == GUEST_DM_MESSAGE:
                 self._guest_dm_replied.pop(aci.lower(), None)  # not sent: may try again
             log.warning("Could not send %s to %s: %s",
-                        "a reply" if pairing_reply is not None else "read receipt", sender, e)
+                        "a reply" if pairing_reply is not None or status_reply is not None
+                        else "read receipt", sender, e)
 
 
     async def _guest_dm_reply(self, aci: str, sender: str) -> str | None:
@@ -653,7 +753,7 @@ class Gateway:
         conv = req.conversation
         sender = self._router.turn_sender(conv) if self._router is not None else None
         if sender is None or not conv.startswith(GROUP_PREFIX):
-            return await self._broker.ask(req)
+            return await self._ask_owner(req, sender)
         gid = conv[len(GROUP_PREFIX):]
         role = await self._group_role(gid, sender, self._agent_numbers.get(sender))
         if role == "guest":
@@ -670,10 +770,23 @@ class Gateway:
                 return ALLOW_UNCACHED  # a repeat of this call is checked again
             # the prompt goes to the owner's own DM: their number, if known, helps
             label = (guest.number + ", " if guest is not None and guest.number else "") + sender[:8]
-            return await self._broker.ask(dataclasses.replace(req, requested_by=f"guest {label}"))
+            return await self._ask_owner(dataclasses.replace(req, requested_by=f"guest {label}"), sender)
         if role is None:  # removed or left mid-turn: the owner decides, knowing that
             return await self._broker.ask(dataclasses.replace(
                 req, requested_by=f"{sender[:8]}, who is no longer heard in this group"))
+        return await self._ask_owner(req, sender)
+
+    async def _ask_owner(self, req, sender: str | None):
+        """Put the request to the owner. A conversation other than the
+        owner's own (a contact's DM, a group whose turn isn't the owner's)
+        is told once per turn that it is waiting for the owner's approval,
+        never what for (G8.6); the router sends that note on its own task,
+        after a trust re-check, so it never holds up the prompt."""
+        conv = req.conversation
+        owner = self._broker._owner
+        if (self._router is not None and owner and sender is not None
+                and conv.lower() != owner and sender.lower() != owner):
+            self._router.waiting(conv)
         return await self._broker.ask(req)
 
     def _in_conversation_dir(self, req) -> bool:
@@ -718,6 +831,117 @@ class Gateway:
             await self._signal.send_group(conversation[len(GROUP_PREFIX):], text)
         else:
             await self._signal.send(conversation, text)
+
+    async def _send_progress_note(self, conversation: str, text: str) -> None:
+        """A progress note goes where the turn's reply goes. In the owner's
+        DM it is the gateway's own message: it doesn't make the owner's
+        unquoted yes/no to a prompt doubtful."""
+        if conversation.startswith(GROUP_PREFIX):
+            await self._signal.send_group(conversation[len(GROUP_PREFIX):], text)
+            return
+        ts = await self._signal.send(conversation, text)
+        if self._broker is not None and self._broker._owner == conversation.lower():
+            self._broker.note_own_message(ts)
+
+    # ── status (G8.6) ────────────────────────────────────────────────────────
+
+    def _is_status(self, aci: str, text: str) -> bool:
+        """The owner's own DM saying exactly `status` (any case, trimmed)."""
+        return bool(self._owner and aci.lower() == self._owner
+                    and text.strip().lower() == STATUS_COMMAND)
+
+    def _status_report(self) -> str:
+        """The gateway's own state, for the owner's DM. Plain text, from
+        memory only. Never message text, tool titles or input, or phone
+        numbers: conversations are named by kind, ACI prefix or flattened
+        group name."""
+        import importlib.metadata
+        try:
+            version = importlib.metadata.version("hollerback")
+        except importlib.metadata.PackageNotFoundError:
+            version = "dev"
+        lines = [f"hollerback {version}, up {_duration(time.monotonic() - self._started_at)}."]
+
+        st = getattr(self._signal, "status", None)
+        if st is None:
+            stream = "not started"
+        elif st.connected is True:
+            stream = "connected"
+            if isinstance(st.last_event_at, (int, float)):
+                stream += f", last event {_duration(time.time() - st.last_event_at)} ago"
+        else:
+            from .channel import _one_line
+            stream = "not connected"
+            if isinstance(st.last_error, str) and st.last_error:
+                stream += f" (last error: {_one_line(st.last_error, 80)})"
+        lines.append(f"Signal stream: {stream}.")
+
+        backend = self._agent_backend
+        if backend is None:
+            lines.append("Agent backend: none.")
+        else:
+            running = getattr(backend, "running", None)
+            state = ("running" if running is True else
+                     "not running (it starts again with the next message)" if running is False
+                     else "started")
+            lines.append(f"Agent backend: {state}.")
+            sandbox = getattr(backend, "sandbox_status", None)
+            if callable(sandbox):
+                try:
+                    sandbox = sandbox()
+                except Exception:
+                    sandbox = "unknown"
+            if isinstance(sandbox, str) and sandbox:
+                from .channel import _one_line
+                lines.append(f"Sandbox: {_one_line(sandbox, 80)}.")
+        lines.append(f"MCP server: {self._mcp_state()}.")
+
+        convs = self._router.status() if self._router is not None else []
+        running = [c for c in convs if c.running_for is not None]
+        lines.append("Running turns: " + (
+            f"{len(running)}: " + "; ".join(f"{self._label(c.conversation)} {_duration(c.running_for)}"
+                                            for c in running) if running else "none") + ".")
+        queued = [c for c in convs if c.queued]
+        lines.append("Queued messages: " + (
+            "; ".join(f"{self._label(c.conversation)} {c.queued}" for c in queued)
+            if queued else "none") + ".")
+        requests = self._broker.open_requests() if self._broker is not None else []
+        if requests:
+            from .channel import _one_line
+            shown = "; ".join(
+                f"{code} ({_one_line(kind, 20) or 'unknown'}, {self._label(conv)}, "
+                f"{_duration(age) if age is not None else 'sending'})"
+                for code, kind, conv, age in requests)
+        else:
+            shown = "none"
+        lines.append(f"Open permission requests: {shown}.")
+        return "\n".join(lines)
+
+    def _mcp_state(self) -> str:
+        if not self._mcp_enabled:
+            return "off"
+        # _run_mcp catches every failure and keeps it in mcp_error (G8.9):
+        # the task then ends normally, so the error is what tells
+        if self.mcp_error:
+            from .channel import _one_line
+            return f"failed ({_one_line(self.mcp_error, 120)})"
+        task, server = self._mcp_task, self._mcp_server
+        if task is not None and task.done():
+            return "stopped"
+        if task is not None and server is not None and getattr(server, "started", False):
+            return f"running on port {self._mcp_port}"
+        return "starting"
+
+    def _label(self, conversation: str) -> str:
+        """A conversation for the status report: never a phone number."""
+        if conversation.startswith(GROUP_PREFIX):
+            from .guest_requests import scrub
+            name = self._group_names.get(conversation[len(GROUP_PREFIX):])
+            shown = scrub(name, 40) if name else ""
+            return f'group "{shown}"' if shown else "an unnamed group"
+        if self._owner and conversation.lower() == self._owner:
+            return "your DM"
+        return f"contact {conversation[:8]}"
 
     async def _send_typing(self, conversation: str, on: bool) -> None:
         """The typing indicator for an agent turn: a DM by the sender's ACI,
@@ -779,6 +1003,17 @@ class Gateway:
         return number if number else f"a contact with a hidden number ({aci[:8]})"
 
 
+def _duration(seconds: float) -> str:
+    s = max(0, int(seconds))
+    if s < 60:
+        return f"{s}s"
+    if s < 3600:
+        return f"{s // 60}m {s % 60}s"
+    if s < 86400:
+        return f"{s // 3600}h {s % 3600 // 60}m"
+    return f"{s // 86400}d {s % 86400 // 3600}h"
+
+
 async def _await_quietly(task: asyncio.Task) -> None:
     """Wait for a task we told to end, ignoring how it ended, but let a
     cancel aimed at the caller through."""
@@ -790,6 +1025,47 @@ async def _await_quietly(task: asyncio.Task) -> None:
             raise
     except Exception as e:
         log.debug("%s ended with %r during shutdown", task.get_name(), e)
+
+
+class _LifespanWatch:
+    """Wraps the MCP ASGI app to keep why its lifespan start failed: uvicorn
+    only logs it and returns from serve() normally."""
+
+    def __init__(self, app):
+        self.app = app
+        self.exc: BaseException | None = None
+        self.message: str | None = None
+
+    def __getattr__(self, name):  # anything else the app offers
+        return getattr(self.app, name)
+
+    async def __call__(self, scope, receive, send):
+        if scope.get("type") != "lifespan":
+            return await self.app(scope, receive, send)
+
+        async def watched(message):
+            if message.get("type") == "lifespan.startup.failed" and self.message is None:
+                self.message = " ".join(str(message.get("message") or "").split())[-200:] or None
+            await send(message)
+        try:
+            return await self.app(scope, receive, watched)
+        except Exception as e:
+            if self.exc is None:
+                self.exc = e
+            raise
+
+
+def _bind_reason(e: OSError) -> str:
+    import errno
+    if e.errno == errno.EADDRINUSE:
+        return "address already in use (another process holds the port)"
+    return e.strerror or str(e)
+
+
+def _short_reason(e: BaseException) -> str:
+    """One line for logs, doctor and status: the exception type and message."""
+    text = " ".join(str(e).split())
+    return f"{type(e).__name__}: {text[:200]}" if text else type(e).__name__
 
 
 def _mcp_server_class():

@@ -19,6 +19,8 @@ import yaml
 
 DEFAULT_CONFIG_PATH = Path.home() / ".config" / "hollerback" / "config.yaml"
 _STATE = Path.home() / ".local" / "state" / "hollerback"
+# G8.9: the running gateway's MCP server state, for `hollerback doctor`
+MCP_STATUS_FILE = _STATE / "mcp-status.json"
 
 DEFAULT_SIGNAL_CLI_HOST = "127.0.0.1"
 DEFAULT_SIGNAL_CLI_PORT = 8080
@@ -251,6 +253,12 @@ class AgentConfig:
     busy: str = "queue"
     # Signal's typing indicator in the conversation while its agent turn runs
     typing: bool = True
+    # progress notes in a long turn (G8.6): the first after progress_after
+    # seconds (0: no notes at all), then one per progress_every seconds (0:
+    # only the first), at most progress_max per turn
+    progress_after: float = 60.0
+    progress_every: float = 300.0
+    progress_max: int = 3
     # acp-stdio: the agent command (argv list), its working directory, and the
     # environment variable names passed through to it (PATH and HOME always are)
     command: list[str] = field(default_factory=list)
@@ -450,6 +458,16 @@ def _agent(ag: dict) -> AgentConfig:
     typing = ag.get("typing", True)
     if not isinstance(typing, bool):
         raise ValueError(f"agent.typing must be true or false, got {typing!r}")
+    progress = {}
+    for key, default in (("progress_after", 60), ("progress_every", 300)):
+        v = ag.get(key, default)
+        if isinstance(v, bool) or not isinstance(v, (int, float)) or not (v == 0 or 10 <= v <= 86400):
+            raise ValueError(f"agent.{key} must be 0 (off) or 10-86400 seconds, got {v!r}")
+        progress[key] = float(v)
+    most = ag.get("progress_max", 3)
+    if isinstance(most, bool) or not isinstance(most, int) or not 1 <= most <= 100:
+        raise ValueError(f"agent.progress_max must be a whole number 1-100, got {most!r}")
+    progress["progress_max"] = most
     command = ag.get("command") or []
     if isinstance(command, str):
         import shlex
@@ -513,7 +531,7 @@ def _agent(ag: dict) -> AgentConfig:
     sessions_file = ag.get("sessions_file")
     if sessions_file is not None and not isinstance(sessions_file, str):
         raise ValueError(f"agent.sessions_file must be a path, got {sessions_file!r}")
-    return AgentConfig(backend=backend, busy=busy, typing=typing, command=command, cwd=cwd, inherit_env=inherit,
+    return AgentConfig(backend=backend, busy=busy, typing=typing, **progress, command=command, cwd=cwd, inherit_env=inherit,
                        permission_mode=mode, owner_permission_mode=owner_mode,
                        unprompted_others=unprompted, permission_timeout=float(timeout),
                        shared_cwd=Path(os.path.expanduser(shared_cwd)) if shared_cwd
@@ -600,6 +618,9 @@ def save_config(config: Config, path: Path = DEFAULT_CONFIG_PATH) -> None:
             "backend": config.agent.backend,
             "busy": config.agent.busy,
             "typing": config.agent.typing,
+            "progress_after": config.agent.progress_after,
+            "progress_every": config.agent.progress_every,
+            "progress_max": config.agent.progress_max,
             "command": config.agent.command,
             "cwd": config.agent.cwd,
             "inherit_env": config.agent.inherit_env,

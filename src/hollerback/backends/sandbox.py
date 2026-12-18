@@ -904,6 +904,20 @@ class SandboxedBackend:
         return self._unavailable
 
     @property
+    def running(self) -> bool | None:
+        """The owner's agent is connected now (for the owner's `status`)."""
+        return getattr(self._owner_backend, "running", None)
+
+    def sandbox_status(self) -> str:
+        """One line for the owner's `status` reply (G8.6)."""
+        if self._unavailable is not None:
+            return f"bubblewrap, unavailable: {self._unavailable}"
+        if self._shared is None:
+            return "bubblewrap, not started"
+        running = getattr(self._shared, "running", None)
+        return "bubblewrap, on" if running is not False else "bubblewrap, on (agent restarts with the next message)"
+
+    @property
     def shared_cwd(self):
         return getattr(self._owner_backend, "shared_cwd", None)
 

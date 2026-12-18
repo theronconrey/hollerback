@@ -1233,3 +1233,24 @@ async def test_sandbox_unavailable_when_memory_path_is_a_symlink(env, monkeypatc
         assert await turn(b, OWNER, "hi") == "echo: hi"
     finally:
         await b.close()
+
+
+class _Running:
+    def __init__(self, running):
+        self.running = running
+
+
+def test_sandbox_status_line_for_the_owners_status_reply():
+    # G8.6 x G8.7: the owner's `status` reads `running` and `sandbox_status()`
+    # through the SandboxedBackend wrapper
+    unavailable = SandboxedBackend(_Running(True), unavailable="bubblewrap is not installed")
+    assert unavailable.running is True
+    assert unavailable.sandbox_status() == "bubblewrap, unavailable: bubblewrap is not installed"
+
+    box = SandboxedBackend(_Running(False), make_shared=lambda *a: None)
+    assert box.running is False
+    assert box.sandbox_status() == "bubblewrap, not started"
+    box._shared = _Running(True)
+    assert box.sandbox_status() == "bubblewrap, on"
+    box._shared = _Running(False)
+    assert box.sandbox_status() == "bubblewrap, on (agent restarts with the next message)"
