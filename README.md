@@ -579,6 +579,8 @@ When Claude Code asks permission for a tool, the channel sends the request to th
 
 Requests reach your phone only when Claude Code would ask you. A permission mode that approves a tool without asking, such as `auto`, sends nothing; `--permission-mode manual` in the command above makes it ask.
 
+**Typing indicator.** Once the channel has handed a message to Claude Code, the conversation shows Signal's "typing..." until the reply is sent, or for 2 minutes if none is: the channel can't see whether Claude is still working, so on a long task the indicator ends before the reply arrives. A newer message starts the 2 minutes again. Permission answers and messages replayed after a reconnect don't show it. Set `agent.typing: false` to turn it off. With an agent backend set, only the backend's own indicator is used.
+
 ### Multi-agent access ("party line")
 
 Multiple agents can share one Signal number. Each entry under `mcp.agents` in `config.yaml` gets its own named Bearer key:
@@ -646,7 +648,7 @@ agent:
   # shared_cwd: ~/.local/state/hollerback/agent-shared   # everyone else's (the default)
   # owner_permission_mode: auto   # your own DM runs tools unasked; others still ask
   inherit_env: []             # extra environment variables to pass, e.g. [ANTHROPIC_API_KEY]
-  # typing: false             # no "typing..." indicator while the agent works (default: true)
+  # typing: false             # no "typing..." indicator while the agent or the channel works (default: true)
   # progress_after: 60        # first "Still working on it." after this many seconds (0: no notes)
   # progress_every: 300       # another after each further this many seconds (0: only the first)
   # progress_max: 3           # at most this many per turn

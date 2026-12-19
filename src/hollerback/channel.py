@@ -38,6 +38,8 @@ log = logging.getLogger(__name__)
 
 CHANNEL_PROTOCOL = "2025-06-18"
 REPLY_TIMEOUT = 30.0  # above the gateway's signal-cli RPC timeout
+TYPING_POST_TIMEOUT = 5.0
+CHANNEL_MESSAGE = "notifications/claude/channel"
 PERMISSION_REQUEST = "notifications/claude/channel/permission_request"
 PERMISSION_TTL = 600.0  # seconds an unanswered prompt can still be answered
 PERMISSION_MAX_PENDING = 100
@@ -207,6 +209,8 @@ class Channel:
         self._stopped = False
         self._stop_event = asyncio.Event()
         self._conn: asyncio.Task | None = None
+        self._live = False  # past this connection's replay (the gateway's `live` event)
+        self._typing_posts: set[asyncio.Task] = set()
 
     # ── MCP (stdio) side ────────────────────────────────────────────────────
 
@@ -367,6 +371,8 @@ class Channel:
             log.info("gateway restarted or id unknown: replaying what it has buffered")
         elif event == "overflow":
             log.warning("fell behind the gateway stream; reconnecting to replay")
+        elif event == "live":
+            self._live = True
         if event != "message":
             return None
         try:
@@ -446,7 +452,31 @@ class Channel:
             except asyncio.TimeoutError:
                 pass
 
+    def _show_typing(self, note: dict, event_id: str | None) -> None:
+        """Ask the gateway to show the typing indicator for a message just
+        handed to Claude Code. In the background: it never holds up messages.
+        Not for a permission answer or a replayed message. A gateway without
+        /typing never sends `live`, so it is never asked."""
+        if not self._live or event_id is None or note.get("method") != CHANNEL_MESSAGE:
+            return
+        task = asyncio.create_task(self._post_typing(note["params"]["meta"]["chat_id"], event_id))
+        self._typing_posts.add(task)
+        task.add_done_callback(self._typing_posts.discard)
+
+    async def _post_typing(self, chat_id: str, event_id: str) -> None:
+        body = ({"group_id": chat_id[len(GROUP_CHAT):]} if chat_id.startswith(GROUP_CHAT)
+                else {"phone_number": chat_id})
+        url = self._events_url.rsplit("/events", 1)[0] + "/typing"
+        try:
+            async with httpx.AsyncClient(timeout=TYPING_POST_TIMEOUT) as client:
+                r = await client.post(url, json={"id": event_id, **body},
+                                      headers={"Authorization": f"Bearer {self._key}"})
+            log.debug("typing indicator: gateway answered HTTP %d", r.status_code)
+        except Exception as e:
+            log.debug("typing indicator: %s", type(e).__name__)
+
     async def _follow_once(self) -> None:
+        self._live = False
         headers = {"Authorization": f"Bearer {self._key}", "Accept": "text/event-stream"}
         if self.last_event_id:
             headers["Last-Event-ID"] = self.last_event_id
@@ -461,6 +491,7 @@ class Channel:
                             note = await asyncio.to_thread(self.on_event, event, "\n".join(data), event_id)
                             if note is not None:
                                 self._write(note)
+                                self._show_typing(note, event_id)
                         event, data, event_id = None, [], None
                     elif line.startswith(":"):
                         continue

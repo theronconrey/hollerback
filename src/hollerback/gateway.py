@@ -28,6 +28,7 @@ from .pairing import (
 from .backends import ALLOW_UNCACHED
 from .agent_router import PROGRESS_AFTER, PROGRESS_EVERY, PROGRESS_MAX, AgentRouter
 from .backends import AgentBackend
+from .channel_typing import GROUP_PREFIX, ChannelTyping
 from .signal_client import IncomingMessage, SignalClient
 from .guests import UNASKED_KINDS
 from .trust import TrustPolicy
@@ -42,7 +43,6 @@ _STATE = Path.home() / ".local" / "state" / "hollerback"  # same default as conf
 DEFAULT_PAIRING_PATH = _STATE / "pairing.json"
 
 
-GROUP_PREFIX = "group:"  # agent conversation id of a Signal group: "group:<group id>"
 
 GUEST_DM_MESSAGE = "I only talk with you in the groups we share. Mention me there."
 GUEST_DM_REPLY_INTERVAL = 600.0  # seconds between two such replies to one guest
@@ -161,6 +161,9 @@ class Gateway:
                                    progress_after=progress_after, progress_every=progress_every,
                                    progress_max=progress_max, send_note=self._send_progress_note) \
             if agent_backend is not None else None
+        # the Claude Code channel's indicator; a backend shows its own
+        self._channel_typing = ChannelTyping(self._send_typing) \
+            if agent_typing and agent_backend is None else None
         self._agent_numbers: dict[str, str | None] = {}  # aci -> number, for the trust re-check
         self._group_names: dict[str, str | None] = {}  # group id -> last seen name, for prompts
         # the agent's tool-use requests go to the owner on Signal
@@ -290,6 +293,9 @@ class Gateway:
                 self._mcp_task.cancel()  # still starting up
             await _await_quietly(self._mcp_task)
 
+        if self._channel_typing is not None:
+            await self._channel_typing.close()
+
         if self._home_conversation and self._signal:
             try:
                 await self._signal.send(self._home_conversation, "hollerback stopping.")
@@ -370,6 +376,7 @@ class Gateway:
             style_prompt=self._mcp_style_prompt,
             groups=self._groups,
             guest_access=self._guest_access(),
+            channel_typing=self._channel_typing,
         )
         config = uvicorn.Config(
             self._watch_lifespan(mcp.streamable_http_app()),
