@@ -336,6 +336,9 @@ class Gateway:
         # identity is the ACI; the number is for display and allowlist matching
         aci, number, sender = msg.sender_aci, msg.sender_number, msg.sender
         text = msg.text.strip()
+        # before any await (arrival order) and any trust decision: a message
+        # that goes unheard can still show that a number changed hands
+        self._trust.observe(aci, number, dm=msg.group_id is None)
 
         # A group message is never a DM from its sender: it never gets a
         # pairing code, and is only heard under the group rules.

@@ -82,7 +82,7 @@ _ID_SHAPE = re.compile(r"[0-9a-f]{1,32}-[0-9]{1,18}")
 
 class Contact(TypedDict):
     phone_number: str | None  # None if the person hides their number
-    aci: str | None           # Signal account ID; None for config-only entries
+    aci: str | None           # Signal account ID; None for a config entry until it sends a DM
     source: str  # "config" (access.allowed_users), "pairing", or "inbound" (open policy)
 
 
@@ -201,18 +201,6 @@ def build_mcp_server(
             return _AMBIGUOUS  # the caller must use the aci
         return (paired or matches or [None])[0]
 
-    async def _config_contact(aci: str) -> dict | None:
-        """The access.allowed_users contact behind an ACI. Config names only
-        numbers, while the channel answers by ACI, so connect them through the
-        number the account showed on its latest DM, if it is still trusted."""
-        number = await message_buffer.current_number(aci)
-        if number is None or number == signal_account or number not in trust.allowed_users:
-            return None
-        # in a thread: the pairing store takes a blocking file lock
-        if not await asyncio.to_thread(trust.is_trusted, aci, number):
-            return None
-        return {"number": number, "aci": aci, "source": "config"}
-
     @mcp.tool()
     async def get_signal_identity() -> Identity:
         """
@@ -245,7 +233,8 @@ def build_mcp_server(
         These are the only valid recipients for send_signal_message. Call this
         first to discover phone numbers — do not guess or infer them from other
         sources. Each contact has phone_number (None if hidden) and aci (the
-        Signal account ID; None for owner-listed numbers that have not paired).
+        Signal account ID; None for owner-listed numbers that have not sent a
+        direct message since the gateway started).
         source is "config" (listed by the gateway owner), "pairing"
         (approved via a pairing code) or, only under the open policy,
         "inbound" (messaged the gateway in the last 24 hours). The gateway owner
@@ -467,8 +456,6 @@ def build_mcp_server(
                     "or from the message you are replying to."
                 ),
             }
-        if contact is None:
-            contact = await _config_contact(phone_number)
         if contact is None:
             log.info("MCP send_signal_message refused: %s is not a trusted contact", phone_number)
             return {

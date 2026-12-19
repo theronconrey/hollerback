@@ -2037,7 +2037,7 @@ paths = ["src/hollerback", "tests"]
 id = "G8.10"
 milestone = "M8"
 title = "Replies by ACI reach contacts trusted by number in the config"
-outcome = "Found live on 2026-12-19: the channel answers by ACI (its chat_id), but a contact from access.allowed_users has only a number, so POST /send refused every channel reply and permission prompt to them. An ACI that isn't a listed contact is now matched to a listed number through the number the account showed on its latest DM, and the send goes to the ACI after TrustPolicy.is_trusted passes again. Nobody else becomes reachable: an ACI with no buffered DM, a hidden or changed number, a number another account has shown since, a group-only sender, a number removed from config and the gateway's own number are still refused, and under dm_policy open unlisted senders keep the 24 h window. In memory only: after a restart the contact has to message again."
+outcome = "Found live on 2026-12-19: the channel answers by ACI (its chat_id), but a contact from access.allowed_users has only a number, so POST /send refused every channel reply and permission prompt to them. TrustPolicy now records which account holds each listed number, from every incoming message before any trust decision; only a DM makes the link, and contacts (list_signal_contacts, sends) carry that ACI. Nobody else becomes reachable: an ACI that has sent no DM since start, a hidden or changed number, a number another account has shown since, a group-only sender, a number removed from config and the gateway's own number are still refused, and under dm_policy open unlisted senders keep the 24 h window. In memory only: after a restart the contact has to message again."
 depends = ["G8.4"]
 paths = ["src/hollerback", "tests"]
 
