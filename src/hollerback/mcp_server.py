@@ -201,6 +201,18 @@ def build_mcp_server(
             return _AMBIGUOUS  # the caller must use the aci
         return (paired or matches or [None])[0]
 
+    async def _config_contact(aci: str) -> dict | None:
+        """The access.allowed_users contact behind an ACI. Config names only
+        numbers, while the channel answers by ACI, so connect them through the
+        number the account showed on its latest DM, if it is still trusted."""
+        number = await message_buffer.current_number(aci)
+        if number is None or number == signal_account or number not in trust.allowed_users:
+            return None
+        # in a thread: the pairing store takes a blocking file lock
+        if not await asyncio.to_thread(trust.is_trusted, aci, number):
+            return None
+        return {"number": number, "aci": aci, "source": "config"}
+
     @mcp.tool()
     async def get_signal_identity() -> Identity:
         """
@@ -455,6 +467,8 @@ def build_mcp_server(
                     "or from the message you are replying to."
                 ),
             }
+        if contact is None:
+            contact = await _config_contact(phone_number)
         if contact is None:
             log.info("MCP send_signal_message refused: %s is not a trusted contact", phone_number)
             return {

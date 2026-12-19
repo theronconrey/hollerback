@@ -114,6 +114,20 @@ class MessageBuffer:
                 key=lambda p: (p[1] or "", p[0]),
             )
 
+    async def current_number(self, aci: str) -> str | None:
+        """The number `aci` showed on its latest DM, or None if it has no
+        buffered DM, hid its number, or another account has shown that number
+        since (the number changed hands)."""
+        async with self._lock:
+            number = self._numbers.get(aci)
+            if number is None or not self._store.get(aci):
+                return None
+            seq = self._store[aci][-1]["seq"]
+            if any(n == number and a != aci and self._store[a][-1]["seq"] > seq
+                   for a, n in self._numbers.items()):
+                return None
+            return number
+
     async def count(self) -> int:
         async with self._lock:
             return len(self._all())
