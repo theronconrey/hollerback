@@ -84,6 +84,12 @@ class Rig:
         ch = Channel(trust=self.gw._trust, events_url=self.base + "/events", key=KEY,
                      write=self.out.append, retry_delay=0.01, groups=self.groups, owner_aci=owner)
         ch.last_event_id = last_event_id
+        ch.connections, follow = 0, ch._follow_once
+
+        async def counted():
+            ch.connections += 1
+            await follow()
+        ch._follow_once = counted
         self.channels.append((ch, asyncio.create_task(ch.run_events())))
         await until(lambda: ch._live)
         return ch
@@ -136,6 +142,9 @@ async def test_channel_typing_start_not_for_a_permission_answer(tmp_path):
         await rig.settled(ch)
         assert rig.out[0]["method"].endswith("/permission")
         assert rig.calls == []
+        await rig.receive(text="next")  # the same connection carried on
+        await until(lambda: rig.calls)
+        assert ch.connections == 1
 
 
 async def test_channel_typing_start_not_for_an_untrusted_sender(tmp_path):
@@ -211,6 +220,24 @@ async def test_channel_typing_stop_by_a_reply_to_the_number(tmp_path):
         await until(lambda: rig.calls)
         assert await rig.reply(ch, NUMBER) is False
         await until(lambda: rig.typing() == ["on", "off"])
+
+
+async def test_channel_typing_stop_not_by_a_permission_prompt(tmp_path):
+    async with Rig(tmp_path, interval=0.03) as rig:
+        ch = await rig.connect(owner=ACI)
+        await rig.receive()
+        await until(lambda: rig.calls)
+        await ch.handle_async({
+            "jsonrpc": "2.0", "method": "notifications/claude/channel/permission_request",
+            "params": {"request_id": "abcde", "tool_name": "Bash", "description": "Run it",
+                       "input_preview": "{}"}})
+        assert ("send", ACI) in rig.calls
+        await rig.receive(text="yes abcde")
+        n = len(rig.calls)
+        await until(lambda: len(rig.calls) > n + 2)  # still refreshed while Claude works
+        assert "off" not in rig.typing()
+        assert await rig.reply(ch, ACI) is False
+        await until(lambda: "off" in rig.typing())
 
 
 async def test_channel_typing_stop_at_the_limit(tmp_path):

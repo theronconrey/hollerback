@@ -312,7 +312,8 @@ class Channel:
         url = self._events_url.rsplit("/events", 1)[0] + "/send"
         try:
             async with httpx.AsyncClient(timeout=REPLY_TIMEOUT) as client:
-                r = await client.post(url, json={"phone_number": target, "message": text},
+                r = await client.post(url, json={"phone_number": target, "message": text,
+                                                 "reply": False},  # keeps the typing indicator
                                       headers={"Authorization": f"Bearer {self._key}"})
             result = r.json() if r.status_code == 200 else None
         except (httpx.HTTPError, ValueError) as e:

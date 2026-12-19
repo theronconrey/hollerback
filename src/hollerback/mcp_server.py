@@ -426,11 +426,12 @@ def build_mcp_server(
         return await _deliver(lambda: signal_client.send_group(group_id, message),
                               f"group {group_id[:8]}…", message, GROUP_PREFIX + group_id)
 
-    async def _deliver(send, label: str, message: str, conversation: str) -> SendResult:
+    async def _deliver(send, label: str, message: str, conversation: str,
+                       reply: bool = True) -> SendResult:
         newest = message_buffer.last_seq  # a message arriving during the send isn't answered by it
         try:
             await send()
-            if channel_typing is not None:
+            if channel_typing is not None and reply:
                 channel_typing.replied(conversation, newest)
             log.info("MCP → Signal %s: %r", label, message[:80])
             return {"success": True, "error": None}
@@ -445,7 +446,7 @@ def build_mcp_server(
             log.error("MCP send failed: %s", e)
             return {"success": False, "error": str(e) or type(e).__name__}
 
-    async def _send(phone_number: str, message: str) -> SendResult:
+    async def _send(phone_number: str, message: str, reply: bool = True) -> SendResult:
         """The one send path: MCP send_signal_message and POST /send (the
         channel's reply tool) both use it, so trust, recipient resolution and
         the plain-text contract can't drift apart."""
@@ -478,7 +479,7 @@ def build_mcp_server(
         # send to the account when known: a number may since belong to someone else
         target = contact["aci"] or contact["number"]
         return await _deliver(lambda: signal_client.send(target, message),
-                              contact["number"] or target, message, target.lower())
+                              contact["number"] or target, message, target.lower(), reply)
 
     from mcp.server.transport_security import TransportSecurityMiddleware
     _transport_security = TransportSecurityMiddleware(mcp.settings.transport_security)
@@ -500,7 +501,9 @@ def build_mcp_server(
     async def send_route(request):
         """POST {"phone_number": <number or aci>, "message": str} or
         {"group_id": str, "message": str} -> SendResult. Same rules as
-        send_signal_message / send_group_message; used by the channel's reply tool."""
+        send_signal_message / send_group_message; used by the channel's reply tool.
+        "reply": false (the channel's permission prompts) leaves the typing
+        indicator running."""
         from starlette.responses import JSONResponse
         refused = await _refuse(request)
         if refused is not None:
@@ -517,7 +520,9 @@ def build_mcp_server(
             return JSONResponse({"success": False, "error": (
                 "need string message and exactly one of phone_number or group_id")},
                 status_code=400)
-        return JSONResponse(await _send(body["phone_number"], body["message"]))
+        # a permission prompt isn't the answer Claude is still working on
+        return JSONResponse(await _send(body["phone_number"], body["message"],
+                                        reply=body.get("reply") is not False))
 
     async def _typing_allowed(recipient: str | None, group_id: str | None) -> str | None:
         """The conversation to show the indicator in, or None where /send
