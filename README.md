@@ -620,7 +620,7 @@ Enough for a personal "three agents on my desktop share my Signal number" setup.
 
 **Contact gating:** agents can only message contacts trusted under the current `access.dm_policy`: numbers in `access.allowed_users`, plus pairing approvals under `pairing`, plus anyone who messaged in the last 24 hours under `open`. The agent cannot cold-call arbitrary numbers, and approvals or revokes apply immediately. Write `allowed_users` entries in E.164 form (`"+15551234567"`).
 
-**Sent to the account, not the number:** when a contact's `aci` is known, `send_signal_message` sends to the ACI, so a reassigned number can't redirect the message. `allowed_users` entries that haven't paired have no `aci` and are sent to by number. If one number matches more than one paired account, the send is refused; retry with the `aci`.
+**Sent to the account, not the number:** when a contact's `aci` is known, `send_signal_message` sends to the ACI, so a reassigned number can't redirect the message. An `allowed_users` entry that hasn't paired gets its `aci` from the latest direct message sent from that number; until then, and again after each gateway restart, it has no `aci`, is sent to by number, and can't be reached through the Claude Code channel (which replies by `aci`). The `aci` is dropped as soon as that account writes with another or a hidden number, or another account writes from the listed one. If one number matches more than one paired account, the send is refused; retry with the `aci`.
 
 **Buffer:** `get_messages` reads from an in-memory ring (500 messages per sender, up to 1000 senders; group messages have their own ring per group). Resets on gateway restart; not persisted.
 

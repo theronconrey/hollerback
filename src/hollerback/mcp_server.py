@@ -82,7 +82,7 @@ _ID_SHAPE = re.compile(r"[0-9a-f]{1,32}-[0-9]{1,18}")
 
 class Contact(TypedDict):
     phone_number: str | None  # None if the person hides their number
-    aci: str | None           # Signal account ID; None for config-only entries
+    aci: str | None           # Signal account ID; None for a config entry until it sends a DM
     source: str  # "config" (access.allowed_users), "pairing", or "inbound" (open policy)
 
 
@@ -234,7 +234,8 @@ def build_mcp_server(
         These are the only valid recipients for send_signal_message. Call this
         first to discover phone numbers — do not guess or infer them from other
         sources. Each contact has phone_number (None if hidden) and aci (the
-        Signal account ID; None for owner-listed numbers that have not paired).
+        Signal account ID; None for owner-listed numbers that have not sent a
+        direct message since the gateway started).
         source is "config" (listed by the gateway owner), "pairing"
         (approved via a pairing code) or, only under the open policy,
         "inbound" (messaged the gateway in the last 24 hours). The gateway owner

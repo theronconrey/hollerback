@@ -35,6 +35,9 @@ class TrustPolicy:
             raise ValueError("dm_policy 'pairing' needs a PairingStore")
         self.policy = policy
         self._allowed = frozenset(allowed_users or [])
+        # listed number -> the account holding it, learned by observe(). Never
+        # larger than the allowlist. In memory: relearned after a restart.
+        self._holders: dict[str, str] = {}
         # Only the pairing policy consults (or exposes) the pairing store, so a
         # stale pairing.json can never widen an allowlist.
         self.pairing = pairing if policy == "pairing" else None
@@ -44,12 +47,26 @@ class TrustPolicy:
                 log.info("Removed %d pairing approval(s) duplicated in access.allowed_users "
                          "(trusted via config instead): %s", len(removed), ", ".join(removed))
 
+    def observe(self, aci: str, number: str | None, dm: bool) -> None:
+        """Record what an incoming message shows about who holds a listed
+        number. Call it for every message, in arrival order and before any
+        trust decision: an untrusted or group message can show that an account
+        changed or hid its number, or that the number has a new holder, and
+        either ends the link. Only a DM makes one."""
+        aci = aci.lower()
+        for n, holder in list(self._holders.items()):
+            if (holder == aci) != (n == number):
+                del self._holders[n]
+        if dm and number in self._allowed:
+            self._holders[number] = aci
+
     def contacts(self) -> list[dict]:
         """Trusted people an agent may message: dicts with number, aci and
-        source ("config" or "pairing"). Config entries are numbers only; a
-        pairing entry has its ACI (None for a 0.1.x approval not yet rekeyed).
+        source ("config" or "pairing"). A config entry has the ACI last seen
+        holding its number (see observe), None until it sends a DM; a pairing
+        entry has its ACI (None for a 0.1.x approval not yet rekeyed).
         Under open, callers add senders who have written in."""
-        out = [{"number": n, "aci": None, "source": "config"} for n in sorted(self._allowed)]
+        out = [{"number": n, "aci": self._holders.get(n), "source": "config"} for n in sorted(self._allowed)]
         if self.pairing is not None:
             for aci, number in self.pairing.list_approved():
                 if aci is None and (number in self._allowed or not is_e164(number)):
