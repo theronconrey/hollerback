@@ -113,3 +113,38 @@ gateway's own state.
    the shared agent under `podman run -i` / `docker run -i`) for macOS,
    Windows and hosts where bubblewrap is blocked; an official container image
    for the whole gateway.
+8. **No private networks, nor the host's other addresses** (G8.13, owner,
+   2026-12-21; replaces "and the LAN work" in 5). pasta copies the address
+   of the host's default interface into the namespace, which hides that one,
+   but passes on connections to any other the host has: on a machine with
+   Docker, services on 0.0.0.0 were reachable through 172.17.0.1, even with
+   the bridge down. (The self-test caught it, so the sandbox stayed off.)
+   `backends/sandbox_net.py`, run between pasta and bwrap, loads an nftables
+   output filter in the namespace that refuses private and other non-public
+   ranges and the host's own IPv4 addresses (from /proc/net/fib_trie at each
+   start), except port 53 of pasta's DNS forwarder, and execs bwrap, which
+   drops the capabilities needed to change it. TCP gets a reset, so nothing
+   waits for a timeout. If it can't be loaded, bwrap never starts and the
+   self-test fails closed. Rejected: unreachable routes (tested: a socket
+   bound to the interface with SO_BINDTODEVICE, which needs no privilege,
+   goes past them; UDP arrived at the host and TCP connected); the `nft`
+   program or Docker networks (another dependency on every install; the
+   netlink messages are about 100 lines of standard library Python). Left:
+   a public IPv4 address the host gains while the gateway runs is not in the
+   filter until the next start.
+   Review round 1 (2026-12-21): F1, one ack per rule overflowed the receive
+   buffer at about 250 host addresses (fail closed): only the last message
+   asks for an ack, the buffers are sized to the batch, and host addresses
+   inside BLOCKED are dropped and the rest merged. F2, local prefixes
+   (`ip route add local .../24`) are read too. F3, the documentation ranges
+   and Azure's WireServer are blocked, and the README no longer says every
+   LAN is out of reach: a public-addressed LAN, hairpin NAT and 1:1 NAT
+   still reach. F4, vsock isn't per network namespace: documented; a
+   seccomp filter in bwrap is a later option.
+   Round 2: F5, local prefixes are taken only from the Local and Main
+   tables and none shorter than /8 (a transparent proxy's policy table holds
+   a local 0.0.0.0/0 for marked packets, which refused the whole internet
+   while the self-test, which only checks DNS, still passed); single
+   addresses still come from every table.
+   Round 3: approved; F6 (nit), the README now says which local prefixes
+   are read, and the too-wide warning is logged once per prefix.
