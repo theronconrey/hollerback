@@ -146,3 +146,5 @@ gateway's own state.
    a local 0.0.0.0/0 for marked packets, which refused the whole internet
    while the self-test, which only checks DNS, still passed); single
    addresses still come from every table.
+   Round 3: approved; F6 (nit), the README now says which local prefixes
+   are read, and the too-wide warning is logged once per prefix.

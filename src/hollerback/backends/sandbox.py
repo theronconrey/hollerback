@@ -171,6 +171,7 @@ def _is_ipv4(addr: str) -> bool:
 
 
 MIN_LOCAL_PREFIX = 8
+_WIDE_WARNED: set[str] = set()
 
 
 def host_ipv4_addresses(trie: str = "/proc/net/fib_trie") -> list[str]:
@@ -198,7 +199,9 @@ def host_ipv4_addresses(trie: str = "/proc/net/fib_trie") -> list[str]:
                 elif table not in ("Local", "Main"):
                     continue
                 elif int(fields[0][1:]) < MIN_LOCAL_PREFIX:
-                    log.warning("Not keeping the sandbox from local prefix %s%s: too wide", last, fields[0])
+                    if f"{last}{fields[0]}" not in _WIDE_WARNED:  # once, not at every launch
+                        _WIDE_WARNED.add(f"{last}{fields[0]}")
+                        log.warning("Not keeping the sandbox from local prefix %s%s: too wide", last, fields[0])
                 else:
                     found.append(f"{last}{fields[0]}")
     return list(dict.fromkeys(found))

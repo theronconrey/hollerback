@@ -179,6 +179,9 @@ def test_sandbox_net_policy_tables_give_addresses_not_prefixes(tmp_path, caplog)
                     "Main:\n     |-- 0.0.0.0\n        /0 universe UNICAST\n")
     assert sbx.host_ipv4_addresses(str(trie)) == ["45.0.0.9", "46.0.0.5"]
     assert "46.0.0.0/4" in caplog.text
+    caplog.clear()
+    sbx.host_ipv4_addresses(str(trie))  # the self-test, the lifeline test and the agent each read it
+    assert "46.0.0.0/4" not in caplog.text
 
 
 def test_sandbox_net_rules_skip_what_is_blocked_anyway():
