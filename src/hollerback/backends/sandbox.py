@@ -59,8 +59,12 @@ INSTALL_HINT = ("install bubblewrap: sudo dnf install bubblewrap (Fedora), sudo 
 PASTA_HINT = ("install pasta (package passt): sudo dnf install passt (Fedora), sudo apt install passt "
               "(Debian, Ubuntu), sudo pacman -S passt (Arch)")
 # inside the sandbox's network namespace, DNS queries to this address are
-# forwarded by pasta to the host's nameserver; nothing else of the host is reachable
+# forwarded by pasta to the host's nameserver; nothing else of the host is
+# reachable (NET_FILTER)
 SANDBOX_DNS = "169.254.1.53"
+# run between pasta and bwrap: drops what the sandbox sends to the host's own
+# addresses and to private networks (G8.13), then execs what follows the "--"
+NET_FILTER = (sys.executable, "-I", "-S", str(Path(__file__).with_name("sandbox_net.py")))
 RESOLV_FILE = "sandbox-resolv.conf"  # written next to agent.sandbox_home at every start
 
 # read-only system directories, and top-level entries that are links into /usr
@@ -166,6 +170,20 @@ def _is_ipv4(addr: str) -> bool:
         return False
 
 
+def host_ipv4_addresses(trie: str = "/proc/net/fib_trie") -> list[str]:
+    """The host's own IPv4 addresses on any interface, up or down, but
+    loopback. From the kernel's routing table, so no ip program is needed."""
+    found, last = [], ""
+    with open(trie) as f:
+        for line in f:
+            fields = line.split()
+            if len(fields) == 2 and fields[0] == "|--":
+                last = fields[1]
+            elif fields == ["/32", "host", "LOCAL"] and not last.startswith("127."):
+                found.append(last)
+    return list(dict.fromkeys(found))
+
+
 def host_addresses() -> list[str]:
     """The host's own addresses but loopback (link-local IPv6 ones with their
     interface): the self-test checks none is reachable from inside."""
@@ -183,20 +201,7 @@ def host_addresses() -> list[str]:
                     addrs.append(f"{ip}%{name}" if ip.is_link_local else str(ip))
     except (OSError, ValueError):
         pass
-    ip_cmd = shutil.which("ip")
-    if ip_cmd:
-        try:
-            out = subprocess.run([ip_cmd, "-4", "-o", "addr", "show"], capture_output=True, text=True,
-                                 timeout=10).stdout
-            for line in out.splitlines():
-                parts = line.split()
-                if "inet" in parts:
-                    a = parts[parts.index("inet") + 1].split("/")[0]
-                    if not a.startswith("127."):
-                        addrs.append(a)
-        except (OSError, subprocess.TimeoutExpired):
-            pass
-    return addrs
+    return addrs + host_ipv4_addresses()
 
 
 def host_gateway(route: str = "/proc/net/route") -> str | None:
@@ -518,15 +523,26 @@ class Bwrap:
         # which holds no death signal, and bwrap dies with that one. Should
         # pasta die alone, the inner unshare above exits with it, and the
         # PID namespace takes bwrap and the agent along.
+        # pasta itself would still pass on connections to any other address
+        # the host has (Docker's bridges, a VPN) and to the LAN: NET_FILTER
+        # refuses them in the namespace, before bwrap drops the capabilities
+        # needed to change that. The host's addresses are read at each start,
+        # for public ones outside the ranges it always blocks.
+        try:
+            host = host_ipv4_addresses()
+        except OSError as e:
+            raise SandboxError(f"the host's own addresses can't be read ({e}), so the sandbox can't be "
+                               f"kept from them") from e
         return life + [
                 self.pasta, "--config-net", "--quiet", "--ipv4-only",
                 "-t", "none", "-u", "none", "-T", "none", "-U", "none",
                 "--map-host-loopback", "none", "--no-map-gw",
                 "--dns-forward", SANDBOX_DNS, "--dns-host", self.dns_host, "--",
-                self.unshare, "--fork", "--"]
+                self.unshare, "--fork", "--",
+                *NET_FILTER, SANDBOX_DNS, *host, "--"]
 
     def argv(self, inner: list[str]) -> list[str]:
-        """The command line around inner: pasta (the network), then bwrap.
+        """The command line around inner: pasta (the network), its filter, bwrap.
         /tmp is a fresh tmpfs, mounted before the binds so a bind below /tmp
         (tests) stays visible."""
         # --cap-drop ALL (review F7): under pasta the child is uid 0 in pasta's

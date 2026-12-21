@@ -174,8 +174,8 @@ interactive sessions only. Decisions: `docs/roadmap/decisions/channel-spike.md`.
   `--cap-drop ALL` and `--remount-ro /` (review F7, F6), inside
   `setpriv --pdeathsig KILL -- unshare --user --map-current-user --pid --mount-proc --fork
   --kill-child -- unshare --fork -- pasta --config-net --ipv4-only -t none -u none -T none -U none
-  --map-host-loopback none --no-map-gw --dns-forward 169.254.1.53 --dns-host <ns> -- unshare --fork --`
-  (review F1: no host loopback, e.g. signal-cli's 8080; never pasta's defaults),
+  --map-host-loopback none --no-map-gw --dns-forward 169.254.1.53 --dns-host <ns> -- unshare --fork -- NET_FILTER --`
+  (review F1: no host loopback, e.g. signal-cli's 8080; never pasta's defaults; G8.13: `NET_FILTER` runs `sandbox_net.py`, stdlib only, which loads an nftables output filter over netlink, refusing private ranges and the host's own IPv4 addresses except the DNS forwarder's port 53, then execs bwrap; not loadable = nothing runs; routes don't hold against SO_BINDTODEVICE),
   with our resolv.conf bound over the system's. pasta's own PID namespace is
   what kills the sandbox with the gateway (a pdeathsig on pasta is cleared
   by its SELinux domain change; the self-test proves the lifeline). pasta's

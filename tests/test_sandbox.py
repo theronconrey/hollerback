@@ -144,6 +144,7 @@ os.execv(args[cut + 1], args[cut + 1:])
         monkeypatch.setattr(sbx, "find_pasta", lambda: self.passthrough("pasta"))
         monkeypatch.setattr(sbx, "find_setpriv", lambda: self.passthrough("setpriv"))
         monkeypatch.setattr(sbx, "find_unshare", lambda: self.passthrough("unshare"))
+        monkeypatch.setattr(sbx, "NET_FILTER", (self.passthrough("net-filter"),))
 
     def fake_bwrap(self):
         """A stand-in bwrap: records argv and environment, then runs the
@@ -734,7 +735,8 @@ def test_sandbox_doctor_self_test_fails_with_a_leaky_bwrap(env, monkeypatch):
 # ── review round 1 ───────────────────────────────────────────────────────────
 # F1: the sandbox's own network (pasta), no way to the host's loopback
 
-def test_sandbox_launch_network_wrapper_is_pasta_with_every_forwarding_off(env):
+def test_sandbox_launch_network_wrapper_is_pasta_with_every_forwarding_off(env, monkeypatch):
+    monkeypatch.setattr(sbx, "host_ipv4_addresses", lambda: ["192.0.2.7"])
     box = Bwrap(bwrap="/usr/bin/bwrap", shared_cwd=str(env.shared), home=str(env.sandbox_home),
                 pasta="/usr/bin/pasta", setpriv="/usr/bin/setpriv", unshare="/usr/bin/unshare",
                 dns_host="127.0.0.53",
@@ -753,7 +755,9 @@ def test_sandbox_launch_network_wrapper_is_pasta_with_every_forwarding_off(env):
         assert (opt, val) in pairs(net, opt, 2) or (val,) in pairs(net, opt, 1), opt
     assert "--no-map-gw" in net and "--config-net" in net and "--ipv4-only" in net  # F8
     # pasta's child holds no death signal (SELinux would deny pasta_t sending it)
-    assert argv[argv.index("/usr/bin/bwrap") - 3:argv.index("/usr/bin/bwrap")] == ["/usr/bin/unshare", "--fork", "--"]
+    # and the packet filter comes last before bwrap (G8.13)
+    tail = ["/usr/bin/unshare", "--fork", "--", *sbx.NET_FILTER, sbx.SANDBOX_DNS, "192.0.2.7", "--"]
+    assert argv[argv.index("/usr/bin/bwrap") - len(tail):argv.index("/usr/bin/bwrap")] == tail
     head = before_inner(argv[argv.index("/usr/bin/bwrap"):])
     assert ("/state/sandbox-resolv.conf", "/run/systemd/resolve/stub-resolv.conf") in pairs(head, "--ro-bind")
     assert "--unshare-net" not in head  # pasta's namespace is the sandbox's network

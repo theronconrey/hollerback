@@ -113,3 +113,22 @@ gateway's own state.
    the shared agent under `podman run -i` / `docker run -i`) for macOS,
    Windows and hosts where bubblewrap is blocked; an official container image
    for the whole gateway.
+8. **No private networks, nor the host's other addresses** (G8.13, owner,
+   2026-12-21; replaces "and the LAN work" in 5). pasta copies the address
+   of the host's default interface into the namespace, which hides that one,
+   but passes on connections to any other the host has: on a machine with
+   Docker, services on 0.0.0.0 were reachable through 172.17.0.1, even with
+   the bridge down. (The self-test caught it, so the sandbox stayed off.)
+   `backends/sandbox_net.py`, run between pasta and bwrap, loads an nftables
+   output filter in the namespace that refuses private and other non-public
+   ranges and the host's own IPv4 addresses (from /proc/net/fib_trie at each
+   start), except port 53 of pasta's DNS forwarder, and execs bwrap, which
+   drops the capabilities needed to change it. TCP gets a reset, so nothing
+   waits for a timeout. If it can't be loaded, bwrap never starts and the
+   self-test fails closed. Rejected: unreachable routes (tested: a socket
+   bound to the interface with SO_BINDTODEVICE, which needs no privilege,
+   goes past them; UDP arrived at the host and TCP connected); the `nft`
+   program or Docker networks (another dependency on every install; the
+   netlink messages are about 100 lines of standard library Python). Left:
+   a public IPv4 address the host gains while the gateway runs is not in the
+   filter until the next start.
