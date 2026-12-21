@@ -26,6 +26,7 @@ import contextlib
 import json
 import logging
 import os
+import platform
 import secrets
 import shutil
 import stat
@@ -35,6 +36,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from ..config import path_contains
+from .sandbox_net import SUPPORTED_MACHINE
 
 log = logging.getLogger(__name__)
 
@@ -798,7 +800,7 @@ done
 while [ "$1" != "--" ]; do shift; done; shift
 printf %s "$2" > "$1" || { echo "NOWRITE"; exit 4; }
 [ "$(cat "$1")" = "$2" ] || { echo "NOREAD"; exit 5; }
-port=$3; targets=$4; name=$5; caps=$6
+port=$3; targets=$4; name=$5; caps=$6; proof=$7
 if [ -n "$caps" ]; then
   eff=$(sed -n 's/^CapEff:[[:space:]]*//p' /proc/self/status)
   [ "$eff" = "0000000000000000" ] || { echo "CAPS $eff"; exit 10; }
@@ -811,9 +813,21 @@ fi
 if [ -n "$name" ]; then
   getent hosts "$name" >/dev/null || { echo "NODNS $name"; exit 8; }
 fi
+if [ -n "$proof" ]; then
+  # G8.14: the seccomp filter is on, and the packet filter is in force: a
+  # UDP send to a private address fails with EPERM, which only the
+  # namespace's own filter gives (no filter: it is sent; no route: another error)
+  for h in $proof; do
+    err=$(LC_ALL=C bash -c "exec 4<>/dev/udp/$h/9 && printf x >&4" 2>&1) && { echo "UNFILTERED $h sent"; exit 11; }
+    case "$err" in *"Operation not permitted"*) ;; *) echo "UNFILTERED $h ${err##*: }"; exit 11 ;; esac
+  done
+  [ "$(sed -n 's/^Seccomp:[[:space:]]*//p' /proc/self/status)" = "2" ] || { echo "NOSECCOMP"; exit 12; }
+fi
 echo OK
 '''
 DNS_PROBE_NAME = "api.anthropic.com"
+# private addresses the self-test sends to: each must be refused by the filter
+FILTER_PROOF = ("10.255.255.1", "172.31.255.1", "192.168.255.1")
 
 
 def _throwaway_listener():
@@ -880,7 +894,8 @@ def self_test(box: Bwrap, owner_home: str | Path, env: dict[str, str],
             gw = " ".join(dict.fromkeys(targets))
             name = DNS_PROBE_NAME if _host_resolves(DNS_PROBE_NAME) else ""
         argv = box.argv(["/bin/bash" if network else "/bin/sh", "-c", _PROBE, "sh", *hidden, "--",
-                         probe_file, token, port, gw, name, "caps" if caps else ""])
+                         probe_file, token, port, gw, name, "caps" if caps else "",
+                         " ".join(FILTER_PROOF) if network else ""])
         env = {k: v for k, v in env.items() if k != "ANTHROPIC_API_KEY"}
         try:
             r = subprocess.run(argv, env=env, cwd=box.shared_cwd, stdin=subprocess.DEVNULL,
@@ -899,6 +914,11 @@ def self_test(box: Bwrap, owner_home: str | Path, env: dict[str, str],
             return f"the sandbox reached the host at {out.removeprefix('REACHED ')}"
         if r.returncode == 10:
             return f"processes in the sandbox have capabilities (CapEff {out.removeprefix('CAPS ')})"
+        if r.returncode == 11:
+            return (f"the sandbox's packet filter is not in force: a UDP send to a private address was not "
+                    f"refused ({out.removeprefix('UNFILTERED ')})")
+        if r.returncode == 12:
+            return "the sandbox's seccomp filter (vsock, io_uring, other ABIs) is not in force"
         if r.returncode == 8:
             return f"names don't resolve in the sandbox ({name}), though they do on the host"
         if r.returncode != 0 or out != "OK":
@@ -1067,6 +1087,10 @@ class SandboxSettings:
 def prepare(settings: SandboxSettings, with_login: bool = True) -> tuple[Bwrap, AgentPlan, dict[str, str]]:
     """Check everything the sandboxed agent needs; SandboxError says what is
     missing. Makes the sandbox home (0700) and handles the login."""
+    if platform.machine() != SUPPORTED_MACHINE:
+        raise SandboxError(f"the sandbox supports {SUPPORTED_MACHINE} only, not {platform.machine()} (its seccomp "
+                           f"filter is written for it); set agent.sandbox: none to run those conversations "
+                           f"unsandboxed")
     bwrap = find_bwrap()
     if not bwrap:
         raise SandboxError(f"bubblewrap (bwrap) is not installed; {INSTALL_HINT}, or set agent.sandbox: none")
@@ -1200,8 +1224,13 @@ class SandboxedBackend:
         reason = await asyncio.to_thread(self_test, box, s.owner_home or str(Path.home()), env)
         if reason:
             raise SandboxError(f"the sandbox self-test failed: {reason}")
-        argv = box.argv(plan.inner)
-        log.debug("Sandboxed agent command line: %s", json.dumps(argv))  # no secrets in argv
+        def argv() -> list[str]:
+            # built anew at every start of the agent, restarts included (G8.13
+            # review F3): the filter gets the host's addresses as they are then
+            a = box.argv(plan.inner)
+            log.debug("Sandboxed agent command line: %s", json.dumps(a))  # no secrets in argv
+            return a
+        argv()  # fails here, not at the first message, if it can't be built
         shared = self._make_shared(env, argv, box.shared_cwd)
         if self._ask is not None and hasattr(shared, "set_permission_callback"):
             shared.set_permission_callback(self._ask)

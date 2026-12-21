@@ -7,8 +7,16 @@ namespace, between pasta and bwrap:
 
     python -I -S sandbox_net.py DNS-ADDRESS [HOST-ADDRESS ...] -- COMMAND ...
 
-It loads an nftables ruleset and execs COMMAND; if the ruleset can't be
-loaded it exits without running it. It speaks netlink itself, so the nft
+It loads an nftables ruleset, installs a seccomp filter (G8.14) and execs
+COMMAND; if either can't be put in place it exits without running it.
+The seccomp filter refuses vsock sockets (AF_VSOCK is not per network
+namespace: on a virtual machine it reaches the hypervisor's and the VM's
+vsock services), io_uring (which can open sockets without the socket
+system call) and every system call through another ABI (i386, x32),
+whose arguments it can't check; it holds for everything COMMAND starts.
+IPv6 (G8.14): pasta runs with --ipv4-only, and a second table drops every
+IPv6 packet but the namespace's own loopback, so IPv6 doesn't rest on pasta
+alone. It speaks netlink itself, so the nft
 program isn't needed. Routes would not do: a socket bound to the interface
 (SO_BINDTODEVICE, no privilege needed) goes past an unreachable route. The
 sandboxed processes have no capabilities, so they can't change the ruleset.
@@ -17,6 +25,7 @@ Standard library only: it runs without hollerback's packages.
 """
 import ipaddress
 import os
+import platform
 import signal
 import socket
 import struct
@@ -41,7 +50,7 @@ BLOCKED = (
     "224.0.0.0/4",  # multicast
     "240.0.0.0/4",  # reserved, broadcast
 )
-TABLE = "hollerback"
+TABLE, TABLE6 = "hollerback", "hollerback6"
 OUTPUT, REFUSE = "output", "refuse"
 
 NLM_F_REQUEST, NLM_F_ACK, NLM_F_CREATE, NLM_F_APPEND = 0x1, 0x4, 0x400, 0x800
@@ -114,18 +123,20 @@ def refused(host: list[str]) -> list[ipaddress.IPv4Network]:
     return blocked + list(ipaddress.collapse_addresses(extra))
 
 
-def ruleset(dns: str, host: list[str]) -> list[tuple[int, int, bytes]]:
-    """(message type, flags, attributes) of each message, in order."""
-    def rule(chain: str, *exprs: bytes):
+def ruleset(dns: str, host: list[str], ipv6: bool = True) -> list[tuple[int, int, bytes, int]]:
+    """(message type, flags, attributes, family) of each message, in order.
+    ipv6: also the IPv6 table (False only where the kernel has no IPv6)."""
+    def rule(chain: str, *exprs: bytes, table: str = TABLE, family: int = socket.AF_INET):
         return (NEWRULE, NLM_F_CREATE | NLM_F_APPEND,
-                _text(1, TABLE) + _text(2, chain) + _attr(4, b"".join(exprs), True))
+                _text(1, table) + _text(2, chain) + _attr(4, b"".join(exprs), True), family)
 
     tcp, udp = (bytes([p]) for p in (socket.IPPROTO_TCP, socket.IPPROTO_UDP))
+    v4 = socket.AF_INET
     msgs = [
-        (NEWTABLE, NLM_F_CREATE, _text(1, TABLE)),
-        (NEWCHAIN, NLM_F_CREATE, _text(1, TABLE) + _text(3, REFUSE)),
+        (NEWTABLE, NLM_F_CREATE, _text(1, TABLE), v4),
+        (NEWCHAIN, NLM_F_CREATE, _text(1, TABLE) + _text(3, REFUSE), v4),
         (NEWCHAIN, NLM_F_CREATE, _text(1, TABLE) + _text(3, OUTPUT)
-         + _attr(4, _u32(1, HOOK_LOCAL_OUT) + _u32(2, 0), True) + _u32(5, ACCEPT) + _text(7, "filter")),
+         + _attr(4, _u32(1, HOOK_LOCAL_OUT) + _u32(2, 0), True) + _u32(5, ACCEPT) + _text(7, "filter"), v4),
         # a reset, so a TCP connection is refused at once instead of timing out
         rule(REFUSE, _meta(META_L4PROTO), _equals(tcp), _expr("reject", _u32(1, 1))),
         rule(REFUSE, _verdict(DROP)),
@@ -138,7 +149,22 @@ def ruleset(dns: str, host: list[str]) -> list[tuple[int, int, bytes]]:
                          _payload(TRANSPORT_HEADER, 2, 2), _equals(struct.pack("!H", 53)), _verdict(ACCEPT)))
     for net in refused(host):
         msgs.append(rule(OUTPUT, *_to(net), _verdict(JUMP, REFUSE)))
+    if ipv6:  # everything but the namespace's loopback is dropped (sendto: EPERM)
+        v6 = socket.AF_INET6
+        msgs += [
+            (NEWTABLE, NLM_F_CREATE, _text(1, TABLE6), v6),
+            (NEWCHAIN, NLM_F_CREATE, _text(1, TABLE6) + _text(3, OUTPUT)
+             + _attr(4, _u32(1, HOOK_LOCAL_OUT) + _u32(2, 0), True) + _u32(5, DROP) + _text(7, "filter"), v6),
+            rule(OUTPUT, _meta(META_OIF), _equals(struct.pack("=I", LOOPBACK_IFINDEX)), _verdict(ACCEPT),
+                 table=TABLE6, family=v6),
+        ]
     return msgs
+
+
+def has_ipv6(path: str = "/proc/net/if_inet6") -> bool:
+    """False only where the kernel has no IPv6 (ipv6.disable=1): no
+    IPv6 table can be made there, and none is needed."""
+    return os.path.exists(path)
 
 
 def _message(kind: int, flags: int, seq: int, family: int, res_id: int, attrs: bytes = b"") -> bytes:
@@ -152,9 +178,9 @@ def load(msgs: list[tuple[int, int, bytes]]) -> None:
     the receive buffer with many rules); the kernel reports any message
     that fails, and an aborted transaction, whether asked or not."""
     batch = [_message(BATCH_BEGIN, 0, 0, 0, SUBSYS_NFTABLES)]
-    for seq, (kind, flags, attrs) in enumerate(msgs, 1):
+    for seq, (kind, flags, attrs, family) in enumerate(msgs, 1):
         ack = NLM_F_ACK if seq == len(msgs) else 0
-        batch.append(_message(SUBSYS_NFTABLES << 8 | kind, flags | ack, seq, socket.AF_INET, 0, attrs))
+        batch.append(_message(SUBSYS_NFTABLES << 8 | kind, flags | ack, seq, family, 0, attrs))
     batch.append(_message(BATCH_END, 0, len(msgs) + 1, 0, SUBSYS_NFTABLES))
     waiting = {len(msgs)}
     with socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, NETLINK_NETFILTER) as s:
@@ -181,13 +207,99 @@ def load(msgs: list[tuple[int, int, bytes]]) -> None:
                 data = data[(size + 3) & ~3:]
 
 
+# ── seccomp (G8.14) ──────────────────────────────────────────────────────────
+# classic BPF over struct seccomp_data: nr at 0, arch at 4, args[i] at 16 + 8i
+AUDIT_ARCH_X86_64 = 0xC000003E
+X32_SYSCALL_BIT = 0x40000000
+NR_SOCKET, NR_SOCKETPAIR = 41, 53  # x86_64
+NR_IO_URING = (425, 426, 427)  # io_uring_setup, _enter, _register
+AF_VSOCK = 40
+EAFNOSUPPORT, ENOSYS = 97, 38
+RET_KILL_PROCESS, RET_ERRNO, RET_ALLOW = 0x80000000, 0x00050000, 0x7FFF0000
+LD_ABS_W, JEQ_K, JGE_K, RET_K = 0x20, 0x15, 0x35, 0x06
+PR_SET_SECCOMP, SECCOMP_MODE_FILTER = 22, 2
+SUPPORTED_MACHINE = "x86_64"
+
+
+def seccomp_program() -> list[tuple[int, int, int, int]]:
+    """The filter as (code, jt, jf, k) instructions (x86_64)."""
+    prog, fixups = [], []
+
+    def op(code, k=0, jt=None, jf=None):  # jt/jf: label names, None = next
+        fixups.append((len(prog), jt, jf))
+        prog.append([code, 0, 0, k])
+    labels = {}
+
+    def label(name):
+        labels[name] = len(prog)
+    op(LD_ABS_W, 4)
+    op(JEQ_K, AUDIT_ARCH_X86_64, jf="kill")  # i386 and other ABIs
+    op(LD_ABS_W, 0)
+    op(JGE_K, X32_SYSCALL_BIT, jt="kill")  # x32
+    op(JEQ_K, NR_SOCKET, jt="domain")
+    op(JEQ_K, NR_SOCKETPAIR, jt="domain")
+    for nr in NR_IO_URING:
+        op(JEQ_K, nr, jt="nosys")
+    op(RET_K, RET_ALLOW)
+    label("domain")
+    op(LD_ABS_W, 16)  # args[0], the low 32 bits: the kernel reads an int
+    op(JEQ_K, AF_VSOCK, jt="nosupport")
+    op(RET_K, RET_ALLOW)
+    label("nosupport")
+    op(RET_K, RET_ERRNO | EAFNOSUPPORT)
+    label("nosys")
+    op(RET_K, RET_ERRNO | ENOSYS)
+    label("kill")
+    op(RET_K, RET_KILL_PROCESS)
+    for i, jt, jf in fixups:
+        if prog[i][0] in (JEQ_K, JGE_K):
+            prog[i][1] = labels[jt] - i - 1 if jt else 0
+            prog[i][2] = labels[jf] - i - 1 if jf else 0
+    return [tuple(i) for i in prog]
+
+
+def _seccomp_filters(status: str = "/proc/self/status") -> int:
+    with open(status) as f:
+        for line in f:
+            if line.startswith("Seccomp_filters:"):
+                return int(line.split()[1])
+    raise OSError("this kernel reports no seccomp filters (/proc/self/status)")
+
+
+def install_seccomp() -> None:
+    """Install the filter on this process (it holds across exec and for every
+    child), and check the kernel counts one more; OSError otherwise. Needs
+    CAP_SYS_ADMIN in this user namespace, which pasta's child has."""
+    import ctypes
+    if platform.machine() != SUPPORTED_MACHINE:
+        raise OSError(f"the sandbox's seccomp filter is for {SUPPORTED_MACHINE}, not {platform.machine()}")
+    code = b"".join(struct.pack("=HBBI", *i) for i in seccomp_program())
+    buf = ctypes.create_string_buffer(code, len(code))
+
+    class Fprog(ctypes.Structure):
+        _fields_ = [("len", ctypes.c_ushort), ("filter", ctypes.c_void_p)]
+    before = _seccomp_filters()
+    libc = ctypes.CDLL(None, use_errno=True)
+    prog = Fprog(len(code) // 8, ctypes.cast(buf, ctypes.c_void_p))
+    if libc.prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, ctypes.byref(prog), 0, 0) != 0:
+        err = ctypes.get_errno()
+        raise OSError(err, f"prctl(PR_SET_SECCOMP): {os.strerror(err)}")
+    if _seccomp_filters() != before + 1:
+        raise OSError("the kernel does not show the seccomp filter as installed")
+
+
 def main(argv: list[str]) -> int:
     split = argv.index("--")
     (dns, *host), command = argv[:split], argv[split + 1:]
     try:
-        load(ruleset(dns, host))
+        load(ruleset(dns, host, has_ipv6()))
     except (OSError, ValueError) as e:
         print(f"the sandbox's packet filter (nf_tables) could not be loaded: {e}", file=sys.stderr)
+        return 1
+    try:
+        install_seccomp()
+    except (OSError, AttributeError, ImportError) as e:
+        print(f"the sandbox's seccomp filter could not be installed: {e}", file=sys.stderr)
         return 1
     # Python ignores these, and an ignored signal stays ignored across exec
     for sig in (signal.SIGPIPE, signal.SIGXFSZ):

@@ -19,6 +19,7 @@ import logging
 import os
 import shutil
 import stat
+from collections.abc import Callable
 from types import SimpleNamespace
 from importlib.metadata import version as _pkg_version
 from pathlib import Path
@@ -234,7 +235,7 @@ class AcpStdioBackend:
                  owner_permission_mode: str | None = None,
                  shared_cwd: str | Path | None = None,
                  serves: str = "all",
-                 spawn: list[str] | None = None,
+                 spawn: list[str] | Callable[[], list[str]] | None = None,
                  env: dict[str, str] | None = None,
                  process_cwd: str | None = None,
                  shared_marker: tuple[str, ...] = (),
@@ -249,11 +250,12 @@ class AcpStdioBackend:
         # G8.7: "all" conversations (agent.sandbox none, goose), the "owner"'s
         # DM only, or every conversation but it ("others": the sandboxed
         # agent). spawn: the full command line actually run (bwrap ... --
-        # agent.command); the store keys keep using agent.command
+        # agent.command), or a function giving it anew at each start (the
+        # sandbox's, G8.14); the store keys keep using agent.command
         if serves not in ("all", "owner", "others"):
             raise ValueError(f"serves must be all, owner or others, got {serves!r}")
         self._serves = serves
-        self._spawn_argv = list(spawn) if spawn else None
+        self._spawn_argv = spawn if callable(spawn) else (list(spawn) if spawn else None)
         self._process_cwd = process_cwd
         self._unsandboxed_warning = unsandboxed_warning
         # G8.7 review F3: directories no non-owner session's file tools may
@@ -583,7 +585,8 @@ class AcpStdioBackend:
     async def _open(self, stack: contextlib.AsyncExitStack):
         """Connect to the agent: (connection, process or None, exited event).
         The stdio backend spawns agent.command; subclasses connect elsewhere."""
-        argv = self._spawn_argv or no_new_privs(self._command)
+        spawn = self._spawn_argv
+        argv = (spawn() if callable(spawn) else spawn) or no_new_privs(self._command)
         conn, proc = await stack.enter_async_context(spawn_agent_process(
             _Client(self), argv[0], *argv[1:],
             env=self._env, cwd=self._process_cwd or self._cwd))
