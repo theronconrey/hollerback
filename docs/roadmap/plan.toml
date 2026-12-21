@@ -2057,6 +2057,39 @@ paths = ["src/hollerback", "tests"]
   desc = "on the owner's gateway running this build: a contact listed only by number messages the gateway, Claude Code gets the message through the channel, and its reply tool's answer arrives on the contact's phone"
 
 [[goal]]
+id = "G8.13"
+milestone = "M8"
+title = "The sandbox can't reach the host's other addresses or private networks"
+outcome = "Found on 2026-12-19 on a machine with Docker: pasta passes on connections to any address the host has besides the one it copies (Docker's bridges, even when down; a VPN's or VM's interface), so services on 0.0.0.0 were reachable from the sandbox; the self-test failed closed. The sandbox now refuses, with a packet filter in its own network namespace, everything sent to private, link-local, carrier-grade NAT and other non-public IPv4 ranges and to the host's own IPv4 addresses as read at each start; only DNS (port 53) to pasta's forwarder is excepted, and the public internet works as before. LAN machines, reachable until now, no longer are. A socket bound to the interface can't get past it, and the sandboxed processes have no capability to change it. No new required package: hollerback loads the filter itself (nf_tables in the kernel); if it can't, those conversations are unavailable. Not covered, and documented: a public IPv4 address the host gains after the gateway started."
+depends = ["G8.7"]
+paths = ["src/hollerback", "tests", "README.md"]
+
+  [[goal.check]]
+  id = "filter"
+  desc = "test *sandbox_net*: with real pasta and bwrap on a stand-in host that has extra private and public addresses, on interfaces up and down and added after start, none is reached over TCP or UDP, by an ordinary socket or one bound to the interface; the same probe reaches them without the filter; DNS to the forwarder gets through; a filter that can't be loaded runs nothing"
+  run = "uv run pytest -q -k sandbox_net"
+
+  [[goal.check]]
+  id = "real-bwrap"
+  desc = "test *sandbox_real*: the G8.7 tests against the real bwrap and pasta pass, on a machine with Docker bridges too"
+  run = "uv run pytest -q -k sandbox_real"
+
+  [[goal.check]]
+  id = "docs"
+  desc = "README says the sandbox can't reach private networks and names the kernel's nf_tables; decisions/sandbox.md records why"
+  run = "grep -q 'nf_tables' README.md && grep -q 'G8.13' docs/roadmap/decisions/sandbox.md"
+
+  [[goal.check]]
+  id = "tests"
+  desc = "full suite passes"
+  run = "uv run pytest -q"
+
+  [[goal.check]]
+  id = "live"
+  kind = "manual"
+  desc = "on a machine with Docker bridges, hollerback doctor's sandbox self-test passes with agent.backend acp-stdio, and a sandboxed agent still answers"
+
+[[goal]]
 id = "G8.GATE"
 milestone = "M8"
 title = "M8 exit gate"
