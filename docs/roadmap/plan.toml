@@ -2057,6 +2057,49 @@ paths = ["src/hollerback", "tests"]
   desc = "on the owner's gateway running this build: a contact listed only by number messages the gateway, Claude Code gets the message through the channel, and its reply tool's answer arrives on the contact's phone"
 
 [[goal]]
+id = "G8.11"
+milestone = "M8"
+title = "The Claude Code channel shows Signal's typing indicator"
+outcome = "Asked for by the owner on 2026-12-19. G8.1's typing indicator only runs for agent-backend turns, so a message answered through the Claude Code channel shows nothing until the reply lands. Now, when the channel has passed a live message to Claude Code, it asks the gateway (an authenticated POST /typing, same Host and key checks as /send) to show the indicator in that conversation: the DM by ACI, or the group. The gateway sends it through G8.1's path, refreshes it every 10 s after re-checking that the conversation may still be messaged, and clears it when a reply to that conversation is sent, after 2 minutes without one (Claude Code may be busy or decide not to answer; the channel can't tell), or at once if trust ends. A newer message restarts the 2 minutes; there is never more than one refresh loop per conversation. Nothing is shown for a permission answer, a message dropped by the channel, or one replayed after a reconnect or gateway restart. Failures and timeouts are logged at DEBUG only and never delay or fail a message or reply. agent.typing: false turns it off. With an agent backend set, the backend's own indicator is used and /typing does nothing."
+depends = ["G8.1", "G8.10"]
+paths = ["src/hollerback", "tests", "README.md"]
+
+  [[goal.check]]
+  id = "start"
+  desc = "test *channel_typing_start*: through the real /events and /typing routes, a live DM and a live group message each start the indicator in the right conversation; a permission answer, an untrusted sender's message and replayed messages start nothing"
+  run = "uv run pytest -q -k channel_typing_start"
+
+  [[goal.check]]
+  id = "stop"
+  desc = "test *channel_typing_stop*: it is refreshed while waiting, and cleared once by a reply, by the 2 minute limit, by trust ending and by gateway shutdown; a second message extends the limit without a second loop; a reply to one conversation leaves another's running"
+  run = "uv run pytest -q -k channel_typing_stop"
+
+  [[goal.check]]
+  id = "route"
+  desc = "test *channel_typing_route*: /typing refuses a missing or wrong key and a foreign Host, and shows nothing for a recipient /send would refuse"
+  run = "uv run pytest -q -k channel_typing_route"
+
+  [[goal.check]]
+  id = "safe"
+  desc = "test *channel_typing_safe*: a failing, hanging or missing /typing (an older gateway) neither delays nor loses the message or the reply; agent.typing false and a set agent.backend make it a no-op"
+  run = "uv run pytest -q -k channel_typing_safe"
+
+  [[goal.check]]
+  id = "docs"
+  desc = "README says the channel shows the typing indicator, its 2 minute limit and how to turn it off"
+  run = "grep -qi 'channel.*typing.*2 minutes' README.md"
+
+  [[goal.check]]
+  id = "tests"
+  desc = "full suite passes"
+  run = "uv run pytest -q"
+
+  [[goal.check]]
+  id = "live"
+  kind = "manual"
+  desc = "on the owner's gateway: the owner messages from a phone, sees typing... while Claude Code works, and it clears when the reply arrives"
+
+[[goal]]
 id = "G8.GATE"
 milestone = "M8"
 title = "M8 exit gate"

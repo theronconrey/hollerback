@@ -95,6 +95,14 @@ permission requests go to the owner on Signal and `yes <code>` / `no <code>`
 from the owner's ACI becomes the verdict. Research preview: launched with
 `--dangerously-load-development-channels server:hollerback-channel`,
 interactive sessions only. Decisions: `docs/roadmap/decisions/channel-spike.md`.
+Typing (G8.11, `channel_typing.py`): `/events` sends `event: live` after its
+replay; for each later message it hands to Claude, the channel posts the event
+id to `POST /typing` in the background. `ChannelTyping` in the gateway refreshes
+every 10 s after re-checking `/send`'s recipient rules, and clears on a
+successful send to that conversation (`_deliver`; not the channel's permission
+prompts, sent with `"reply": false`), after `CHANNEL_TYPING_LIMIT`
+(120 s) or at shutdown. The id stops a late `/typing` showing it after the
+reply. Not built with `agent.typing: false` or an agent backend.
 
 ## Agent backends (M3)
 
