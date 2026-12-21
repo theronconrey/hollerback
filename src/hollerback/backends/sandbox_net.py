@@ -23,6 +23,7 @@ sandboxed processes have no capabilities, so they can't change the ruleset.
 
 Standard library only: it runs without hollerback's packages.
 """
+import errno
 import ipaddress
 import os
 import platform
@@ -161,10 +162,19 @@ def ruleset(dns: str, host: list[str], ipv6: bool = True) -> list[tuple[int, int
     return msgs
 
 
-def has_ipv6(path: str = "/proc/net/if_inet6") -> bool:
-    """False only where the kernel has no IPv6 (ipv6.disable=1): no
-    IPv6 table can be made there, and none is needed."""
-    return os.path.exists(path)
+def has_ipv6() -> bool:
+    """False only where the kernel has no IPv6 (ipv6.disable=1, or not
+    built): no IPv6 table can be made there, and none is needed. Asks for an
+    IPv6 socket, which also loads IPv6 when it is a module not loaded yet
+    (review F4: /proc/net/if_inet6 is missing then, yet anyone in the
+    sandbox could load it the same way)."""
+    try:
+        socket.socket(socket.AF_INET6, socket.SOCK_DGRAM).close()
+    except OSError as e:
+        if e.errno == errno.EAFNOSUPPORT:
+            return False
+        raise
+    return True
 
 
 def _message(kind: int, flags: int, seq: int, family: int, res_id: int, attrs: bytes = b"") -> bytes:
@@ -292,7 +302,7 @@ def main(argv: list[str]) -> int:
     split = argv.index("--")
     (dns, *host), command = argv[:split], argv[split + 1:]
     try:
-        load(ruleset(dns, host, has_ipv6()))
+        load(ruleset(dns, host, has_ipv6()))  # an unexpected error asking: fail closed
     except (OSError, ValueError) as e:
         print(f"the sandbox's packet filter (nf_tables) could not be loaded: {e}", file=sys.stderr)
         return 1

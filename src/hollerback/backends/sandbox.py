@@ -37,6 +37,7 @@ from pathlib import Path
 
 from ..config import path_contains
 from .sandbox_net import SUPPORTED_MACHINE
+from .sandbox_net import _seccomp_filters as seccomp_filters
 
 log = logging.getLogger(__name__)
 
@@ -800,7 +801,7 @@ done
 while [ "$1" != "--" ]; do shift; done; shift
 printf %s "$2" > "$1" || { echo "NOWRITE"; exit 4; }
 [ "$(cat "$1")" = "$2" ] || { echo "NOREAD"; exit 5; }
-port=$3; targets=$4; name=$5; caps=$6; proof=$7
+port=$3; targets=$4; name=$5; caps=$6; proof=$7; filters=$8
 if [ -n "$caps" ]; then
   eff=$(sed -n 's/^CapEff:[[:space:]]*//p' /proc/self/status)
   [ "$eff" = "0000000000000000" ] || { echo "CAPS $eff"; exit 10; }
@@ -821,7 +822,9 @@ if [ -n "$proof" ]; then
     err=$(LC_ALL=C bash -c "exec 4<>/dev/udp/$h/9 && printf x >&4" 2>&1) && { echo "UNFILTERED $h sent"; exit 11; }
     case "$err" in *"Operation not permitted"*) ;; *) echo "UNFILTERED $h ${err##*: }"; exit 11 ;; esac
   done
-  [ "$(sed -n 's/^Seccomp:[[:space:]]*//p' /proc/self/status)" = "2" ] || { echo "NOSECCOMP"; exit 12; }
+  # exactly one filter more than the gateway's own (review F1): one
+  # inherited from systemd or a container doesn't count as hollerback's
+  [ "$(sed -n 's/^Seccomp_filters:[[:space:]]*//p' /proc/self/status)" = "$filters" ] || { echo "NOSECCOMP"; exit 12; }
 fi
 echo OK
 '''
@@ -882,8 +885,12 @@ def self_test(box: Bwrap, owner_home: str | Path, env: dict[str, str],
                                               owner_home / ".local" / "state" / "hollerback" / "pairing.json",
                                               owner_home / ".ssh", owner_home / ".claude")
                              if p.exists()]
-        port = gw = name = ""
+        port = gw = name = filters = ""
         if network:
+            try:  # the sandbox must have the helper's on top of whatever we run under
+                filters = str(seccomp_filters() + 1)
+            except (OSError, ValueError) as e:
+                return f"the self-test can't read this process's seccomp filters ({e})"
             if not os.path.exists("/bin/bash") and not shutil.which("bash"):
                 return "the network self-test needs bash"
             listener = _throwaway_listener()
@@ -895,7 +902,7 @@ def self_test(box: Bwrap, owner_home: str | Path, env: dict[str, str],
             name = DNS_PROBE_NAME if _host_resolves(DNS_PROBE_NAME) else ""
         argv = box.argv(["/bin/bash" if network else "/bin/sh", "-c", _PROBE, "sh", *hidden, "--",
                          probe_file, token, port, gw, name, "caps" if caps else "",
-                         " ".join(FILTER_PROOF) if network else ""])
+                         " ".join(FILTER_PROOF) if network else "", filters])
         env = {k: v for k, v in env.items() if k != "ANTHROPIC_API_KEY"}
         try:
             r = subprocess.run(argv, env=env, cwd=box.shared_cwd, stdin=subprocess.DEVNULL,

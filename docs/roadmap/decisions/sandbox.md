@@ -167,3 +167,11 @@ gateway's own state.
    they are empty and can't rejoin the filtered namespace (tested);
    refusing them is a later option. The agent's command line is built at
    every spawn, so a restart picks up the host's addresses as they are then.
+   Review round 1: F1, the self-test required only "Seccomp: 2", which a
+   filter inherited from systemd or a container also gives; it now needs
+   exactly one filter more inside than the gateway has. F2, the IPv6 test
+   probes link-local addresses too. F3, the README lists the kernel
+   requirements (seccomp filters, Linux 5.9+, nf_tables IPv6). F4, IPv6 is
+   detected by asking for an IPv6 socket, which loads IPv6 if it is a
+   module not loaded yet (the missing /proc file let the table be skipped
+   while anyone in the sandbox could load IPv6 the same way).

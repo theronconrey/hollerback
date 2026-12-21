@@ -200,6 +200,7 @@ def test_sandbox_net_real_thousands_of_host_addresses(env, monkeypatch):  # noqa
 
 # ── G8.14 ────────────────────────────────────────────────────────────────────
 import asyncio  # noqa: E402
+import errno  # noqa: E402
 import os  # noqa: E402
 import pickle  # noqa: E402
 import platform  # noqa: E402
@@ -453,7 +454,8 @@ import json, select, socket, subprocess, sys, time
 ip, argv = sys.argv[1], json.loads(sys.argv[2])
 def run(*a): subprocess.run([ip, *a], check=True)
 run("link", "set", "lo", "up")
-for name, addr in (("up0", "2001:db8:1::5/64"), ("br0", "fd00:17::1/64"), ("pub0", "2001:db8:2::9/128")):
+for name, addr in (("up0", "2001:db8:1::5/64"), ("br0", "fd00:17::1/64"), ("pub0", "2001:db8:2::9/128"),
+                   ("ll0", "fe80::17/64")):
     run("link", "add", name, "type", "dummy"); run("-6", "addr", "add", addr, "dev", name, "nodad")
     run("link", "set", name, "up")
 run("-4", "addr", "add", "46.0.0.5/24", "dev", "up0")
@@ -476,11 +478,12 @@ print(json.dumps({"code": r.returncode, "out": r.stdout, "err": r.stderr, "got":
 
 _PROBE6 = r'''
 import socket
-for addr in ("fd00:17::1", "2001:db8:2::9"):
+dev = [i for i, n in socket.if_nameindex() if n != "lo"][0]
+for addr, scope in (("fd00:17::1", 0), ("2001:db8:2::9", 0), ("fe80::17", dev), ("fe80::1", dev)):
     for kind in (socket.SOCK_STREAM, socket.SOCK_DGRAM):
         s = socket.socket(socket.AF_INET6, kind); s.settimeout(2)
         try:
-            s.connect((addr, 7777)); s.send(b"x"); print("SENT", addr, kind.name)
+            s.connect((addr, 7777, 0, scope)); s.send(b"x"); print("SENT", addr, kind.name)
         except OSError as e:
             print("refused", addr, kind.name, e.errno)
 l = socket.socket(socket.AF_INET6); l.bind(("::1", 0)); l.listen(1)
@@ -508,7 +511,13 @@ def on_v6_host(box, monkeypatch):
 @real_bwrap
 def test_sandbox_net_ipv6_dropped_even_if_pasta_passes_it(env, monkeypatch):  # noqa: F811
     r = on_v6_host(real_box(env), monkeypatch)
-    assert "SENT" not in r["out"] and r["out"].count("refused") == 4 and "loopback ok" in r["out"], r
+    refused = [line for line in r["out"].splitlines() if line.startswith("refused")]
+    # UDP gets EPERM: dropped by the filter, not merely unrouted (the link-local
+    # ones included); a dropped TCP SYN is retried until the timeout (None)
+    assert len(refused) == 8, r
+    assert all(line.endswith(" 1") for line in refused if "SOCK_DGRAM" in line), r
+    assert all(line.endswith((" 1", " None")) for line in refused if "SOCK_STREAM" in line), r
+    assert "SENT" not in r["out"] and "loopback ok" in r["out"], r
     assert r["got"] == [], r
 
 
@@ -519,8 +528,17 @@ def test_sandbox_net_ipv6_without_the_filter_reaches_the_host(env, monkeypatch):
     assert any(g.startswith("tcp ") for g in r["got"]), r
 
 
-def test_sandbox_net_ipv6_table_only_where_the_kernel_has_ipv6(tmp_path):
-    assert sandbox_net.has_ipv6(str(tmp_path / "missing")) is False
+def test_sandbox_net_ipv6_table_only_where_the_kernel_has_ipv6(monkeypatch):
+    def no_family(*a, **k):
+        raise OSError(errno.EAFNOSUPPORT, "Address family not supported by protocol")
+    def other(*a, **k):
+        raise OSError(errno.EMFILE, "Too many open files")
+    assert sandbox_net.has_ipv6() is True  # this machine
+    monkeypatch.setattr(sandbox_net.socket, "socket", no_family)
+    assert sandbox_net.has_ipv6() is False
+    monkeypatch.setattr(sandbox_net.socket, "socket", other)
+    with pytest.raises(OSError):  # unexpected: the helper fails closed
+        sandbox_net.has_ipv6()
     v4 = sandbox_net.ruleset("169.254.1.53", [], ipv6=False)
     both = sandbox_net.ruleset("169.254.1.53", [])
     assert {m[3] for m in v4} == {socket.AF_INET} and len(both) == len(v4) + 3
@@ -551,3 +569,39 @@ async def test_sandbox_net_restart_rebuilds_the_command_line(env, monkeypatch): 
         assert "45.0.0.77" in json.loads(record.read_text())
     finally:
         await b.close()
+
+
+# review F1: a seccomp filter inherited from above (systemd, a container)
+# must not pass for the helper's own
+_UNDER_A_FILTER = r'''
+import ctypes, pickle, struct, sys
+libc = ctypes.CDLL(None, use_errno=True)
+assert libc.prctl(38, 1, 0, 0, 0) == 0  # PR_SET_NO_NEW_PRIVS
+code = struct.pack("=HBBI", 0x06, 0, 0, 0x7FFF0000)  # allow everything
+buf = ctypes.create_string_buffer(code, len(code))
+class Fprog(ctypes.Structure):
+    _fields_ = [("len", ctypes.c_ushort), ("filter", ctypes.c_void_p)]
+assert libc.prctl(22, 2, ctypes.byref(Fprog(1, ctypes.cast(buf, ctypes.c_void_p))), 0, 0) == 0
+from hollerback.backends import sandbox as sbx
+box, home, env, net_filter = pickle.load(open(sys.argv[1], "rb"))
+if net_filter:
+    sbx.NET_FILTER = net_filter
+print(repr(sbx.self_test(box, home, env)))
+'''
+
+
+def self_test_under_a_filter(env, net_filter=None):
+    box = real_box(env)
+    spec = env.tmp / "under-filter.pickle"
+    spec.write_bytes(pickle.dumps((box, str(env.home), sbx.sandbox_env(box.home, box.path, []), net_filter)))
+    r = subprocess.run([sys.executable, "-c", _UNDER_A_FILTER, str(spec)], capture_output=True, text=True,
+                       timeout=120)
+    assert r.returncode == 0, r.stderr
+    return eval(r.stdout.strip().splitlines()[-1])
+
+
+@real_bwrap
+def test_sandbox_vsock_self_test_counts_only_its_own_filter(env):  # noqa: F811
+    reason = self_test_under_a_filter(env, filter_without(env, "seccomp"))
+    assert reason and "seccomp filter" in reason and "not in force" in reason, reason
+    assert self_test_under_a_filter(env) is None  # with the helper's filter on top it passes
