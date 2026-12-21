@@ -17,7 +17,8 @@ from hollerback.backends import sandbox_net
 from hollerback.backends.sandbox import SandboxError
 from test_sandbox import env, home, real_box, real_bwrap  # noqa: F401 (env and home are fixtures)
 
-BRIDGE, DOWN, PUBLIC, LATER = "172.17.0.1", "10.99.0.1", "198.51.100.9", "172.31.0.1"
+# the stand-in host is a namespace of its own: these "public" addresses are never really used
+BRIDGE, DOWN, PUBLIC, LATER = "172.17.0.1", "10.99.0.1", "45.0.0.9", "172.31.0.1"
 
 # argv: ip program, JSON {argv: the sandbox's command line, later: address}
 _HOST = r'''
@@ -25,13 +26,13 @@ import json, select, socket, subprocess, sys, threading
 ip, spec = sys.argv[1], json.loads(sys.argv[2])
 def run(*a): subprocess.run([ip, *a], check=True)
 run("link", "set", "lo", "up")
-for name, addr in (("up0", "203.0.113.5/24"), ("br0", "172.17.0.1/16"), ("down0", "10.99.0.1/16"),
-                   ("pub0", "198.51.100.9/32")):
+for name, addr in (("up0", "46.0.0.5/24"), ("br0", "172.17.0.1/16"), ("down0", "10.99.0.1/16"),
+                   ("pub0", "45.0.0.9/32")):
     run("link", "add", name, "type", "dummy")
     run("addr", "add", addr, "dev", name)
     if name != "down0":
         run("link", "set", name, "up")
-run("route", "add", "default", "via", "203.0.113.1", "dev", "up0")
+run("route", "add", "default", "via", "46.0.0.1", "dev", "up0")
 tcp = socket.socket(); tcp.bind(("0.0.0.0", 7777)); tcp.listen(64)
 udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); udp.bind(("0.0.0.0", 7777))
 dns = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); dns.bind(("127.0.0.1", 53))
@@ -160,5 +161,20 @@ def test_sandbox_net_host_addresses_from_the_routing_table(tmp_path):
                     "     |-- 172.17.0.0\n        /16 link UNICAST\n"
                     "Local:\n     |-- 127.0.0.1\n        /32 host LOCAL\n"
                     "     |-- 172.17.0.1\n        /32 host LOCAL\n     |-- 172.17.255.255\n        /32 link BROADCAST\n"
-                    "     |-- 203.0.113.5\n        /32 host LOCAL\n     |-- 203.0.113.5\n        /32 host LOCAL\n")
-    assert sbx.host_ipv4_addresses(str(trie)) == ["172.17.0.1", "203.0.113.5"]
+                    "     |-- 203.0.113.5\n        /32 host LOCAL\n     |-- 203.0.113.5\n        /32 host LOCAL\n"
+                    "     |-- 198.51.100.0\n        /24 host LOCAL\n")  # ip route add local 198.51.100.0/24 dev lo
+    assert sbx.host_ipv4_addresses(str(trie)) == ["172.17.0.1", "203.0.113.5", "198.51.100.0/24"]
+
+
+def test_sandbox_net_rules_skip_what_is_blocked_anyway():
+    nets = sandbox_net.refused(["10.1.2.3", "172.17.0.1", "45.0.0.9", "45.0.0.8", "46.1.0.0/16", "46.1.2.3"])
+    assert [str(n) for n in nets[len(sandbox_net.BLOCKED):]] == ["45.0.0.8/31", "46.1.0.0/16"]
+
+
+@real_bwrap
+def test_sandbox_net_real_thousands_of_host_addresses(env, monkeypatch):  # noqa: F811
+    """F1 of the review: a host with an address per service (Kubernetes'
+    IPVS) once overflowed the acks; the filter still loads and holds."""
+    many = [f"47.{i // 250}.{i % 250}.1" for i in range(5000)] + [f"10.{i // 250}.{i % 250}.1" for i in range(3000)]
+    r = on_stand_in_host(real_box(env), PUBLIC, monkeypatch=monkeypatch, host=(PUBLIC, *many))
+    assert r["code"] == 0 and "SENT" not in r["out"] and r["tcp"] == [], r

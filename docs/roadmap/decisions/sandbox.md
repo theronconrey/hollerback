@@ -132,3 +132,12 @@ gateway's own state.
    netlink messages are about 100 lines of standard library Python). Left:
    a public IPv4 address the host gains while the gateway runs is not in the
    filter until the next start.
+   Review round 1 (2026-12-21): F1, one ack per rule overflowed the receive
+   buffer at about 250 host addresses (fail closed): only the last message
+   asks for an ack, the buffers are sized to the batch, and host addresses
+   inside BLOCKED are dropped and the rest merged. F2, local prefixes
+   (`ip route add local .../24`) are read too. F3, the documentation ranges
+   and Azure's WireServer are blocked, and the README no longer says every
+   LAN is out of reach: a public-addressed LAN, hairpin NAT and 1:1 NAT
+   still reach. F4, vsock isn't per network namespace: documented; a
+   seccomp filter in bwrap is a later option.

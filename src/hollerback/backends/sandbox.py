@@ -171,16 +171,19 @@ def _is_ipv4(addr: str) -> bool:
 
 
 def host_ipv4_addresses(trie: str = "/proc/net/fib_trie") -> list[str]:
-    """The host's own IPv4 addresses on any interface, up or down, but
-    loopback. From the kernel's routing table, so no ip program is needed."""
+    """What the host answers on over IPv4, but loopback: its own addresses on
+    any interface, up or down, and whole prefixes it treats as local (a
+    `local` route, AnyIP: "a.b.c.0/24"). From the kernel's routing table, so
+    no ip program is needed."""
     found, last = [], ""
     with open(trie) as f:
         for line in f:
             fields = line.split()
             if len(fields) == 2 and fields[0] == "|--":
                 last = fields[1]
-            elif fields == ["/32", "host", "LOCAL"] and not last.startswith("127."):
-                found.append(last)
+            elif (len(fields) == 3 and fields[1:] == ["host", "LOCAL"] and fields[0].startswith("/")
+                  and not last.startswith("127.")):
+                found.append(last if fields[0] == "/32" else f"{last}{fields[0]}")
     return list(dict.fromkeys(found))
 
 
@@ -201,7 +204,7 @@ def host_addresses() -> list[str]:
                     addrs.append(f"{ip}%{name}" if ip.is_link_local else str(ip))
     except (OSError, ValueError):
         pass
-    return addrs + host_ipv4_addresses()
+    return addrs + [a for a in host_ipv4_addresses() if "/" not in a]  # the probe needs single addresses
 
 
 def host_gateway(route: str = "/proc/net/route") -> str | None:

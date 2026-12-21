@@ -30,9 +30,14 @@ BLOCKED = (
     "127.0.0.0/8",
     "169.254.0.0/16",  # link-local, cloud metadata; the DNS forwarder is excepted
     "172.16.0.0/12",  # private, Docker's bridges
+    "168.63.129.16/32",  # Azure's host endpoint (WireServer), public by design
     "192.0.0.0/24",  # 464XLAT
+    "192.0.2.0/24",  # documentation
+    "192.88.99.0/24",  # 6to4 relays
     "192.168.0.0/16",  # private
     "198.18.0.0/15",  # benchmarking; tunnels use it
+    "198.51.100.0/24",  # documentation
+    "203.0.113.0/24",  # documentation
     "224.0.0.0/4",  # multicast
     "240.0.0.0/4",  # reserved, broadcast
 )
@@ -51,6 +56,7 @@ DROP, ACCEPT, JUMP = 0, 1, -3
 META_OIF, META_L4PROTO = 5, 16
 NETWORK_HEADER, TRANSPORT_HEADER = 1, 2
 LOOPBACK_IFINDEX = 1  # in every network namespace
+SO_SNDBUFFORCE, SO_RCVBUFFORCE = 32, 33
 
 
 def _attr(kind: int, data: bytes, nested: bool = False) -> bytes:
@@ -99,6 +105,15 @@ def _to(net: ipaddress.IPv4Network) -> list[bytes]:
     return match + [_equals(net.network_address.packed)]
 
 
+def refused(host: list[str]) -> list[ipaddress.IPv4Network]:
+    """BLOCKED and those of the host's addresses it doesn't cover already,
+    merged: hosts with thousands of addresses (Kubernetes' IPVS) stay small."""
+    blocked = [ipaddress.IPv4Network(n) for n in BLOCKED]
+    extra = [ipaddress.IPv4Network(h, strict=False) for h in host]
+    extra = [n for n in extra if not any(n.subnet_of(b) for b in blocked)]
+    return blocked + list(ipaddress.collapse_addresses(extra))
+
+
 def ruleset(dns: str, host: list[str]) -> list[tuple[int, int, bytes]]:
     """(message type, flags, attributes) of each message, in order."""
     def rule(chain: str, *exprs: bytes):
@@ -121,8 +136,8 @@ def ruleset(dns: str, host: list[str]) -> list[tuple[int, int, bytes]]:
     for proto in (udp, tcp):
         msgs.append(rule(OUTPUT, *forwarder, _meta(META_L4PROTO), _equals(proto),
                          _payload(TRANSPORT_HEADER, 2, 2), _equals(struct.pack("!H", 53)), _verdict(ACCEPT)))
-    for net in dict.fromkeys((*BLOCKED, *host)):
-        msgs.append(rule(OUTPUT, *_to(ipaddress.IPv4Network(net)), _verdict(JUMP, REFUSE)))
+    for net in refused(host):
+        msgs.append(rule(OUTPUT, *_to(net), _verdict(JUMP, REFUSE)))
     return msgs
 
 
@@ -132,14 +147,24 @@ def _message(kind: int, flags: int, seq: int, family: int, res_id: int, attrs: b
 
 
 def load(msgs: list[tuple[int, int, bytes]]) -> None:
-    """Send the ruleset as one transaction: all of it holds, or OSError."""
+    """Send the ruleset as one transaction: all of it holds, or OSError.
+    Only the last message asks for an ack (one per message would overflow
+    the receive buffer with many rules); the kernel reports any message
+    that fails, and an aborted transaction, whether asked or not."""
     batch = [_message(BATCH_BEGIN, 0, 0, 0, SUBSYS_NFTABLES)]
     for seq, (kind, flags, attrs) in enumerate(msgs, 1):
-        batch.append(_message(SUBSYS_NFTABLES << 8 | kind, flags | NLM_F_ACK, seq, socket.AF_INET, 0, attrs))
+        ack = NLM_F_ACK if seq == len(msgs) else 0
+        batch.append(_message(SUBSYS_NFTABLES << 8 | kind, flags | ack, seq, socket.AF_INET, 0, attrs))
     batch.append(_message(BATCH_END, 0, len(msgs) + 1, 0, SUBSYS_NFTABLES))
-    waiting = set(range(1, len(msgs) + 1))
+    waiting = {len(msgs)}
     with socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, NETLINK_NETFILTER) as s:
         s.settimeout(10)
+        size = len(b"".join(batch)) + (1 << 16)
+        for force, plain in ((SO_SNDBUFFORCE, socket.SO_SNDBUF), (SO_RCVBUFFORCE, socket.SO_RCVBUF)):
+            try:  # CAP_NET_ADMIN in this namespace: past the system's limit
+                s.setsockopt(socket.SOL_SOCKET, force, size)
+            except OSError:
+                s.setsockopt(socket.SOL_SOCKET, plain, size)
         s.bind((0, 0))
         s.sendto(b"".join(batch), (0, 0))
         while waiting:
