@@ -141,3 +141,8 @@ gateway's own state.
    LAN is out of reach: a public-addressed LAN, hairpin NAT and 1:1 NAT
    still reach. F4, vsock isn't per network namespace: documented; a
    seccomp filter in bwrap is a later option.
+   Round 2: F5, local prefixes are taken only from the Local and Main
+   tables and none shorter than /8 (a transparent proxy's policy table holds
+   a local 0.0.0.0/0 for marked packets, which refused the whole internet
+   while the self-test, which only checks DNS, still passed); single
+   addresses still come from every table.

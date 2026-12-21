@@ -166,6 +166,21 @@ def test_sandbox_net_host_addresses_from_the_routing_table(tmp_path):
     assert sbx.host_ipv4_addresses(str(trie)) == ["172.17.0.1", "203.0.113.5", "198.51.100.0/24"]
 
 
+def test_sandbox_net_policy_tables_give_addresses_not_prefixes(tmp_path, caplog):
+    """Review F5: a transparent proxy's table 100 (ip rule fwmark 1 table 100;
+    ip route add local 0.0.0.0/0 dev lo table 100) must not refuse the
+    internet; a VRF's own address still counts; a too-wide local prefix in
+    the main tables is skipped with a warning."""
+    trie = tmp_path / "fib_trie"
+    trie.write_text("Id 100:\n  +-- 0.0.0.0/0 2 0 2\n     |-- 0.0.0.0\n        /0 host LOCAL\n"
+                    "     |-- 47.0.0.0\n        /16 host LOCAL\n"
+                    "Id 200:\n     |-- 45.0.0.9\n        /32 host LOCAL\n"
+                    "Local:\n     |-- 46.0.0.0\n        /4 host LOCAL\n     |-- 46.0.0.5\n        /32 host LOCAL\n"
+                    "Main:\n     |-- 0.0.0.0\n        /0 universe UNICAST\n")
+    assert sbx.host_ipv4_addresses(str(trie)) == ["45.0.0.9", "46.0.0.5"]
+    assert "46.0.0.0/4" in caplog.text
+
+
 def test_sandbox_net_rules_skip_what_is_blocked_anyway():
     nets = sandbox_net.refused(["10.1.2.3", "172.17.0.1", "45.0.0.9", "45.0.0.8", "46.1.0.0/16", "46.1.2.3"])
     assert [str(n) for n in nets[len(sandbox_net.BLOCKED):]] == ["45.0.0.8/31", "46.1.0.0/16"]

@@ -170,20 +170,37 @@ def _is_ipv4(addr: str) -> bool:
         return False
 
 
+MIN_LOCAL_PREFIX = 8
+
+
 def host_ipv4_addresses(trie: str = "/proc/net/fib_trie") -> list[str]:
     """What the host answers on over IPv4, but loopback: its own addresses on
     any interface, up or down, and whole prefixes it treats as local (a
     `local` route, AnyIP: "a.b.c.0/24"). From the kernel's routing table, so
-    no ip program is needed."""
-    found, last = [], ""
+    no ip program is needed. Single addresses come from every table (VRFs
+    included); prefixes only from the Local and Main tables, and none
+    shorter than /MIN_LOCAL_PREFIX: a transparent proxy's policy table
+    holds a local 0.0.0.0/0 for marked packets only (review F5), which would
+    refuse the whole internet."""
+    found, last, table = [], "", ""
     with open(trie) as f:
         for line in f:
+            if line[:1] not in (" ", "") and line.rstrip().endswith(":"):
+                table = line.strip()[:-1]
+                continue
             fields = line.split()
             if len(fields) == 2 and fields[0] == "|--":
                 last = fields[1]
             elif (len(fields) == 3 and fields[1:] == ["host", "LOCAL"] and fields[0].startswith("/")
                   and not last.startswith("127.")):
-                found.append(last if fields[0] == "/32" else f"{last}{fields[0]}")
+                if fields[0] == "/32":
+                    found.append(last)
+                elif table not in ("Local", "Main"):
+                    continue
+                elif int(fields[0][1:]) < MIN_LOCAL_PREFIX:
+                    log.warning("Not keeping the sandbox from local prefix %s%s: too wide", last, fields[0])
+                else:
+                    found.append(f"{last}{fields[0]}")
     return list(dict.fromkeys(found))
 
 
