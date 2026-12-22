@@ -2141,6 +2141,59 @@ depends = ["G8.11"]
 draft = true
 
 [[goal]]
+id = "G8.14"
+milestone = "M8"
+title = "The sandbox self-test proves the packet filter; vsock and IPv6 are refused"
+outcome = "Follow-up to G8.13, owner 2026-12-21. (1) The self-test proves the packet filter is active on any host, not only through the host's own addresses: inside the sandbox a UDP send to a fixed private address must fail with EPERM, which only the namespace's own filter returns (a missing filter gives success or no route, and a real LAN device can't answer with it); anything else fails the self-test, so those conversations are unavailable. (2) A test runs, from inside the real sandbox, attempts to change the filter (flush or delete the tables, add an accept rule, add a table; from a new user and network namespace, which the kernel allows, rejoin the filtered namespace) and requires each to be refused, with the filter still in force afterwards. (3) bwrap gets a seccomp filter (--seccomp FD, classic BPF built by hollerback in the standard library, no libseccomp) that refuses socket(AF_VSOCK) and socketpair(AF_VSOCK) with EAFNOSUPPORT, and refuses every syscall made through a non-native ABI (x32, i386 socketcall, which can't be inspected); vsock isn't per network namespace, so on a virtual machine the sandbox could reach the hypervisor's or the VM's vsock services. Supported on x86_64 only (owner, 2026-12-21: hollerback is not installed elsewhere); on any other architecture those conversations are unavailable, and the log says why. The self-test checks that a vsock socket is refused. (4) G8.13 review F1 (laptop, owner approved): IPv6 doesn't rest on pasta's --ipv4-only alone: the filter also drops every IPv6 packet leaving the namespace except on its loopback (an inet or ip6 chain), so a pasta regression can't open it. (5) G8.13 review F3: the host's addresses are read again, and the command line rebuilt, each time the sandboxed agent is started, including a restart after it exits, not only at gateway start. README and decisions/sandbox.md updated; the vsock caveat goes."
+depends = ["G8.13"]
+paths = ["src/hollerback", "tests", "README.md"]
+
+  [[goal.check]]
+  id = "proves-filter"
+  desc = "test *sandbox_filter_proof*: the self-test passes with the filter; with the filter replaced by a pass-through it fails, naming the filter, on a stand-in host with no extra addresses; a UDP send that succeeds or gets any other error also fails it"
+  run = "uv run pytest -q -k sandbox_filter_proof"
+
+  [[goal.check]]
+  id = "tamper"
+  desc = "test *sandbox_net_tamper*: from inside the real sandbox, deleting either table, adding an accept rule or a table are refused; a new user and network namespace can't rejoin the filtered namespace and has no route out; a private address is still refused afterwards"
+  run = "uv run pytest -q -k sandbox_net_tamper"
+
+  [[goal.check]]
+  id = "vsock"
+  desc = "test *sandbox_vsock*: in the real sandbox socket(AF_VSOCK) and socketpair(AF_VSOCK) fail with EAFNOSUPPORT while AF_INET and AF_UNIX work; a 32-bit or x32 syscall is refused; the BPF program is checked for x86_64; an unsupported architecture makes those conversations unavailable with a logged reason; the self-test fails if vsock isn't refused"
+  run = "uv run pytest -q -k sandbox_vsock"
+
+  [[goal.check]]
+  id = "ipv6"
+  desc = "test *sandbox_net_ipv6*: with the real filter and pasta run without --ipv4-only, an IPv6 connection or UDP send to the host's link-local and global addresses gets nothing through, while the namespace's ::1 works; without the filter the same probe reaches the host"
+  run = "uv run pytest -q -k sandbox_net_ipv6"
+
+  [[goal.check]]
+  id = "restart"
+  desc = "test *sandbox_net_restart*: a sandboxed agent restarted after exiting gets a command line built anew, with a host address added since the first start in its filter"
+  run = "uv run pytest -q -k sandbox_net_restart"
+
+  [[goal.check]]
+  id = "real-bwrap"
+  desc = "test *sandbox_real* and *sandbox_net*: the G8.7 and G8.13 tests still pass"
+  run = "uv run pytest -q -k 'sandbox_real or sandbox_net'"
+
+  [[goal.check]]
+  id = "docs"
+  desc = "README describes the filter proof and the seccomp filter, and no longer lists vsock as uncovered; decisions/sandbox.md records G8.14"
+  run = "grep -q 'seccomp' README.md && grep -q 'G8.14' docs/roadmap/decisions/sandbox.md && ! grep -q 'Nor does the filter cover vsock' README.md"
+
+  [[goal.check]]
+  id = "tests"
+  desc = "full suite passes"
+  run = "uv run pytest -q"
+
+  [[goal.check]]
+  id = "live"
+  kind = "manual"
+  desc = "on the owner's gateway with agent.backend acp-stdio: hollerback doctor's sandbox self-test passes, a sandboxed agent still answers, and in the sandbox a vsock socket is refused"
+
+[[goal]]
 id = "G8.GATE"
 milestone = "M8"
 title = "M8 exit gate"

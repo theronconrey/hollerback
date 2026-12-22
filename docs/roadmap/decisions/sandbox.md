@@ -148,3 +148,30 @@ gateway's own state.
    addresses still come from every table.
    Round 3: approved; F6 (nit), the README now says which local prefixes
    are read, and the too-wide warning is logged once per prefix.
+9. **Hardening** (G8.14, owner 2026-12-21, with the laptop's G8.13 review
+   F1-F3). The self-test proves the packet filter on any host: UDP sends to
+   three private addresses must fail with EPERM, which only the namespace's
+   filter gives (a missing filter sends; anything else fails too), instead
+   of relying on the host having extra addresses to probe. IPv6 is dropped
+   by the filter as well (an ip6 table, policy drop, loopback only), so it
+   no longer rests on pasta's --ipv4-only alone; the table is skipped only
+   where the kernel has no IPv6. The helper installs a seccomp filter
+   (classic BPF built in the standard library, through prctl, checked in
+   /proc/self/status) before exec'ing bwrap: socket/socketpair(AF_VSOCK)
+   get EAFNOSUPPORT, io_uring ENOSYS (IORING_OP_SOCKET would bypass the
+   socket check), and any other ABI (i386 socketcall can't be inspected;
+   x32) kills the process. Rejected: bwrap --seccomp FD (the descriptor
+   would have to survive pasta, which closes what it inherits). x86_64
+   only (owner: hollerback is not installed elsewhere); other machines get
+   the unavailable reply. Nested user and network namespaces stay allowed:
+   they are empty and can't rejoin the filtered namespace (tested);
+   refusing them is a later option. The agent's command line is built at
+   every spawn, so a restart picks up the host's addresses as they are then.
+   Review round 1: F1, the self-test required only "Seccomp: 2", which a
+   filter inherited from systemd or a container also gives; it now needs
+   exactly one filter more inside than the gateway has. F2, the IPv6 test
+   probes link-local addresses too. F3, the README lists the kernel
+   requirements (seccomp filters, Linux 5.9+, nf_tables IPv6). F4, IPv6 is
+   detected by asking for an IPv6 socket, which loads IPv6 if it is a
+   module not loaded yet (the missing /proc file let the table be skipped
+   while anyone in the sandbox could load IPv6 the same way).

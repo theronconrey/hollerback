@@ -183,7 +183,7 @@ reply. Not built with `agent.typing: false` or an agent backend.
   `setpriv --pdeathsig KILL -- unshare --user --map-current-user --pid --mount-proc --fork
   --kill-child -- unshare --fork -- pasta --config-net --ipv4-only -t none -u none -T none -U none
   --map-host-loopback none --no-map-gw --dns-forward 169.254.1.53 --dns-host <ns> -- unshare --fork -- NET_FILTER --`
-  (review F1: no host loopback, e.g. signal-cli's 8080; never pasta's defaults; G8.13: `NET_FILTER` runs `sandbox_net.py`, stdlib only, which loads an nftables output filter over netlink, refusing private ranges and the host's own IPv4 addresses except the DNS forwarder's port 53, then execs bwrap; not loadable = nothing runs; routes don't hold against SO_BINDTODEVICE),
+  (review F1: no host loopback, e.g. signal-cli's 8080; never pasta's defaults; G8.13: `NET_FILTER` runs `sandbox_net.py`, stdlib only, which loads an nftables output filter over netlink, refusing private ranges and the host's own IPv4 addresses except the DNS forwarder's port 53, then execs bwrap; not loadable = nothing runs; routes don't hold against SO_BINDTODEVICE; G8.14: it also drops all IPv6 but lo (table hollerback6, skipped only without /proc/net/if_inet6) and installs a seccomp filter (refuses AF_VSOCK socket/socketpair, io_uring, other ABIs; x86_64 only, else unavailable), checked in /proc/self/status; the self-test needs EPERM for UDP to `FILTER_PROOF` and Seccomp 2; the agent's command line is rebuilt at every spawn (`spawn` callable)),
   with our resolv.conf bound over the system's. pasta's own PID namespace is
   what kills the sandbox with the gateway (a pdeathsig on pasta is cleared
   by its SELinux domain change; the self-test proves the lifeline). pasta's

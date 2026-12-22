@@ -1203,9 +1203,12 @@ def test_sandbox_real_no_ipv6_or_host_addresses(env):
 
 
 @real_bwrap
-def test_sandbox_real_v6_host_listener_reached_without_ipv4_only(env):
+def test_sandbox_real_v6_host_listener_reached_without_ipv4_only(env, monkeypatch):
     """The probe itself works: without --ipv4-only, if the host has an IPv6
-    link-local address, the [::] listener is reached through it (F8's hole)."""
+    link-local address, the [::] listener is reached through it (F8's hole).
+    Without the packet filter too, which drops IPv6 since G8.14 (see
+    test_sandbox_net_ipv6_dropped_even_if_pasta_passes_it)."""
+    monkeypatch.setattr(sbx, "NET_FILTER", (env.passthrough("no-filter"),))
     links = [a for a in sbx.host_addresses() if "%" in a]
     if not links:
         pytest.skip("this host has no IPv6 link-local address")
