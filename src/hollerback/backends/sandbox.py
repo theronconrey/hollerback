@@ -36,7 +36,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from ..config import path_contains
-from .sandbox_net import SUPPORTED_MACHINE
+from .sandbox_net import SECCOMP_LAYERS, SUPPORTED_MACHINE
 from .sandbox_net import _seccomp_filters as seccomp_filters
 
 log = logging.getLogger(__name__)
@@ -822,8 +822,12 @@ if [ -n "$proof" ]; then
     err=$(LC_ALL=C bash -c "exec 4<>/dev/udp/$h/9 && printf x >&4" 2>&1) && { echo "UNFILTERED $h sent"; exit 11; }
     case "$err" in *"Operation not permitted"*) ;; *) echo "UNFILTERED $h ${err##*: }"; exit 11 ;; esac
   done
-  # exactly one filter more than the gateway's own (review F1): one
-  # inherited from systemd or a container doesn't count as hollerback's
+  # G8.16: no new user namespace (bwrap's filter); refused at unshare
+  # itself, not later at the uid map
+  err=$(LC_ALL=C unshare --user true 2>&1) && { echo "USERNS allowed"; exit 13; }
+  case "$err" in *"unshare failed: Operation not permitted"*) ;; *) echo "USERNS ${err##*: }"; exit 13 ;; esac
+  # exactly the filters hollerback adds on top of the gateway's own (review
+  # F1): one inherited from systemd or a container doesn't count as ours
   [ "$(sed -n 's/^Seccomp_filters:[[:space:]]*//p' /proc/self/status)" = "$filters" ] || { echo "NOSECCOMP"; exit 12; }
 fi
 echo OK
@@ -888,7 +892,7 @@ def self_test(box: Bwrap, owner_home: str | Path, env: dict[str, str],
         port = gw = name = filters = ""
         if network:
             try:  # the sandbox must have the helper's on top of whatever we run under
-                filters = str(seccomp_filters() + 1)
+                filters = str(seccomp_filters() + SECCOMP_LAYERS)
             except (OSError, ValueError) as e:
                 return f"the self-test can't read this process's seccomp filters ({e})"
             if not os.path.exists("/bin/bash") and not shutil.which("bash"):
@@ -925,7 +929,10 @@ def self_test(box: Bwrap, owner_home: str | Path, env: dict[str, str],
             return (f"the sandbox's packet filter is not in force: a UDP send to a private address was not "
                     f"refused ({out.removeprefix('UNFILTERED ')})")
         if r.returncode == 12:
-            return "the sandbox's seccomp filter (vsock, io_uring, other ABIs) is not in force"
+            return "the sandbox's seccomp filters (vsock, io_uring, other ABIs, user namespaces) are not in force"
+        if r.returncode == 13:
+            return (f"the sandbox can make a new user namespace: bwrap's seccomp filter is not in force "
+                    f"({out.removeprefix('USERNS ')})")
         if r.returncode == 8:
             return f"names don't resolve in the sandbox ({name}), though they do on the host"
         if r.returncode != 0 or out != "OK":

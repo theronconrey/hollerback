@@ -226,7 +226,8 @@ def _ns_or_skip():
 
 def filter_without(env, part):
     """A NET_FILTER that loads the real filter but leaves out one part
-    ("seccomp": no seccomp filter) or all of it ("all": a pass-through)."""
+    ("seccomp": no seccomp filter; "userns": bwrap's filter allows everything)
+    or all of it ("all": a pass-through)."""
     if part == "all":
         return (env.passthrough("no-filter"),)
     path = env.tmp / "bin" / "partial-filter.py"
@@ -234,7 +235,8 @@ def filter_without(env, part):
     path.write_text("import importlib.util, sys\n"
                     f"spec = importlib.util.spec_from_file_location('n', {sandbox_net.__file__!r})\n"
                     "n = importlib.util.module_from_spec(spec); spec.loader.exec_module(n)\n"
-                    "n.install_seccomp = lambda: None\n"
+                    + {"seccomp": "n.install_seccomp = lambda: None\n",
+                       "userns": "n.userns_program = lambda: [(n.RET_K, 0, 0, n.RET_ALLOW)]\n"}[part] +
                     "sys.exit(n.main(sys.argv[1:]))\n")
     return (sys.executable, "-I", "-S", str(path))
 
@@ -310,14 +312,17 @@ for what, msgs in attempts.items():
         print("refused", what)
     except OSError as e:
         print("ERROR", what, e)
-# a new user namespace (allowed) gives capabilities only over namespaces it
-# makes: a new network namespace is empty, and the filtered one can't be
-# joined or changed from there
+# G8.16: no new user namespace. Were one allowed, it would give capabilities
+# only over namespaces it makes: a new network namespace is empty, and the
+# filtered one can't be joined or changed from there
 own = os.open("/proc/self/ns/net", os.O_RDONLY)
 sys.stdout.flush()
 pid = os.fork()
 if pid == 0:
-    os.unshare(os.CLONE_NEWUSER | os.CLONE_NEWNET)
+    try:
+        os.unshare(os.CLONE_NEWUSER | os.CLONE_NEWNET)
+    except PermissionError:
+        print("refused new user namespace", flush=True); os._exit(0)
     try:
         n.load(attempts["delete table"]); n.load([(2, 0, n._text(1, n.TABLE), v4)])
     except OSError:
@@ -348,7 +353,8 @@ def test_sandbox_net_tamper_is_refused_from_inside(env):  # noqa: F811
     r = subprocess.run(box.argv([PY, "-I", "-S", "-c", _TAMPER, sandbox_net.__file__]), capture_output=True,
                        text=True, env=sbx.sandbox_env(box.home, box.path, []), timeout=30)
     lines = r.stdout.splitlines()
-    assert len(lines) == 7 and all(line.startswith("refused") for line in lines), r.stdout + r.stderr
+    assert len(lines) == 6 and all(line.startswith("refused") for line in lines), r.stdout + r.stderr
+    assert "refused new user namespace" in lines, r.stdout
 
 
 # ── vsock and the seccomp filter ─────────────────────────────────────────────
@@ -397,6 +403,8 @@ def _run_bpf(prog, nr, arch=sandbox_net.AUDIT_ARCH_X86_64, args=(0,) * 6):
             pc += jt if acc == k else jf
         elif code == sandbox_net.JGE_K:
             pc += jt if acc >= k else jf
+        elif code == sandbox_net.JSET_K:
+            pc += jt if acc & k else jf
         elif code == sandbox_net.RET_K:
             return k
         else:
@@ -445,6 +453,124 @@ def test_sandbox_vsock_self_test_fails_without_seccomp(env, monkeypatch):  # noq
     box = real_box(env)
     reason = sbx.self_test(box, env.home, sbx.sandbox_env(box.home, box.path, []))
     assert reason and "seccomp filter" in reason and "not in force" in reason, reason
+
+
+# ── nested user namespaces (G8.16) ───────────────────────────────────────────
+
+_USERNS = r'''
+import ctypes, os, subprocess, threading
+libc = ctypes.CDLL(None, use_errno=True)
+libc.syscall.restype = ctypes.c_long
+def errno_of(f):
+    try:
+        f(); return "ok"
+    except OSError as e:
+        return str(e.errno)
+print("unshare user", errno_of(lambda: os.unshare(os.CLONE_NEWUSER)))
+print("unshare user+net", errno_of(lambda: os.unshare(os.CLONE_NEWUSER | os.CLONE_NEWNET)))
+print("unshare net", errno_of(lambda: os.unshare(os.CLONE_NEWNET)))  # no capabilities
+# raw clone(CLONE_NEWUSER | SIGCHLD): a child would exit at once
+r = libc.syscall(56, 0x10000000 | 17, 0, 0, 0, 0)
+if r == 0:
+    os._exit(0)
+print("clone user", ctypes.get_errno() if r < 0 else "ok")
+r = libc.syscall(435, ctypes.create_string_buffer(88), 88)
+if r == 0:
+    os._exit(0)
+print("clone3", ctypes.get_errno() if r < 0 else "ok")
+own = os.open("/proc/self/ns/net", os.O_RDONLY)
+print("setns net", errno_of(lambda: os.setns(own, os.CLONE_NEWNET)))
+pid = os.fork()
+if pid == 0:
+    os._exit(7)
+print("fork", os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]))
+got = []
+t = threading.Thread(target=lambda: got.append(1)); t.start(); t.join()
+print("thread", len(got))
+print("subprocess", subprocess.run(["/bin/true"]).returncode)
+r = subprocess.run(["unshare", "--user", "true"], capture_output=True, text=True, env={"LC_ALL": "C", "PATH": "/usr/bin:/bin"})
+print("unshare-cmd", f"{r.returncode}:{'unshare failed: Operation not permitted' in r.stderr}")
+'''
+
+
+@real_bwrap
+@needs_py
+def test_sandbox_userns_refused_while_fork_and_threads_work(env):  # noqa: F811
+    if platform.machine() != "x86_64":
+        pytest.skip("the seccomp filter is for x86_64")
+    box = real_box(env)
+    r = subprocess.run(box.argv([PY, "-I", "-S", "-c", _USERNS]), capture_output=True, text=True,
+                       env=sbx.sandbox_env(box.home, box.path, []), timeout=30)
+    got = dict(line.rsplit(" ", 1) for line in r.stdout.splitlines())
+    assert got == {"unshare user": "1", "unshare user+net": "1", "unshare net": "1", "clone user": "1",
+                   "clone3": "38", "setns net": "1", "fork": "7", "thread": "1", "subprocess": "0",
+                   "unshare-cmd": "1:True"}, r.stdout + r.stderr
+
+
+_NODE = r'''
+const { Worker } = require("worker_threads");
+const { execFileSync } = require("child_process");
+execFileSync("/bin/true");
+const w = new Worker("require('worker_threads').parentPort.postMessage(6 * 7)", { eval: true });
+w.on("message", (m) => { console.log("worker " + m); w.terminate(); });
+w.on("error", (e) => { console.log("worker error " + e); process.exit(3); });
+'''
+
+
+@real_bwrap
+def test_sandbox_userns_node_runs_threads_and_children(env):  # noqa: F811
+    node = shutil.which("node", path="/usr/bin")
+    if not node:
+        pytest.skip("needs /usr/bin/node")
+    box = real_box(env)
+    r = subprocess.run(box.argv([node, "-e", _NODE]), capture_output=True, text=True,
+                       env=sbx.sandbox_env(box.home, box.path, []), timeout=60)
+    assert r.returncode == 0 and r.stdout.strip() == "worker 42", r.stdout + r.stderr
+
+
+def test_sandbox_userns_bpf_program():
+    n, prog = sandbox_net, sandbox_net.userns_program()
+    eperm, enosys = n.RET_ERRNO | n.EPERM, n.RET_ERRNO | n.ENOSYS
+    for nr in (n.NR_UNSHARE, n.NR_CLONE):
+        assert _run_bpf(prog, nr, args=(n.CLONE_NEWUSER, 0, 0, 0, 0, 0)) == eperm
+        assert _run_bpf(prog, nr, args=(n.CLONE_NEWUSER | 0x40000000 | 17, 0, 0, 0, 0, 0)) == eperm
+        assert _run_bpf(prog, nr, args=(0x1_0000_0000 | n.CLONE_NEWUSER, 0, 0, 0, 0, 0)) == eperm
+    # fork and threads: glibc's clone flags without CLONE_NEWUSER
+    assert _run_bpf(prog, n.NR_CLONE, args=(0x01200011, 0, 0, 0, 0, 0)) == n.RET_ALLOW
+    assert _run_bpf(prog, n.NR_CLONE, args=(0x003D0F00, 0, 0, 0, 0, 0)) == n.RET_ALLOW
+    assert _run_bpf(prog, n.NR_UNSHARE, args=(0x00000200, 0, 0, 0, 0, 0)) == n.RET_ALLOW  # CLONE_FS
+    assert _run_bpf(prog, n.NR_CLONE3) == enosys
+    assert _run_bpf(prog, 57) == n.RET_ALLOW  # fork
+    assert _run_bpf(prog, 308) == n.RET_ALLOW  # setns: needs capabilities the sandbox hasn't
+    assert _run_bpf(prog, n.X32_SYSCALL_BIT | 272, args=(n.CLONE_NEWUSER, 0, 0, 0, 0, 0)) == n.RET_KILL_PROCESS
+    assert _run_bpf(prog, 310, arch=0x40000003) == n.RET_KILL_PROCESS  # i386 unshare
+    assert all(jt >= 0 and jf >= 0 for _, jt, jf, _ in prog)
+
+
+def test_sandbox_userns_helper_hands_bwrap_the_filter(monkeypatch):
+    monkeypatch.setattr(sandbox_net, "load", lambda msgs: None)
+    monkeypatch.setattr(sandbox_net, "install_seccomp", lambda: None)
+    ran = []
+    monkeypatch.setattr(sandbox_net.os, "execv", lambda path, argv: ran.append(argv))
+    sandbox_net.main(["169.254.1.53", "--", "/usr/bin/bwrap", "--die-with-parent", "--", "agent"])
+    argv, = ran
+    assert argv[0] == "/usr/bin/bwrap" and argv[1] == "--add-seccomp-fd" and argv[3:] == ["--die-with-parent", "--", "agent"]
+    fd = int(argv[2])
+    try:
+        assert os.get_inheritable(fd)
+        data = os.read(fd, 1 << 16)
+        assert data == b"".join(struct.pack("=HBBI", *i) for i in sandbox_net.userns_program())
+        assert os.read(fd, 10) == b""  # closed for writing: bwrap reads to the end
+    finally:
+        os.close(fd)
+
+
+@real_bwrap
+def test_sandbox_userns_self_test_fails_without_it(env, monkeypatch):  # noqa: F811
+    monkeypatch.setattr(sbx, "NET_FILTER", filter_without(env, "userns"))
+    box = real_box(env)
+    reason = sbx.self_test(box, env.home, sbx.sandbox_env(box.home, box.path, []))
+    assert reason and "new user namespace" in reason and "not in force" in reason, reason
 
 
 # ── IPv6 ─────────────────────────────────────────────────────────────────────
