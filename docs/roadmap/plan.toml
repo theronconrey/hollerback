@@ -2194,6 +2194,44 @@ paths = ["src/hollerback", "tests", "README.md"]
   desc = "on the owner's gateway with agent.backend acp-stdio: hollerback doctor's sandbox self-test passes, a sandboxed agent still answers, and in the sandbox a vsock socket is refused"
 
 [[goal]]
+id = "G8.16"
+milestone = "M8"
+title = "The sandbox can't create nested user namespaces"
+outcome = "Follow-up to G8.14, owner 2026-12-22. Inside the sandbox a new user namespace could be made (no uid map, but every capability over itself, and with them kernel code behind many local privilege escalations). A second seccomp filter, which bwrap loads just before the agent (--add-seccomp-fd, a pipe written by the helper after pasta), gives unshare and clone with CLONE_NEWUSER EPERM and clone3 ENOSYS (its flags can't be read; glibc falls back to clone); other ABIs are killed as in G8.14. fork, threads, subprocesses and node's worker threads keep working. The self-test requires unshare --user to be refused at unshare itself and exactly two filters more than the gateway's, else those conversations are unavailable. Claude Code's own Bash sandbox already couldn't run inside (tested), so nothing that worked is lost. README, CLAUDE.md and decisions/sandbox.md item 10."
+depends = ["G8.14"]
+paths = ["src/hollerback", "tests", "README.md"]
+
+  [[goal.check]]
+  id = "userns"
+  desc = "test *sandbox_userns*: in the real sandbox unshare(CLONE_NEWUSER), with or without CLONE_NEWNET, and a raw clone(CLONE_NEWUSER) fail with EPERM, unshare --user fails at unshare, clone3 gets ENOSYS, setns is refused; fork, a thread and a subprocess work; node runs a worker thread and a child process; the BPF program is interpreted (flag bit in the low word, high bits, other ABIs, clone3, fork's and threads' flags allowed); the helper hands bwrap the program on an inheritable fd; the self-test fails, naming it, when bwrap's filter allows everything"
+  run = "uv run pytest -q -k sandbox_userns"
+
+  [[goal.check]]
+  id = "tamper"
+  desc = "test *sandbox_net_tamper*: changes to the filter from inside are refused, and so is a new user namespace"
+  run = "uv run pytest -q -k sandbox_net_tamper"
+
+  [[goal.check]]
+  id = "real-bwrap"
+  desc = "test *sandbox_real*, *sandbox_net*, *sandbox_vsock* and *sandbox_filter_proof*: the G8.7, G8.13 and G8.14 tests still pass"
+  run = "uv run pytest -q -k 'sandbox_real or sandbox_net or sandbox_vsock or sandbox_filter_proof'"
+
+  [[goal.check]]
+  id = "docs"
+  desc = "README describes the user namespace filter and bwrap 0.5; CLAUDE.md and decisions/sandbox.md record G8.16"
+  run = "grep -q 'CLONE_NEWUSER' README.md && grep -q 'bubblewrap 0.5 or later' README.md && grep -q 'G8.16' CLAUDE.md && grep -q 'G8.16' docs/roadmap/decisions/sandbox.md"
+
+  [[goal.check]]
+  id = "tests"
+  desc = "full suite passes"
+  run = "uv run pytest -q"
+
+  [[goal.check]]
+  id = "live"
+  kind = "manual"
+  desc = "on the owner's gateway with agent.backend acp-stdio: hollerback doctor's sandbox self-test passes, a sandboxed agent still answers and runs Bash, and unshare --user true fails there"
+
+[[goal]]
 id = "G8.GATE"
 milestone = "M8"
 title = "M8 exit gate"
