@@ -8,7 +8,9 @@ namespace, between pasta and bwrap:
     python -I -S sandbox_net.py DNS-ADDRESS [HOST-ADDRESS ...] -- COMMAND ...
 
 It loads an nftables ruleset, installs a seccomp filter (G8.14) and execs
-COMMAND; if either can't be put in place it exits without running it.
+COMMAND, which is bwrap, with a second filter for bwrap to load last (G8.16:
+no new user namespaces, --add-seccomp-fd); if any of them can't be put in
+place it exits without running it.
 The seccomp filter refuses vsock sockets (AF_VSOCK is not per network
 namespace: on a virtual machine it reaches the hypervisor's and the VM's
 vsock services), io_uring (which can open sockets without the socket
@@ -223,49 +225,115 @@ AUDIT_ARCH_X86_64 = 0xC000003E
 X32_SYSCALL_BIT = 0x40000000
 NR_SOCKET, NR_SOCKETPAIR = 41, 53  # x86_64
 NR_IO_URING = (425, 426, 427)  # io_uring_setup, _enter, _register
+NR_CLONE, NR_UNSHARE, NR_CLONE3 = 56, 272, 435  # x86_64 (G8.16)
+CLONE_NEWUSER = 0x10000000
 AF_VSOCK = 40
-EAFNOSUPPORT, ENOSYS = 97, 38
+EPERM, EAFNOSUPPORT, ENOSYS = 1, 97, 38
 RET_KILL_PROCESS, RET_ERRNO, RET_ALLOW = 0x80000000, 0x00050000, 0x7FFF0000
-LD_ABS_W, JEQ_K, JGE_K, RET_K = 0x20, 0x15, 0x35, 0x06
+LD_ABS_W, JEQ_K, JGE_K, JSET_K, RET_K = 0x20, 0x15, 0x35, 0x45, 0x06
 PR_SET_SECCOMP, SECCOMP_MODE_FILTER = 22, 2
 SUPPORTED_MACHINE = "x86_64"
+# filters a sandboxed process has on top of the gateway's: the helper's own
+# and the one bwrap loads from userns_fd()
+SECCOMP_LAYERS = 2
+
+
+class _Bpf:
+    """A tiny classic BPF assembler: jumps name labels, resolved by done()."""
+
+    def __init__(self):
+        self.prog, self.fixups, self.labels = [], [], {}
+
+    def op(self, code, k=0, jt=None, jf=None):  # jt/jf: label names, None = next
+        self.fixups.append((len(self.prog), jt, jf))
+        self.prog.append([code, 0, 0, k])
+
+    def label(self, name):
+        self.labels[name] = len(self.prog)
+
+    def other_abis_killed(self):
+        self.op(LD_ABS_W, 4)
+        self.op(JEQ_K, AUDIT_ARCH_X86_64, jf="kill")  # i386 and other ABIs
+        self.op(LD_ABS_W, 0)
+        self.op(JGE_K, X32_SYSCALL_BIT, jt="kill")  # x32
+
+    def done(self) -> list[tuple[int, int, int, int]]:
+        for i, jt, jf in self.fixups:
+            if self.prog[i][0] in (JEQ_K, JGE_K, JSET_K):
+                self.prog[i][1] = self.labels[jt] - i - 1 if jt else 0
+                self.prog[i][2] = self.labels[jf] - i - 1 if jf else 0
+        return [tuple(i) for i in self.prog]
 
 
 def seccomp_program() -> list[tuple[int, int, int, int]]:
     """The filter as (code, jt, jf, k) instructions (x86_64)."""
-    prog, fixups = [], []
-
-    def op(code, k=0, jt=None, jf=None):  # jt/jf: label names, None = next
-        fixups.append((len(prog), jt, jf))
-        prog.append([code, 0, 0, k])
-    labels = {}
-
-    def label(name):
-        labels[name] = len(prog)
-    op(LD_ABS_W, 4)
-    op(JEQ_K, AUDIT_ARCH_X86_64, jf="kill")  # i386 and other ABIs
-    op(LD_ABS_W, 0)
-    op(JGE_K, X32_SYSCALL_BIT, jt="kill")  # x32
-    op(JEQ_K, NR_SOCKET, jt="domain")
-    op(JEQ_K, NR_SOCKETPAIR, jt="domain")
+    b = _Bpf()
+    b.other_abis_killed()
+    b.op(JEQ_K, NR_SOCKET, jt="domain")
+    b.op(JEQ_K, NR_SOCKETPAIR, jt="domain")
     for nr in NR_IO_URING:
-        op(JEQ_K, nr, jt="nosys")
-    op(RET_K, RET_ALLOW)
-    label("domain")
-    op(LD_ABS_W, 16)  # args[0], the low 32 bits: the kernel reads an int
-    op(JEQ_K, AF_VSOCK, jt="nosupport")
-    op(RET_K, RET_ALLOW)
-    label("nosupport")
-    op(RET_K, RET_ERRNO | EAFNOSUPPORT)
-    label("nosys")
-    op(RET_K, RET_ERRNO | ENOSYS)
-    label("kill")
-    op(RET_K, RET_KILL_PROCESS)
-    for i, jt, jf in fixups:
-        if prog[i][0] in (JEQ_K, JGE_K):
-            prog[i][1] = labels[jt] - i - 1 if jt else 0
-            prog[i][2] = labels[jf] - i - 1 if jf else 0
-    return [tuple(i) for i in prog]
+        b.op(JEQ_K, nr, jt="nosys")
+    b.op(RET_K, RET_ALLOW)
+    b.label("domain")
+    b.op(LD_ABS_W, 16)  # args[0], the low 32 bits: the kernel reads an int
+    b.op(JEQ_K, AF_VSOCK, jt="nosupport")
+    b.op(RET_K, RET_ALLOW)
+    b.label("nosupport")
+    b.op(RET_K, RET_ERRNO | EAFNOSUPPORT)
+    b.label("nosys")
+    b.op(RET_K, RET_ERRNO | ENOSYS)
+    b.label("kill")
+    b.op(RET_K, RET_KILL_PROCESS)
+    return b.done()
+
+
+def userns_program() -> list[tuple[int, int, int, int]]:
+    """G8.16: the filter bwrap loads just before it runs the agent (after its
+    own namespaces are set up): no new user namespace. unshare and clone with
+    CLONE_NEWUSER get EPERM (both take the flags as their first argument on
+    x86_64, CLONE_NEWUSER in the low 32 bits); clone3 passes its flags in
+    memory the filter can't read, so it gets ENOSYS, and glibc falls back to
+    clone. Without a user namespace no other namespace can be made either:
+    the sandbox has no capabilities. setns needs them too."""
+    b = _Bpf()
+    b.other_abis_killed()
+    b.op(JEQ_K, NR_UNSHARE, jt="flags")
+    b.op(JEQ_K, NR_CLONE, jt="flags")
+    b.op(JEQ_K, NR_CLONE3, jt="nosys")
+    b.op(RET_K, RET_ALLOW)
+    b.label("flags")
+    b.op(LD_ABS_W, 16)  # args[0], low 32 bits
+    b.op(JSET_K, CLONE_NEWUSER, jt="perm")
+    b.op(RET_K, RET_ALLOW)
+    b.label("perm")
+    b.op(RET_K, RET_ERRNO | EPERM)
+    b.label("nosys")
+    b.op(RET_K, RET_ERRNO | ENOSYS)
+    b.label("kill")
+    b.op(RET_K, RET_KILL_PROCESS)
+    return b.done()
+
+
+def _encode(prog) -> bytes:
+    return b"".join(struct.pack("=HBBI", *i) for i in prog)
+
+
+def userns_fd() -> int:
+    """The read end of a pipe holding userns_program(), inheritable, for
+    bwrap's --add-seccomp-fd (bwrap reads it to the end and closes it). The
+    program is far smaller than a pipe's buffer, so the write can't block."""
+    code = _encode(userns_program())
+    r, w = os.pipe()
+    try:
+        if os.write(w, code) != len(code):
+            raise OSError("short write of the user namespace filter")
+    except BaseException:
+        os.close(r)
+        raise
+    finally:
+        os.close(w)
+    os.set_inheritable(r, True)
+    return r
 
 
 def _seccomp_filters(status: str = "/proc/self/status") -> int:
@@ -283,7 +351,7 @@ def install_seccomp() -> None:
     import ctypes
     if platform.machine() != SUPPORTED_MACHINE:
         raise OSError(f"the sandbox's seccomp filter is for {SUPPORTED_MACHINE}, not {platform.machine()}")
-    code = b"".join(struct.pack("=HBBI", *i) for i in seccomp_program())
+    code = _encode(seccomp_program())
     buf = ctypes.create_string_buffer(code, len(code))
 
     class Fprog(ctypes.Structure):
@@ -310,6 +378,11 @@ def main(argv: list[str]) -> int:
         install_seccomp()
     except (OSError, AttributeError, ImportError) as e:
         print(f"the sandbox's seccomp filter could not be installed: {e}", file=sys.stderr)
+        return 1
+    try:  # COMMAND is bwrap: it loads this filter last, just before the agent
+        command = [command[0], "--add-seccomp-fd", str(userns_fd()), *command[1:]]
+    except OSError as e:
+        print(f"the sandbox's user namespace filter could not be prepared: {e}", file=sys.stderr)
         return 1
     # Python ignores these, and an ignored signal stays ignored across exec
     for sig in (signal.SIGPIPE, signal.SIGXFSZ):

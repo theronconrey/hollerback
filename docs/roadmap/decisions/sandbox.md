@@ -165,7 +165,7 @@ gateway's own state.
    only (owner: hollerback is not installed elsewhere); other machines get
    the unavailable reply. Nested user and network namespaces stay allowed:
    they are empty and can't rejoin the filtered namespace (tested);
-   refusing them is a later option. The agent's command line is built at
+   refusing them is a later option (done in G8.16, item 10). The agent's command line is built at
    every spawn, so a restart picks up the host's addresses as they are then.
    Review round 1: F1, the self-test required only "Seccomp: 2", which a
    filter inherited from systemd or a container also gives; it now needs
@@ -175,3 +175,26 @@ gateway's own state.
    detected by asking for an IPv6 socket, which loads IPv6 if it is a
    module not loaded yet (the missing /proc file let the table be skipped
    while anyone in the sandbox could load IPv6 the same way).
+
+10. **No nested user namespaces** (G8.16, owner 2026-12-22). Inside the
+   sandbox unshare(CLONE_NEWUSER) worked: no uid could be mapped (tested),
+   but the new namespace holds every capability over itself, which opens
+   kernel code (namespaced mounts, netfilter, ...) behind many past local
+   privilege escalations. A second classic BPF program refuses it: unshare
+   and clone with CLONE_NEWUSER in their first argument get EPERM, clone3
+   (whose flags are in memory the filter can't read) ENOSYS, so glibc falls
+   back to clone and fork and threads keep working (tested, node's worker
+   threads too). The helper writes it into a pipe after pasta and hands
+   the read end to bwrap with --add-seccomp-fd (bwrap 0.5+), so G8.14's
+   objection to --seccomp (an fd surviving pasta) doesn't apply; bwrap
+   loads it last, after its own namespaces, just before the agent. No other
+   namespace can be made without capabilities, and setns needs them too.
+   The self-test requires `unshare --user` to fail at unshare itself with
+   EPERM, and exactly two filters more than the gateway's. Claude Code's
+   own Bash sandbox (bubblewrap) already couldn't run inside (no uid map,
+   tested on borealis), so nothing that worked is lost. Rejected: bwrap
+   --unshare-user --disable-userns (another user namespace layer, a
+   different uid mapping, for the same result).
+   Review round 1: N1, a test now checks that bwrap closed the filter's
+   pipe before the agent starts and that bwrap's own pid 1, which the agent
+   can ptrace (Yama ptrace_scope 0), carries the same filters.
