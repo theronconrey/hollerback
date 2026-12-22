@@ -195,3 +195,6 @@ gateway's own state.
    tested on borealis), so nothing that worked is lost. Rejected: bwrap
    --unshare-user --disable-userns (another user namespace layer, a
    different uid mapping, for the same result).
+   Review round 1: N1, a test now checks that bwrap closed the filter's
+   pipe before the agent starts and that bwrap's own pid 1, which the agent
+   can ptrace (Yama ptrace_scope 0), carries the same filters.

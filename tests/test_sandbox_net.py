@@ -459,6 +459,20 @@ def test_sandbox_vsock_self_test_fails_without_seccomp(env, monkeypatch):  # noq
 
 _USERNS = r'''
 import ctypes, os, subprocess, threading
+# review N1: bwrap closed the filter's pipe before the agent, and its own
+# pid 1 (which the agent may ptrace) carries the filter too
+def link(fd):
+    try:
+        return os.readlink(f"/proc/self/fd/{fd}")
+    except FileNotFoundError:  # listdir's own directory fd, closed by now
+        return None
+extra = [link(fd) for fd in os.listdir("/proc/self/fd") if int(fd) > 2]
+print("extra-fds", ",".join(sorted(x for x in extra if x)) or "none")
+def filters(pid):
+    for line in open(f"/proc/{pid}/status"):
+        if line.startswith("Seccomp_filters:"):
+            return line.split()[1]
+print("pid1-filters", "same" if filters(1) == filters("self") else f"{filters(1)}-vs-{filters('self')}")
 libc = ctypes.CDLL(None, use_errno=True)
 libc.syscall.restype = ctypes.c_long
 def errno_of(f):
@@ -502,7 +516,7 @@ def test_sandbox_userns_refused_while_fork_and_threads_work(env):  # noqa: F811
     r = subprocess.run(box.argv([PY, "-I", "-S", "-c", _USERNS]), capture_output=True, text=True,
                        env=sbx.sandbox_env(box.home, box.path, []), timeout=30)
     got = dict(line.rsplit(" ", 1) for line in r.stdout.splitlines())
-    assert got == {"unshare user": "1", "unshare user+net": "1", "unshare net": "1", "clone user": "1",
+    assert got == {"extra-fds": "none", "pid1-filters": "same", "unshare user": "1", "unshare user+net": "1", "unshare net": "1", "clone user": "1",
                    "clone3": "38", "setns net": "1", "fork": "7", "thread": "1", "subprocess": "0",
                    "unshare-cmd": "1:True"}, r.stdout + r.stderr
 
