@@ -458,9 +458,10 @@ def test_sandbox_vsock_self_test_fails_without_seccomp(env, monkeypatch):  # noq
 # ── nested user namespaces (G8.16) ───────────────────────────────────────────
 
 _USERNS = r'''
-import ctypes, os, subprocess, threading
+import os
 # review N1: bwrap closed the filter's pipe before the agent, and its own
-# pid 1 (which the agent may ptrace) carries the filter too
+# pid 1 (which the agent may ptrace) carries the filter too. Listed before
+# any other import: ctypes may hold libffi open (its static trampolines)
 def link(fd):
     try:
         return os.readlink(f"/proc/self/fd/{fd}")
@@ -473,6 +474,7 @@ def filters(pid):
         if line.startswith("Seccomp_filters:"):
             return line.split()[1]
 print("pid1-filters", "same" if filters(1) == filters("self") else f"{filters(1)}-vs-{filters('self')}")
+import ctypes, subprocess, threading
 libc = ctypes.CDLL(None, use_errno=True)
 libc.syscall.restype = ctypes.c_long
 def errno_of(f):
