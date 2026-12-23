@@ -1,11 +1,12 @@
 import asyncio
 import secrets
 import time
-from collections import deque
+from collections import OrderedDict, deque
 
 _MAX_PER_CONTACT = 500
 _MAX_SENDERS = 1000
 INBOUND_CONTACT_MAX_AGE_S = 24 * 3600
+_ORIGINS_KEPT = 10000  # newest seqs whose conversation conversation_of() remembers
 
 
 class MessageBuffer:
@@ -28,10 +29,23 @@ class MessageBuffer:
         self._seq = 0  # arrival order; the /events id and resume point
         # differs per process: an /events id from before a restart is detectable
         self.epoch = secrets.token_hex(4)
+        # seq -> (conversation, time.monotonic() of arrival), newest last (G8.15)
+        self._origins: OrderedDict[int, tuple[str, float]] = OrderedDict()
 
     @property
     def last_seq(self) -> int:
         return self._seq
+
+    def conversation_of(self, seq: int) -> tuple[str, float] | None:
+        """(conversation, arrival on time.monotonic()) of message `seq`: the
+        sender's lower-case ACI for a DM, "group:<id>" for a group. None if
+        no such message, or too old to be remembered."""
+        return self._origins.get(seq)
+
+    def _note_origin(self, conversation: str) -> None:
+        self._origins[self._seq] = (conversation, time.monotonic())
+        while len(self._origins) > _ORIGINS_KEPT:
+            self._origins.popitem(last=False)
 
     # ── live subscriptions (the /events stream) ─────────────────────────────
 
@@ -71,6 +85,7 @@ class MessageBuffer:
             entry = {"phone_number": number, "aci": aci, "text": text, "timestamp": timestamp,
                      "seq": self._seq}
             self._store[aci].append(entry)
+            self._note_origin(aci.lower())
             self._publish(entry)
             self._last_seen[aci] = time.time()
             self._numbers[aci] = number
@@ -87,6 +102,7 @@ class MessageBuffer:
                  "seq": self._seq, "group_id": group_id, "group_name": group_name,
                  "role": role or "contact"}
         self._groups[group_id].append(entry)
+        self._note_origin("group:" + group_id)
         self._publish(entry)
         self._group_seen[group_id] = time.time()
 
