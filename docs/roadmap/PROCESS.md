@@ -186,7 +186,7 @@ trunk named `main`, short-lived branches and release tags on the trunk.
   workflow running `python3 scripts/gate.py verify` is the natural first
   check.
 
-Releases so far: 0.2.0 shipped M1; 0.3.0 shipped M2 and M3 together. 0.3.1 shipped M4, 0.4.0 M5, and 0.5.6 M6 with M8's G8.1 (0.5.0 to 0.5.5 were never published).
+Releases so far: 0.2.0 shipped M1; 0.3.0 shipped M2 and M3 together. 0.3.1 shipped M4, 0.4.0 M5, 0.5.6 M6 with M8's G8.1 (0.5.0 to 0.5.5 were never published), and 0.5.8 M8's G8.2 to G8.4 (0.5.7 was never published). 0.5.9 is next: the sandbox (G8.7, G8.13, G8.14, G8.16) waits for its live checks on an acp-stdio gateway before it is released.
 
 ## Commands
 
