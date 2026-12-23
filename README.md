@@ -1,3 +1,5 @@
+<p align="center"><img src="docs/hollerback.png" alt="hollerback: a cartoon goose in a ball cap hollering into a CB radio mic" width="360"/></p>
+
 # hollerback
 
 A Signal Messenger gateway for the AI agents you already run, over MCP.
