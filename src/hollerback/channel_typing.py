@@ -18,8 +18,8 @@ channel is connected any more.
 from __future__ import annotations
 
 import asyncio
-import logging
 import bisect
+import logging
 import time
 from dataclasses import dataclass, field
 from typing import Awaitable, Callable
@@ -102,7 +102,9 @@ class ChannelTyping:
             self._answered(conversation, e.pending.pop(0), now)
             e.wake.set()  # Signal hides typing when a message arrives: show it again
             return
-        self._answered(conversation, seq, now)
+        # the message it answered, not everything before the send (review N1):
+        # a message whose /typing comes only after the reply still shows it
+        self._answered(conversation, e.pending[0], now)
         e.task.cancel()
         self._finish(conversation, e)
 

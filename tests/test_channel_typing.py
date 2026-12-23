@@ -529,6 +529,21 @@ async def test_channel_typing_followup_reply_before_the_second_message_keeps_it(
     await t.close()
 
 
+async def test_channel_typing_followup_reply_late_typing_for_another_message_shows_it():
+    """Review N1: message 2 arrived before the reply's send began, but its
+    /typing came only after: the reply answered message 1, so 2 shows it."""
+    rec = Recorder()
+    t = ChannelTyping(rec, limit=30, interval=30)
+    t.start("c", 1, yes)
+    await until(lambda: rec.calls == [True])
+    t.replied("c", 2)
+    await until(lambda: rec.calls == [True, False])
+    assert t.start("c", 1, yes) is False  # the answered one: still refused (G8.11)
+    assert t.start("c", 2, yes) is True
+    await until(lambda: rec.calls == [True, False, True])
+    await t.close()
+
+
 async def test_channel_typing_followup_replied_is_pruned():
     """F3: what replies answered is forgotten after the limit."""
     t = ChannelTyping(Recorder(), limit=0.1, interval=30)
