@@ -22,6 +22,7 @@ import json
 import logging
 import re
 import secrets as _secrets
+import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from typing import TypedDict
@@ -439,6 +440,8 @@ def build_mcp_server(
             # signal-cli may still deliver it: say so, so the agent doesn't
             # blindly retry and send a duplicate
             log.warning("signal-cli did not confirm a send in time")
+            if channel_typing is not None and reply:
+                channel_typing.replied(conversation, newest)  # Claude did answer (G8.15, F4)
             return {"success": False, "error": (
                 "signal-cli did not confirm the send in time; the message may still have "
                 "been delivered, so check before sending it again")}
@@ -561,6 +564,12 @@ def build_mcp_server(
         conversation = await _typing_allowed(recipient, group_id)
         if conversation is None:
             return JSONResponse({"success": False, "error": "not a conversation this gateway may message"})
+        # G8.15 (review F1): only for a message of that conversation, and not
+        # one older than the limit (nothing is waiting on it by then)
+        origin = message_buffer.conversation_of(int(ev_seq))
+        if (origin is None or origin[0] != conversation
+                or time.monotonic() - origin[1] > channel_typing.limit):
+            return JSONResponse({"success": False, "error": None})
 
         async def still_allowed() -> bool:
             return await _typing_allowed(recipient, group_id) == conversation
@@ -666,6 +675,9 @@ def build_mcp_server(
                     yield event(m, role)
             finally:
                 message_buffer.unsubscribe(q)
+                # G8.15 (review F4): no channel left to answer what it was shown
+                if channel_typing is not None and message_buffer.subscriber_count() == 0:
+                    channel_typing.clear_all()
 
         return StreamingResponse(stream(), media_type="text/event-stream",
                                  headers={"Cache-Control": "no-cache"})

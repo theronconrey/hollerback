@@ -453,3 +453,145 @@ async def test_channel_typing_safe_gateway_wires_it_up(tmp_path, monkeypatch):
     with pytest.raises(RuntimeError, match="enough"):
         await rig.gw._serve_mcp([MagicMock()])
     assert isinstance(seen["channel_typing"], ChannelTyping)
+
+
+# ── G8.15: the laptop review's follow-ups ────────────────────────────────────
+
+async def test_channel_typing_followup_origin_only_its_own_conversation(tmp_path):
+    """F1: /typing takes an event id only for the conversation it came from."""
+    async with Rig(tmp_path) as rig:
+        await rig.receive()  # a DM from ACI
+        dm = rig.event_id()
+        await rig.receive(group="g1")
+        group = rig.event_id()
+        for body in ({"id": dm, "group_id": "g1"}, {"id": group, "phone_number": ACI},
+                     {"id": group, "phone_number": NUMBER}):
+            r = await rig.post(body)
+            assert r.status_code == 200 and r.json()["success"] is False, body
+        await asyncio.sleep(0.05)
+        assert rig.calls == []
+        assert (await rig.post({"id": dm, "phone_number": NUMBER})).json()["success"] is True
+        assert (await rig.post({"id": group, "group_id": "g1"})).json()["success"] is True
+        await until(lambda: ("on", ACI) in rig.calls and ("on", "group:g1") in rig.calls)
+
+
+async def test_channel_typing_followup_origin_not_older_than_the_limit(tmp_path):
+    async with Rig(tmp_path, limit=0.2) as rig:
+        await rig.receive()
+        old = rig.event_id()
+        await asyncio.sleep(0.3)
+        assert (await rig.post({"id": old, "phone_number": ACI})).json()["success"] is False
+        await rig.receive()
+        assert (await rig.post({"id": rig.event_id(), "phone_number": ACI})).json()["success"] is True
+
+
+async def test_channel_typing_followup_reply_answers_one_message():
+    """F2: with two messages waiting, a reply shows it again for the other."""
+    rec = Recorder()
+    t = ChannelTyping(rec, limit=30, interval=30)
+    assert t.start("c", 1, yes) and t.start("c", 2, yes)
+    await until(lambda: rec.calls == [True])
+    t.replied("c", 2)
+    await until(lambda: rec.calls == [True, True])  # shown again at once, no clear
+    assert t._active["c"].pending == [2]
+    assert t.start("c", 1, yes) is False  # answered
+    t.replied("c", 2)
+    await until(lambda: rec.calls == [True, True, False])
+    assert t._active == {} and t.start("c", 2, yes) is False
+    await t.close()
+
+
+async def test_channel_typing_followup_reply_answers_one_message_end_to_end(tmp_path):
+    async with Rig(tmp_path, interval=30) as rig:
+        ch = await rig.connect()
+        await rig.receive()
+        await until(lambda: rig.typing(ACI) == ["on"])
+        await rig.receive()
+        active = rig.gw._channel_typing._active
+        await until(lambda: ACI in active and len(active[ACI].pending) == 2)  # the channel was given both
+        assert await rig.reply(ch, ACI) is False
+        await until(lambda: rig.typing(ACI) == ["on", "on"])
+        dm = [k for k, c in rig.calls if c == ACI]
+        assert dm == ["on", "send", "on"], dm
+        assert await rig.reply(ch, ACI) is False
+        await until(lambda: rig.typing(ACI) == ["on", "on", "off"])
+
+
+async def test_channel_typing_followup_reply_before_the_second_message_keeps_it():
+    rec = Recorder()
+    t = ChannelTyping(rec, limit=30, interval=30)
+    t.start("c", 1, yes)
+    t.start("c", 3, yes)
+    t.replied("c", 2)  # its send began before message 3 arrived
+    assert t._active["c"].pending == [3]
+    t.replied("c", 2)  # nothing waiting from before this send: no change
+    assert t._active["c"].pending == [3]
+    await t.close()
+
+
+async def test_channel_typing_followup_reply_late_typing_for_another_message_shows_it():
+    """Review N1: message 2 arrived before the reply's send began, but its
+    /typing came only after: the reply answered message 1, so 2 shows it."""
+    rec = Recorder()
+    t = ChannelTyping(rec, limit=30, interval=30)
+    t.start("c", 1, yes)
+    await until(lambda: rec.calls == [True])
+    t.replied("c", 2)
+    await until(lambda: rec.calls == [True, False])
+    assert t.start("c", 1, yes) is False  # the answered one: still refused (G8.11)
+    assert t.start("c", 2, yes) is True
+    await until(lambda: rec.calls == [True, False, True])
+    await t.close()
+
+
+async def test_channel_typing_followup_replied_is_pruned():
+    """F3: what replies answered is forgotten after the limit."""
+    t = ChannelTyping(Recorder(), limit=0.1, interval=30)
+    for i in range(200):
+        t.replied(f"c{i}", i + 1)
+    assert len(t._replied) == 200
+    await asyncio.sleep(0.15)
+    t.replied("last", 1)
+    assert list(t._replied) == ["last"]
+    t.start("x", 5, yes)
+    await t.close()
+
+
+async def test_channel_typing_followup_cleared_when_no_channel_is_connected(tmp_path):
+    """F4: the channel going away clears what it was shown."""
+    async with Rig(tmp_path, interval=30) as rig:
+        ch = await rig.connect()
+        await rig.receive()
+        await rig.receive(group="g1")
+        await until(lambda: rig.typing(ACI) == ["on"] and rig.typing("group:g1") == ["on"])
+        ch.stop()
+        await asyncio.wait_for(rig.channels.pop()[1], 5)
+        await until(lambda: rig.typing(ACI) == ["on", "off"] and rig.typing("group:g1") == ["on", "off"])
+        assert rig.gw._channel_typing._active == {}
+
+
+async def test_channel_typing_followup_kept_while_another_channel_is_connected(tmp_path):
+    async with Rig(tmp_path, interval=30) as rig:
+        first = await rig.connect()
+        await rig.connect()
+        await rig.receive()
+        await until(lambda: "on" in rig.typing(ACI))
+        first.stop()
+        await asyncio.wait_for(rig.channels.pop(0)[1], 5)
+        await asyncio.sleep(0.1)
+        assert "off" not in rig.typing(ACI)
+
+
+async def test_channel_typing_followup_cleared_by_a_timed_out_reply(tmp_path):
+    """F4: a send signal-cli didn't confirm in time may still be delivered."""
+    async with Rig(tmp_path, interval=30) as rig:
+        ch = await rig.connect()
+
+        async def slow(target, text):
+            rig.calls.append(("send", target))
+            raise httpx.ReadTimeout("no answer")
+        rig.signal.send = slow
+        await rig.receive()
+        await until(lambda: rig.typing(ACI) == ["on"])
+        assert await rig.reply(ch, ACI) is True  # the tool reports the doubt
+        await until(lambda: rig.typing(ACI) == ["on", "off"])

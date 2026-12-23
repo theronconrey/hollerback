@@ -2138,7 +2138,49 @@ milestone = "M8"
 title = "Channel typing follow-ups: per-conversation event ids, per-message replies, pruning, disconnect cleanup"
 outcome = "The four low findings of the laptop review of G8.11 (2026-12-21), deferred here by the owner. F1: /typing accepts any event id up to last_seq without checking it belongs to the named conversation. F2: a reply counts as answering every message buffered when its send began, so a quick second message gets no indicator. F3: ChannelTyping._replied is never pruned. F4: a channel disconnect, or a reply whose send timed out but was delivered, leaves typing on until the 2 minute limit."
 depends = ["G8.11"]
-draft = true
+paths = ["src/hollerback", "tests", "README.md"]
+# owner 2026-12-22, F2: a reply answers one message; with more waiting the
+# indicator is shown again for them, even if that may linger until the limit
+
+  [[goal.check]]
+  id = "origin"
+  desc = "test *channel_typing_followup_origin*: /typing refuses an event id from another conversation (a DM's id for a group, a group's for a DM) and one for a message older than the limit, and takes the conversation's own"
+  run = "uv run pytest -q -k channel_typing_followup_origin"
+
+  [[goal.check]]
+  id = "reply"
+  desc = "test *channel_typing_followup_reply*: with two messages waiting a reply shows the indicator again at once and the second reply clears it, through the real channel too; a reply whose send began before a message arrived leaves it waiting"
+  run = "uv run pytest -q -k channel_typing_followup_reply"
+
+  [[goal.check]]
+  id = "pruned"
+  desc = "test *channel_typing_followup_replied_is_pruned*: what replies answered is forgotten after the limit"
+  run = "uv run pytest -q -k channel_typing_followup_replied_is_pruned"
+
+  [[goal.check]]
+  id = "cleanup"
+  desc = "test *channel_typing_followup_cleared* and *kept_while*: the last channel disconnecting clears every indicator, one of two doesn't; a reply whose send timed out clears it"
+  run = "uv run pytest -q -k 'channel_typing_followup_cleared or channel_typing_followup_kept_while'"
+
+  [[goal.check]]
+  id = "g811"
+  desc = "the G8.11 typing tests still pass"
+  run = "uv run pytest -q tests/test_channel_typing.py tests/test_typing_indicator.py"
+
+  [[goal.check]]
+  id = "docs"
+  desc = "README says a second message keeps the indicator after the first reply and that a disconnect ends it; CLAUDE.md records G8.15"
+  run = "grep -q 'the indicator shows again after Claude.s first reply' README.md && grep -q 'G8.15' CLAUDE.md"
+
+  [[goal.check]]
+  id = "tests"
+  desc = "full suite passes"
+  run = "uv run pytest -q"
+
+  [[goal.check]]
+  id = "live"
+  kind = "manual"
+  desc = "on the owner's gateway through the Claude Code channel: two quick messages, the first reply leaves typing showing, the second clears it; disconnecting the channel (/mcp) clears it"
 
 [[goal]]
 id = "G8.14"

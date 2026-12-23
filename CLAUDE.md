@@ -102,7 +102,12 @@ every 10 s after re-checking `/send`'s recipient rules, and clears on a
 successful send to that conversation (`_deliver`; not the channel's permission
 prompts, sent with `"reply": false`), after `CHANNEL_TYPING_LIMIT`
 (120 s) or at shutdown. The id stops a late `/typing` showing it after the
-reply. Not built with `agent.typing: false` or an agent backend.
+reply. Not built with `agent.typing: false` or an agent backend. G8.15:
+`/typing` needs an id of that conversation's own message no older than the
+limit (`MessageBuffer.conversation_of`); a reply answers the oldest waiting
+message, and with more waiting it is shown again at once (`_Entry.pending`,
+`wake`); `_replied` is pruned after the limit; a timed-out send counts as a
+reply, and `clear_all` runs when the last `/events` stream closes.
 
 ## Agent backends (M3)
 
