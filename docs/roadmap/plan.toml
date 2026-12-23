@@ -2170,7 +2170,7 @@ paths = ["src/hollerback", "tests", "README.md"]
   [[goal.check]]
   id = "docs"
   desc = "README says a second message keeps the indicator after the first reply and that a disconnect ends it; CLAUDE.md records G8.15"
-  run = "grep -q 'shows the indicator again for the other' README.md && grep -q 'G8.15' CLAUDE.md"
+  run = "grep -q 'the indicator shows again after Claude.s first reply' README.md && grep -q 'G8.15' CLAUDE.md"
 
   [[goal.check]]
   id = "tests"
