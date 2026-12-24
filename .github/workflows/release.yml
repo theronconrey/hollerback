@@ -2,14 +2,12 @@ name: Release
 
 on:
   push:
-    tags: ["v*.*.*"]
+    tags:
+      - "v*.*.*"
   workflow_dispatch:
-    inputs:
-      tag:
-        description: Tag to release (e.g. v0.5.9)
-        required: true
 
-permissions: { contents: read }
+permissions:
+  contents: read
 
 jobs:
   build:
@@ -34,7 +32,7 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
-      id-token: write # OIDC trusted publishing; no stored PyPI token
+      id-token: write
     environment: pypi
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v6
@@ -46,7 +44,9 @@ jobs:
           environment-name: pypi
 
   github-release:
-    needs: [build, publish-pypi]
+    needs:
+      - build
+      - publish-pypi
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -59,4 +59,3 @@ jobs:
       - uses: softprops/action-gh-release@81bcb42c54f46a088f17b147b5c05d4110f4e171 # v2
         with:
           files: dist/*
-          tag_name: ${{ needs.build.outputs.version }}
