@@ -25,7 +25,9 @@ jobs:
         with:
           enable-cache: true
       - run: uv sync --frozen --group dev
-      - run: uv run pytest -q
+      # test_sandbox_real_* need unprivileged user namespaces, which GitHub
+      # hosted runners disable; they run on developer machines and Fedora CI.
+      - run: uv run pytest -q -k "not test_sandbox_real"
 
   # Optional integrations/pi checks. Not part of the default package or the
   # required test path; runs only when the integration changes.
