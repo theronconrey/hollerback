@@ -43,7 +43,7 @@ jobs:
       - uses: astral-sh/setup-uv@7de2e473a0ea5c3b2a3b86fc1e446248e4d499fb # v6
       - name: Install Pi SDK for runtime tests
         run: |
-          npm install -g @earendil-works/pi-coding-agent@1.11.0
+          npm install -g @earendil-works/pi-coding-agent@1.11.0 @earendil-works/pi-ai
           echo "PI_SDK_ROOT=$(npm root -g)/@earendil-works/pi-coding-agent" >> "$GITHUB_ENV"
       - name: Pi integration checks
         working-directory: integrations/pi
