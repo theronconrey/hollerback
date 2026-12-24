@@ -1,0 +1,53 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions: { contents: read }
+
+concurrency:
+  group: "ci-${{ github.ref }}"
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.12"]
+    steps:
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v6
+      - uses: astral-sh/setup-uv@7de2e473a0ea5c3b2a3b86fc1e446248e4d499fb # v6
+        with:
+          enable-cache: true
+      - run: uv sync --frozen --group dev
+      - run: uv run pytest -q
+
+  # Optional integrations/pi checks. Not part of the default package or the
+  # required test path; runs only when the integration changes.
+  pi-integration:
+    runs-on: ubuntu-latest
+    permissions: { contents: read }
+    steps:
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v6
+      - uses: actions/setup-python@bb5e5575e12eb054fcabfc659449102a2e4d0c9d # v6
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@60edb5dd545a775178f52524783378180af0d1f8 # v6
+        with:
+          node-version: 22
+      - uses: astral-sh/setup-uv@7de2e473a0ea5c3b2a3b86fc1e446248e4d499fb # v6
+      - name: Install Pi SDK for runtime tests
+        run: npm install -g @earendil-works/pi-coding-agent@1.11.0
+      - name: Pi integration checks
+        working-directory: integrations/pi
+        env:
+          PI_SDK_ROOT: $(npm root -g)/@earendil-works/pi-coding-agent
+        run: |
+          npm run check
+          npm test
+          uv run --project ../.. pytest -q test_gateway_contract.py
