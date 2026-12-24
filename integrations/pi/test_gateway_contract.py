@@ -41,7 +41,7 @@ async def test_node_transport_against_hollerback(tmp_path):
             port = server.servers[0].sockets[0].getsockname()[1]
             child = await asyncio.create_subprocess_exec(
                 'node', str(Path(__file__).with_name('gateway-probe.mjs')),
-                env={'PATH': os.defpath, 'PI_TEST_GATEWAY_URL': f'http://127.0.0.1:{port}'},
+                env={**os.environ, 'PI_TEST_GATEWAY_URL': f'http://127.0.0.1:{port}'},
                 stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
             )
             while gateway._buffer.subscriber_count() != 1:
