@@ -1,0 +1,24 @@
+{
+  "//": "Strict typecheck for the prototype on this machine; paths point at the installed Pi 1.11.0 release. Adjust if PI_SDK_ROOT differs.",
+  "compilerOptions": {
+    "noEmit": true,
+    "strict": true,
+    "target": "es2022",
+    "lib": ["esnext"],
+    "module": "nodenext",
+    "moduleResolution": "nodenext",
+    "allowJs": true,
+    "checkJs": false,
+    "skipLibCheck": true,
+    "baseUrl": ".",
+    "paths": {
+      "@earendil-works/pi-coding-agent": [
+        "/home/theron/.pi/agent/install/releases/1.11.0/node_modules/@earendil-works/pi-coding-agent/dist/index.d.ts"
+      ],
+      "typebox": [
+        "/home/theron/.pi/agent/install/releases/1.11.0/node_modules/typebox/build/index.d.mts"
+      ]
+    }
+  },
+  "include": ["extension.ts", "transport.d.mts"]
+}
