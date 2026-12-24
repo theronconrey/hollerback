@@ -1,6 +1,6 @@
 # Hollerback channel for Pi
 
-An optional Pi 1.11.0 extension that gives one running terminal session hands-free replies to the configured Signal owner's DMs. No Hollerback gateway changes. It starts **off**. The release candidate is not published until a fresh hands-free owner pilot passes.
+An optional Pi 1.11.0 extension that gives one running terminal session hands-free replies to the configured Signal owner's DMs. No Hollerback gateway changes. It starts **off**.
 
 ## Run
 
