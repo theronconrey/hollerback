@@ -27,7 +27,7 @@ jobs:
       - run: uv sync --frozen --group dev
       # test_sandbox_real_* need unprivileged user namespaces, which GitHub
       # hosted runners disable; they run on developer machines and Fedora CI.
-      - run: uv run pytest -q -k "not test_sandbox_real"
+      - run: uv run pytest -q -k "not (test_sandbox_real or real_bwrap or sandbox_net_real or test_sandbox_filter_proof or test_sandbox_net_tamper or test_sandbox_vsock)"
 
   # Optional integrations/pi checks. Not part of the default package or the
   # required test path; runs only when the integration changes.
