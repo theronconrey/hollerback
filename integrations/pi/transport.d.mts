@@ -1,0 +1,22 @@
+// Type declarations for transport.mjs, so extension.ts passes a strict compile.
+export interface HollerbackDM { id: string; text: string }
+export interface HollerbackConfig {
+  baseUrl: string;
+  token: string;
+  ownerAci: string;
+  reconnectMs?: number;
+  sendTimeoutMs?: number;
+}
+export interface HollerbackTransport {
+  follow(options: {
+    signal: AbortSignal;
+    onMessage(message: HollerbackDM): void;
+    onStatus(status: string): void;
+  }): void | Promise<void>;
+  send(text: string, options?: { signal?: AbortSignal }): Promise<{
+    status: "sent" | "rejected" | "unknown";
+    error?: string;
+  }>;
+}
+export function createTransport(config: HollerbackConfig & { fetchImpl?: typeof fetch }): HollerbackTransport;
+export function isOwnerAci(value: unknown): value is string;

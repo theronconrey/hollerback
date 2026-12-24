@@ -1,0 +1,12 @@
+{
+  "name": "hollerback-pi-prototype",
+  "private": true,
+  "type": "module",
+  "engines": { "node": ">=22.18" },
+  "scripts": {
+    "check": "node --check extension.ts && node --check transport.mjs && node --check fixtures/runtime-worker.mjs && bash -n run-pi.sh",
+    "typecheck": "tsc -p tsconfig.json",
+    "test": "node --test --test-timeout=30000 *.test.*",
+    "test:transport": "node --test --test-timeout=15000 transport.test.mjs"
+  }
+}
