@@ -59,3 +59,4 @@ jobs:
       - uses: softprops/action-gh-release@81bcb42c54f46a088f17b147b5c05d4110f4e171 # v2
         with:
           files: dist/*
+          tag_name: "v${{ needs.build.outputs.version }}"
