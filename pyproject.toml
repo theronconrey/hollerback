@@ -24,7 +24,7 @@ dependencies = [
     "agent-client-protocol[http]~=1.1",
     "click>=8.3.2",
     "httpx>=0.28.1",
-    "mcp>=1.27.0,<2",
+    "mcp>=1.27.0,<3",
     "pyyaml>=6.0.3",
     "rich>=15.0.0",
 ]
