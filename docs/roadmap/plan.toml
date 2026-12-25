@@ -2284,6 +2284,9 @@ draft = true
 # Not scheduled. Promote into a milestone when rolling the plan.
 
 [[backlog]]
+title = "M9: migrate to mcp v2 (MCPServer, new constructor/auth/transport APIs) and lift the mcp<2 pin (issue #7)"
+
+[[backlog]]
 title = "Persist the inbound message buffer across restarts"
 
 [[backlog]]
