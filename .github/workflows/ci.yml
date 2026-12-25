@@ -39,7 +39,7 @@ jobs:
       - uses: actions/setup-python@bb5e5575e12eb054fcabfc659449102a2e4d0c9d # v6
         with:
           python-version: "3.12"
-      - uses: actions/setup-node@60edb5dd545a775178f52524783378180af0d1f8 # v6
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v6
         with:
           node-version: 22
       - uses: astral-sh/setup-uv@7de2e473a0ea5c3b2a3b86fc1e446248e4d499fb # v6
