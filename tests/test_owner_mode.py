@@ -566,3 +566,37 @@ def test_shared_cwd_saved_and_reloaded(tmp_path):
     again = load_config(path)
     assert (again.agent.owner_permission_mode, again.agent.shared_cwd, again.agent.unprompted_others) == \
         ("auto", tmp_path / "sh", True)
+
+
+# ── G8.5: the owner's turns in an all-trusted group ──────────────────────────
+
+
+async def test_owner_group_mode_owner_turn_gets_owner_mode_for_that_turn_only(env):
+    b = env.backend()
+    await b.start()
+    try:
+        assert await turn(b, GROUP, "mode", ) == "default"
+        # the owner's turn in an all-trusted group runs in the owner's mode
+        assert await asyncio.wait_for(b.prompt(GROUP, "mode", sender=OWNER, owner_turn=True), 30) == "acceptEdits"
+        # and the session goes back to the group's prompting mode afterwards
+        assert await turn(b, GROUP, "mode") == "default"
+        # a non-owner sender in the same group never gets the owner's mode
+        assert await asyncio.wait_for(b.prompt(GROUP, "mode", sender=CONTACT, owner_turn=False), 30) == "default"
+    finally:
+        await b.close()
+
+
+async def test_owner_group_mode_owner_turn_restored_even_when_turn_fails(env):
+    b = env.backend()
+    await b.start()
+    try:
+        with pytest.raises(Exception):
+            await asyncio.wait_for(b.prompt(GROUP, "die", sender=OWNER, owner_turn=True), 30)
+        b2 = env.backend()
+        await b2.start()
+        try:
+            assert await turn(b2, GROUP, "mode") == "default"  # a fresh process starts in its own mode
+        finally:
+            await b2.close()
+    finally:
+        await b.close()

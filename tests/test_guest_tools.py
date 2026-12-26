@@ -364,3 +364,34 @@ async def test_guest_tool_ask_contact_also_guest_in_owner_group(tmp_path):
     for gate in fake.gates.values():
         gate.set()
     await g._router.stop()
+
+
+# ── G8.5: the owner's turn in an all-trusted group ───────────────────────────
+
+def _group_mock(members):
+    s = MagicMock(send=AsyncMock(return_value=1), send_group=AsyncMock(return_value=1),
+                  send_read_receipt=AsyncMock(), close=AsyncMock(), own_aci=OWN_ACI)
+    s.list_groups = AsyncMock(return_value=[{"id": GID, "name": "Family", "is_member": True,
+                                             "members": [{"aci": a, "number": None} for a in members]}])
+    return s
+
+
+async def test_owner_group_turn_ok_only_when_all_members_trusted(tmp_path):
+    def gw_with(members):
+        g, _ = build(tmp_path, None, trusted=[GID])
+        g._signal = _group_mock(members)
+        return g
+    # owner + paired contact + the account itself: the owner's turn qualifies
+    g = gw_with([OWNER, CONTACT, OWN_ACI])
+    assert await g._owner_group_turn_ok(GROUP_PREFIX + GID, OWNER) is True
+    # a guest member disqualifies it (guests are not trusted on their own)
+    g = gw_with([OWNER, CONTACT, GUEST, OWN_ACI])
+    assert await g._owner_group_turn_ok(GROUP_PREFIX + GID, OWNER) is False
+    # a stranger member disqualifies it
+    g = gw_with([OWNER, "dddddddd-0000-4000-8000-000000000004", OWN_ACI])
+    assert await g._owner_group_turn_ok(GROUP_PREFIX + GID, OWNER) is False
+    # not the owner's turn
+    g = gw_with([OWNER, CONTACT, OWN_ACI])
+    assert await g._owner_group_turn_ok(GROUP_PREFIX + GID, CONTACT) is False
+    # a DM is never an owner group turn
+    assert await g._owner_group_turn_ok(OWNER, OWNER) is False

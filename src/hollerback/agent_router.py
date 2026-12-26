@@ -87,7 +87,8 @@ class AgentRouter:
     def __init__(self, backend: AgentBackend, send_reply: SendReply, busy: str = "queue",
                  is_allowed: IsAllowed = _always, typing: Typing | None = None,
                  progress_after: float = PROGRESS_AFTER, progress_every: float = PROGRESS_EVERY,
-                 progress_max: int = PROGRESS_MAX, send_note: SendReply | None = None):
+                 progress_max: int = PROGRESS_MAX, send_note: SendReply | None = None,
+                 owner_turn_ok: "Callable[[str, str], Awaitable[bool]] | None" = None):
         """`is_allowed(conversation, sender)` is asked before every turn and
         before every reply, so a sender (or group) revoked meanwhile neither
         reaches the agent nor hears back. `typing(conversation, on)`, if
@@ -108,6 +109,9 @@ class AgentRouter:
         self._send_reply = send_reply
         self._busy = busy
         self._is_allowed = is_allowed
+        # G8.5: owner_turn_ok(conversation, sender) says the sender is the owner
+        # in an all-trusted group, so the turn may run in the owner's mode
+        self._owner_turn_ok = owner_turn_ok
         self._typing = typing
         self._progress_after = progress_after
         self._progress_every = progress_every
@@ -205,7 +209,9 @@ class AgentRouter:
         typing = self._start_typing(conversation, sender)
         notes = None
         try:
-            c.turn = asyncio.create_task(self._backend.prompt(conversation, text),
+            owner_turn = bool(self._owner_turn_ok and await self._owner_turn_ok(conversation, sender))
+            c.turn = asyncio.create_task(self._backend.prompt(conversation, text, sender=sender,
+                                                              owner_turn=owner_turn),
                                          name=f"agent-turn-{conversation}")
             c.started_at = time.monotonic()
             c.notes = notes = self._start_notes(conversation, sender)

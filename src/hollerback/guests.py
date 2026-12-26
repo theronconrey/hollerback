@@ -258,6 +258,12 @@ class GuestAccess:
         """Guests can be heard (needs a guest store, members and an owner)."""
         return self._guests is not None and self._members is not None and self._owner is not None
 
+    async def member_acis(self, group_id: str) -> frozenset[str] | None:
+        """Current member ACIs of this group, or None when unknown (fail closed)."""
+        if self._members is None or not group_id:
+            return None
+        return await self._members.members(group_id)
+
     async def owner_member(self, group_id: str) -> bool:
         """The owner is a current member of this group."""
         if self._members is None or self._owner is None or not group_id:

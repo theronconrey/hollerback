@@ -171,7 +171,7 @@ async def test_typing_indicator_refreshes_while_permission_prompt_waits(tmp_path
     owner = "aaaaaaaa-0000-4000-8000-0000000000ff"
 
     class AskingBackend(FakeBackend):
-        async def prompt(self, conversation, text):
+        async def prompt(self, conversation, text, sender=None, owner_turn=False):
             self.prompts.append((conversation, text))
             ok = await self.ask(PermissionRequest(conversation, "Write", "write a file"))
             return f"allowed={ok}"

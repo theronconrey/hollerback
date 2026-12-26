@@ -217,6 +217,8 @@ Send a message to your bot from Signal to test: under the default `pairing` poli
 
 ## Running
 
+In a trusted group (one whose current members are only you and paired contacts — no guests, no strangers), your own turns in that group run in `agent.owner_permission_mode` for that turn only, then the session switches back to `agent.permission_mode`. Anywhere else in the group keeps the prompting mode. Membership is re-checked from Signal for every turn and fails closed: if it can't be confirmed that everyone present is trusted, your group turns get the prompting mode too.
+
 ```bash
 hollerback status             # is it active?
 hollerback logs -f            # tail journald

@@ -354,7 +354,7 @@ class AskingBackend(FakeBackend):
         self.kind = kind
         self.set_permission_callback = lambda cb: setattr(self, "ask", cb)
 
-    async def prompt(self, conversation, text):
+    async def prompt(self, conversation, text, sender=None, owner_turn=False):
         self.prompts.append((conversation, text))
         oks = [await self.ask(PermissionRequest(conversation, "Write secret.txt",
                                                 "write /tmp/secret.txt", kind=self.kind))
@@ -503,7 +503,7 @@ async def test_progress_waiting_none_when_sender_no_longer_heard(tmp_path):
 
     orig_prompt = fake.prompt
 
-    async def prompt(conversation, text):
+    async def prompt(conversation, text, sender=None, owner_turn=False):
         heard["yes"] = False  # removed from the group as the turn starts
         g._router._is_allowed = always
         return await orig_prompt(conversation, text)
