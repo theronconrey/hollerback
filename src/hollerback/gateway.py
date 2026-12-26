@@ -157,6 +157,7 @@ class Gateway:
         self._agent_backend = agent_backend
         self._router = AgentRouter(agent_backend, self._send_agent_reply, agent_busy,
                                    is_allowed=self._agent_sender_trusted,
+                                   owner_turn_ok=self._owner_group_turn_ok,
                                    typing=self._send_typing if agent_typing else None,
                                    progress_after=progress_after, progress_every=progress_every,
                                    progress_max=progress_max, send_note=self._send_progress_note) \
@@ -736,6 +737,40 @@ class Gateway:
         log.info("Owner approved guest request %s: %s added with tools %s",
                  r.code, r.aci[:8], ",".join(ans.tools) or "none")
         return self._requests.describe(r, ans.tools)
+
+    async def _owner_group_turn_ok(self, conversation: str, sender: str) -> bool:
+        """G8.5: True when this is the owner's turn in a group whose current
+        members are only the owner and contacts trusted on their own (no
+        guests, no strangers) — such a turn may run in owner_permission_mode.
+        Fails closed: no group prefix, not the owner, unknown membership, or
+        any untrusted member all mean False."""
+        if not conversation.startswith(GROUP_PREFIX) or not self._owner:
+            return False
+        if sender.strip().lower() != self._owner:
+            return False
+        access = self._guest_access()
+        if access is None:
+            return False
+        group_id = conversation[len(GROUP_PREFIX):]
+        try:
+            members = await access.member_acis(group_id)
+        except Exception as e:
+            log.error("Group membership lookup failed, owner group turn refused: %s", e)
+            return False
+        if not members:
+            return False
+        own = (self._signal.own_aci or "").lower() if self._signal is not None else ""
+        for aci in members:
+            if aci == self._owner or (own and aci == own):
+                continue  # the owner or the gateway's own account
+            try:
+                trusted = await asyncio.to_thread(self._trust.is_trusted, aci, None)
+            except (PairingFileError, OSError) as e:
+                log.error("Trust check failed for group member %s: %s", aci, e)
+                return False
+            if not trusted:
+                return False
+        return True
 
     async def _agent_sender_trusted(self, conversation: str, sender: str) -> bool:
         # asked before each agent turn and each reply: the sender (and, in a

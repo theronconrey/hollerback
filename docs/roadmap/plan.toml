@@ -1908,8 +1908,24 @@ paths = ["src/hollerback", "tests", "README.md", "pyproject.toml"]
 id = "G8.5"
 milestone = "M8"
 title = "The owner's turns in a group get the owner's mode when everyone else there is trusted"
-outcome = "Per-person modes: in a group whose current members are only the owner and paired contacts (no guests, no strangers), the owner's turns switch the session to owner_permission_mode for that turn and back afterwards; anywhere else the group keeps the prompting mode. Decision record on the prompt-injection trade-off."
-draft = true
+outcome = "Per-person modes: in a group whose current members are only the owner and paired contacts (no guests, no strangers), the owner's turns switch the session to owner_permission_mode for that turn and back afterwards; anywhere else the group keeps the prompting mode. Decision record on the prompt-injection trade-off (docs/roadmap/decisions/)."
+depends = ["G8.4"]
+paths = ["src/hollerback", "tests", "README.md", "docs/roadmap/decisions"]
+
+  [[goal.check]]
+  id = "owner_group_mode"
+  desc = "test *owner_group_mode*: an owner turn in an all-trusted group runs the session in owner_permission_mode for that turn and restores agent.permission_mode afterwards; a non-owner turn or a group with a guest/stranger member keeps the prompting mode"
+  run = "uv run pytest -q -k owner_group_mode"
+
+  [[goal.check]]
+  id = "docs"
+  desc = "README documents the owner's group turns getting the owner's mode in all-trusted groups, and the decision record exists"
+  run = "grep -qi 'owner' README.md && grep -qi 'group' README.md && ls docs/roadmap/decisions/ | grep -qi owner_group"
+
+  [[goal.check]]
+  id = "tests"
+  desc = "full suite passes"
+  run = "uv run pytest -q -k 'not (test_sandbox_real or real_bwrap or sandbox_net_real or test_sandbox_filter_proof or test_sandbox_net_tamper or test_sandbox_vsock or userns)'"
 
 [[goal]]
 id = "G8.6"

@@ -55,7 +55,7 @@ class FakeBackend:
     async def start(self):
         self.started = True
 
-    async def prompt(self, conversation, text):
+    async def prompt(self, conversation, text, sender=None, owner_turn=False):
         if text.startswith("[Signal message from ") and "\n" in text:
             # a non-owner DM's header (G6.12, tested in test_shared_tools): record the message
             self.headers.append((conversation, text.split("\n", 1)[0]))

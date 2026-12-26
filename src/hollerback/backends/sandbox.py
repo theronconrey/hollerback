@@ -1260,15 +1260,18 @@ class SandboxedBackend:
             return self._owner_backend
         return self._shared
 
-    async def prompt(self, conversation: str, text: str) -> str | None:
+    async def prompt(self, conversation: str, text: str, sender: str | None = None,
+                     owner_turn: bool = False) -> str | None:
         if self._is_owner_dm(conversation):
             if not self._owner_started:  # not reached: the owner's DM needs access.owner
                 raise RuntimeError("the owner's agent is not running")
-            return await self._owner_backend.prompt(conversation, text)
+            return await self._owner_backend.prompt(conversation, text, sender=sender)
         if self._shared is None:
             log.info("Sent the sandbox-unavailable reply to %s (no agent turn)", conversation)
             return SANDBOX_UNAVAILABLE_REPLY
-        return await self._shared.prompt(conversation, text)
+        # G8.5: the owner's turn in an all-trusted group keeps the owner's mode
+        # for that turn even in the shared (sandboxed) session
+        return await self._shared.prompt(conversation, text, sender=sender, owner_turn=owner_turn)
 
     async def cancel(self, conversation: str) -> None:
         b = self._for(conversation)

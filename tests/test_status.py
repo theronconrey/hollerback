@@ -78,7 +78,7 @@ async def test_status_reply_not_for_near_misses(tmp_path):
 
 async def test_status_reply_running_turns_queues_and_requests(tmp_path):
     class Backend(FakeBackend):
-        async def prompt(self, conversation, text):
+        async def prompt(self, conversation, text, sender=None, owner_turn=False):
             if "ask me" in text:
                 self.prompts.append((conversation, text))
                 await self.ask(PermissionRequest(conversation, "Write secret.txt",

@@ -61,11 +61,15 @@ class AgentBackend(Protocol):
     async def start(self) -> None:
         """Connect to or spawn the agent. Raises if it can't."""
 
-    async def prompt(self, conversation: str, text: str) -> str | None:
+    async def prompt(self, conversation: str, text: str, sender: str | None = None,
+                     owner_turn: bool = False) -> str | None:
         """Run one turn in the conversation's session (opened on first use) and
         return the reply text, or None when the turn was cancelled or produced
         nothing to send. The router runs it as its own task and may cancel that
-        task (shutdown, or a turn that ignored cancel()); clean up and re-raise."""
+        task (shutdown, or a turn that ignored cancel()); clean up and re-raise.
+        `sender` is whose message the turn answers (the conversation itself for
+        a DM); `owner_turn` (G8.5) marks the owner's turn in an all-trusted
+        group, which runs in the owner's permission mode for that turn only."""
 
     async def cancel(self, conversation: str) -> None:
         """Cancel the conversation's running turn, if any; its prompt() then
