@@ -2310,6 +2310,14 @@ paths = ["src/hollerback", "tests", "README.md"]
   desc = "on the owner's gateway with agent.backend acp-stdio: hollerback doctor's sandbox self-test passes, a sandboxed agent still answers and runs Bash, and unshare --user true fails there"
 
 [[goal]]
+id = "G8.17"
+milestone = "M8"
+title = "Trust profiles, second half: group opt-in with share/keep-private, explain command, optional expiry"
+outcome = "decisions/connectors.md step 4 remainder: groups opt in to a data-carrying profile; the owner chooses share or keep private for a tool result in a group; an explain command in the owner's DM shows what a conversation can do; optional expiry on shares (e.g. per on-call rotation)."
+depends = ["G8.8"]
+draft = true
+
+[[goal]]
 id = "G8.GATE"
 milestone = "M8"
 title = "M8 exit gate"
