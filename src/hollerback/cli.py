@@ -93,6 +93,7 @@ def _build_gateway(cfg: Config, acct: str, config_path: Path | None = None):
         group_prefix=cfg.access.group_prefix,
         guests=GuestStore(cfg.guests.storage),
         mcp_status_path=MCP_STATUS_FILE,
+        profiles_cfg=(cfg.agent.mcp_catalog, cfg.agent.profiles, cfg.agent.profile_bindings),
     )
 
 

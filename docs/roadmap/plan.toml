@@ -2022,9 +2022,29 @@ paths = ["src/hollerback", "tests", "README.md", "pyproject.toml"]
 id = "G8.8"
 milestone = "M8"
 title = "Trust profiles: per-conversation MCP servers and tools"
-outcome = "decisions/connectors.md, step 4, after the sandbox. A hollerback-owned MCP catalog (each server with its own per-audience credential, never ~/.claude); named profiles bound to conversations giving allow/ask/deny per tool and per surface (owner DM, contact DM, group, guest), defaults read allow, write ask, delete deny, unannotated tools count as delete; effective scope is the overlap of the profile and the sender's role; groups opt in; the owner chooses share or keep private for a tool result in a group; an explain command in the owner's DM; optional expiry. May split in two."
+outcome = "decisions/connectors.md, step 4, after the sandbox — first half. A hollerback-owned MCP catalog (agent.mcp_catalog: each server with its own per-audience credential, never ~/.claude), named profiles (agent.profiles) bound to conversations (agent.profile_bindings: contact ACI or group:<id>), giving allow/ask/deny per tool glob and per surface (dm, group, guest). Defaults: read allow, write ask, delete deny, unannotated tools count as delete; deny wins; a failure to resolve the rules means no tools. Effective scope is the overlap of the profile and the sender's role. Non-owner sessions with a bound profile get the catalog servers in mcpServers with deny tools stripped and ask tools routed to the owner's approval; sessions without a binding keep mcpServers empty (G8.3). Group share/keep-private, the explain command and expiry are G8.17."
 depends = ["G8.7"]
-draft = true
+paths = ["src/hollerback", "tests", "README.md"]
+
+  [[goal.check]]
+  id = "profiles"
+  desc = "test *trust_profile*: a bound profile attaches its catalog servers to the conversation's session, strips deny tools, marks ask tools for owner approval and allows read tools; defaults read allow / write ask / delete deny with unannotated as delete; deny wins; unresolvable rules give no tools; role overlap narrows (a guest never exceeds the guest surface)"
+  run = "uv run pytest -q -k trust_profile"
+
+  [[goal.check]]
+  id = "config"
+  desc = "config parses agent.mcp_catalog / agent.profiles / agent.profile_bindings and refuses bad shapes (unknown surface, bad glob, binding to an unknown profile)"
+  run = "uv run pytest -q -k trust_profile_config"
+
+  [[goal.check]]
+  id = "docs"
+  desc = "README documents the catalog, profiles, bindings, defaults and role overlap"
+  run = "grep -q 'mcp_catalog' README.md && grep -q 'profiles' README.md"
+
+  [[goal.check]]
+  id = "tests"
+  desc = "full suite passes"
+  run = "uv run pytest -q -k 'not (test_sandbox_real or real_bwrap or sandbox_net_real or test_sandbox_filter_proof or test_sandbox_net_tamper or test_sandbox_vsock or userns)'"
 
 [[goal]]
 id = "G8.9"

@@ -243,6 +243,8 @@ class AcpStdioBackend:
                  unsandboxed_warning: str | None = None):
         if not command:
             raise ValueError("agent.command is required for agent.backend acp-stdio")
+        self._profile_resolver = None  # G8.8, set via set_profile_resolver
+        self._turn_profiles: dict[str, dict] = {}  # conversation -> profile for the running turn
         self._command = [str(Path(command[0]).expanduser()), *command[1:]]
         self._cwd = str(Path(cwd).expanduser()) if cwd else str(Path.home())
         self._env = dict(env) if env is not None else \
@@ -341,23 +343,36 @@ class AcpStdioBackend:
     def _key(self, cwd: str, *marker: str) -> str:
         return json.dumps([self._namespace, self._command, cwd, *marker])
 
+    def set_profile_resolver(self, resolver) -> None:
+        """G8.8: resolver(conversation, sender) -> (maybe awaitable) {"servers":
+        {name: cfg}, "tools": {glob: action}} for the conversation's bound trust
+        profile, or None."""
+        self._profile_resolver = resolver
+
     def _session_meta(self, conversation: str) -> dict:
         """The _meta of session/new, resume and load for the conversation: the
         owner's DM gets none (all the agent's tools); every other conversation
         gets the restricted tool set (G6.12) and no MCP servers or connectors
-        (G8.3)."""
+        (G8.3) — unless a trust profile is bound to it (G8.8), which adds the
+        profile's catalog servers and strips its deny-listed tools."""
         if self._is_owner_dm(conversation):
             return {}
+        profile = self._turn_profiles.get(conversation)
+        servers = dict(profile["servers"]) if profile else {}
+        disallowed = list(SHARED_DISALLOWED_TOOLS)
+        if profile:
+            # deny wins: stripped from the session's tool set entirely
+            disallowed += [g for g, a in profile["tools"].items() if a == "deny"]
         return {"claudeCode": {"options": {
             "tools": list(SHARED_TOOLS),
-            "disallowedTools": list(SHARED_DISALLOWED_TOOLS),
+            "disallowedTools": disallowed,
             "strictMcpConfig": True,
             # G8.7 review F6: no settings files and no CLAUDE.md at all (user,
             # project, local: ~/.claude, every ancestor of the cwd, shared_cwd's
             # .claude), which any approved command in one conversation could
             # plant for all the others; the flag settings below still apply
             "settingSources": list(NON_OWNER_SETTING_SOURCES),
-            "mcpServers": {},
+            "mcpServers": servers,
             "env": dict(SHARED_ENV),
             # ours last: the CLAUDE_MODEL_CONFIG fragment can't replace them
             "settings": {**self._model_settings, "env": dict(SHARED_ENV),
@@ -714,6 +729,14 @@ class AcpStdioBackend:
         self._cancel_before_start.discard(conversation)
         self._check_serves(conversation)
         conn, exited = await self._ensure_running()
+        # G8.8: resolve the conversation's bound trust profile for this turn
+        # before the session is (re)opened, so its servers and deny-list apply
+        if self._profile_resolver is not None:
+            resolved = self._profile_resolver(conversation, sender)
+            if asyncio.iscoroutine(resolved):
+                resolved = await resolved
+            if resolved:
+                self._turn_profiles[conversation] = resolved
         sid = await self._session(conn, exited, conversation)
         # G8.5: the owner's turn in an all-trusted group runs in the owner's
         # mode for this turn only; restored in the finally below.
@@ -748,6 +771,7 @@ class AcpStdioBackend:
                 exited.set()  # the stream is gone; the next turn starts a new process
                 raise AgentExited("the connection to the agent closed during the turn") from e
         finally:
+            self._turn_profiles.pop(conversation, None)
             if switched:
                 # G8.5: the owner's group turn is over; the session goes back to
                 # its conversation's mode. A dead connection can't be switched;

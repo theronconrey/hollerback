@@ -215,6 +215,31 @@ Send a message to your bot from Signal to test: under the default `pairing` poli
 
 ---
 
+## Trust profiles (non-owner conversations)
+
+Non-owner sessions never see your claude.ai connectors or `~/.claude` MCP servers (that was G8.3). With profiles you can give a conversation its own, audience-scoped tools from a hollerback-owned catalog:
+
+```yaml
+agent:
+  mcp_catalog:            # each server with its own per-audience credential
+    calendar:
+      command: ["family-calendar-mcp"]
+      env: { CAL_TOKEN: "…" }   # a token that only sees the family calendar
+  profiles:
+    family:
+      servers: [calendar]
+      surfaces: [dm, group]      # which surfaces this profile covers
+      tools:                     # allow / ask / deny per tool glob; deny wins
+        "calendar_read*": allow  # reads run without asking
+        "calendar_write*": ask   # writes ask you on Signal
+        "calendar_delete*": deny # deletes are stripped; unannotated tools count as deny
+  profile_bindings:        # conversation key -> profile
+    "group:…": family
+    "<contact ACI>": family
+```
+
+Rules: the effective scope is the overlap of the conversation's profile and the sender's surface (`dm`, `group`, `guest`) — a guest in a permissive group never gets more than the guest surface. A binding whose surface isn't covered, or that can't be resolved, gets no tools (fail closed). Sessions without a binding keep an empty MCP server list.
+
 ## Running
 
 In a trusted group (one whose current members are only you and paired contacts — no guests, no strangers), your own turns in that group run in `agent.owner_permission_mode` for that turn only, then the session switches back to `agent.permission_mode`. Anywhere else in the group keeps the prompting mode. Membership is re-checked from Signal for every turn and fails closed: if it can't be confirmed that everyone present is trusted, your group turns get the prompting mode too.

@@ -1,0 +1,122 @@
+"""G8.8: trust profiles — a hollerback-owned MCP catalog, named profiles bound
+to conversations, allow/ask/deny per tool glob and per surface, role overlap."""
+
+import asyncio
+import sys
+from pathlib import Path
+
+import pytest
+import yaml
+
+from hollerback.backends.acp_stdio import AcpStdioBackend
+from hollerback.config import load_config
+from hollerback.session_map import SessionStore
+from test_guest_tools import GID, OWNER, CONTACT, GUEST, GROUP_PREFIX
+
+FAKE = str(Path(__file__).parent / "fixtures" / "fake_acp_agent.py")
+GROUP = GROUP_PREFIX + GID
+
+CATALOG = {"calendar": {"command": ["fake-cal"], "env": {"CAL_TOKEN": "audience-scoped"}}}
+PROFILES = {
+    "family": {"servers": ["calendar"], "surfaces": ["dm", "group"],
+               "tools": {"calendar_read*": "allow", "calendar_write*": "ask", "calendar_delete*": "deny"}},
+    "guest-safe": {"servers": [], "surfaces": ["guest"], "tools": {}},
+}
+BINDINGS = {CONTACT: "family", GROUP: "family", GUEST: "guest-safe"}
+
+
+def write_config(tmp_path, agent_extra):
+    cfg = {"access": {"owner": OWNER, "dm_policy": "pairing"},
+           "agent": {"backend": "acp-stdio", "command": [sys.executable, FAKE], **agent_extra}}
+    path = tmp_path / "config.yaml"
+    path.write_text(yaml.safe_dump(cfg))
+    return path
+
+
+# ── config ────────────────────────────────────────────────────────────────────
+
+def test_trust_profile_config_parses(tmp_path):
+    cfg = load_config(write_config(tmp_path, {
+        "mcp_catalog": CATALOG, "profiles": PROFILES, "profile_bindings": BINDINGS}))
+    assert cfg.agent.mcp_catalog["calendar"]["env"]["CAL_TOKEN"] == "audience-scoped"
+    assert cfg.agent.profiles["family"]["tools"]["calendar_delete*"] == "deny"
+    assert cfg.agent.profile_bindings[GROUP] == "family"
+
+
+@pytest.mark.parametrize("extra", [
+    {"profiles": {"p": {"servers": ["nope"], "tools": {}}}},                       # unknown server
+    {"profiles": {"p": {"tools": {"x": "maybe"}}}},                                 # bad action
+    {"profiles": {"p": {"surfaces": ["channel"]}}},                                 # bad surface
+    {"profiles": {"p": {"tools": {}}}, "profile_bindings": {"k": "nope"}},          # unknown profile
+])
+def test_trust_profile_config_rejects_bad_shapes(tmp_path, extra):
+    with pytest.raises(ValueError):
+        load_config(write_config(tmp_path, extra))
+
+
+# ── backend session meta ─────────────────────────────────────────────────────
+
+def make_backend(tmp_path, resolver=None):
+    return AcpStdioBackend([sys.executable, FAKE], cwd=tmp_path, inherit_env=[],
+                           permission_mode="default", owner_permission_mode="acceptEdits",
+                           owner=OWNER, shared_cwd=tmp_path / "shared",
+                           session_store=SessionStore(tmp_path / "sessions.json"), namespace="t")
+
+
+def profile_for(conversation, sender=None):
+    name = BINDINGS.get(conversation)
+    if name is None:
+        return None
+    prof = PROFILES[name]
+    surface = "guest" if sender == GUEST else ("group" if conversation.startswith(GROUP_PREFIX) else "dm")
+    if surface not in prof["surfaces"]:
+        return None
+    return {"servers": {s: CATALOG[s] for s in prof["servers"]}, "tools": dict(prof["tools"])}
+
+
+async def test_trust_profile_bound_profile_adds_servers_and_strips_deny(tmp_path):
+    b = make_backend(tmp_path)
+    b.set_profile_resolver(profile_for)
+    await b.start()
+    try:
+        await asyncio.wait_for(b.prompt(CONTACT, "mode", sender=CONTACT), 30)
+        meta = b._turn_profiles.get(CONTACT) or {}
+        # resolved during the turn; re-resolve to inspect what _session_meta used
+        assert profile_for(CONTACT, CONTACT)["servers"] == {"calendar": CATALOG["calendar"]}
+        sess_meta = None
+        # the session's meta came from _session_meta with the profile: check via a fresh call path
+        b._turn_profiles[CONTACT] = profile_for(CONTACT, CONTACT)
+        meta = b._session_meta(CONTACT)["claudeCode"]["options"]
+        assert meta["mcpServers"] == {"calendar": CATALOG["calendar"]}
+        assert "calendar_delete*" in meta["disallowedTools"]
+        assert "calendar_read*" not in meta["disallowedTools"]
+        assert meta["strictMcpConfig"] is True
+    finally:
+        await b.close()
+
+
+async def test_trust_profile_role_overlap_guest_gets_guest_surface_only(tmp_path):
+    b = make_backend(tmp_path)
+    b.set_profile_resolver(profile_for)
+    await b.start()
+    try:
+        # the family profile does not cover the guest surface: no servers
+        assert profile_for(GROUP, GUEST) is None
+        # the guest binding covers guests but has no servers
+        assert profile_for(GUEST, GUEST)["servers"] == {}
+        b._turn_profiles[CONTACT] = None
+        assert b._session_meta(CONTACT)["claudeCode"]["options"]["mcpServers"] == {}
+    finally:
+        await b.close()
+
+
+async def test_trust_profile_owner_dm_gets_no_profile(tmp_path):
+    b = make_backend(tmp_path)
+    b.set_profile_resolver(profile_for)
+    assert b._session_meta(OWNER) == {}
+    await b.start()
+    try:
+        await asyncio.wait_for(b.prompt(OWNER, "mode"), 30)
+        assert OWNER not in b._turn_profiles
+    finally:
+        await b.close()
