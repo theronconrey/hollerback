@@ -1211,6 +1211,11 @@ class SandboxedBackend:
             if b is not None and hasattr(b, "set_permission_callback"):
                 b.set_permission_callback(ask_permission)
 
+    def set_profile_resolver(self, resolver) -> None:
+        # G8.8: only the shared (non-owner) backend resolves profiles
+        if self._shared is not None and hasattr(self._shared, "set_profile_resolver"):
+            self._shared.set_profile_resolver(resolver)
+
     async def start(self) -> None:
         has_owner = getattr(self._owner_backend, "_owner", None) is not None
         if has_owner or self._make_shared is None:

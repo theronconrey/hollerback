@@ -102,7 +102,10 @@ class Gateway:
         group_prefix: str | None = None,
         guests=None,  # guests.GuestStore; None: no guests. Never consulted for a DM
         mcp_status_path: Path | None = None,  # where the MCP server's state is written for doctor
+        profiles_cfg: tuple[dict, dict, dict] | None = None,  # G8.8: (catalog, profiles, bindings)
     ):
+        if profiles_cfg is not None:
+            self._profiles_cfg = profiles_cfg
         if mcp_enabled and not mcp_agents:
             raise ValueError(
                 "MCP is enabled but mcp.agents is empty, so the MCP server would run without "
@@ -123,6 +126,8 @@ class Gateway:
         self._requests = GuestRequests() if guests is not None and self._owner else None
         # per-group intake queues (see _handle_group), dropped when idle
         self._group_locks: dict[str, asyncio.Lock] = {}
+        # G8.8: (mcp_catalog, profiles, profile_bindings) from agent config
+        self._profiles_cfg: tuple[dict, dict, dict] | None = None
         self._group_lock_users: dict[str, int] = {}
 
         pairing_store: PairingStore | None = None
@@ -176,6 +181,8 @@ class Gateway:
                                             describe_sender=self._describe_sender)
             if hasattr(agent_backend, "set_permission_callback"):
                 agent_backend.set_permission_callback(self._ask_permission)
+        if agent_backend is not None and hasattr(agent_backend, "set_profile_resolver"):
+            agent_backend.set_profile_resolver(self._profile_for)
 
         self._tasks: set[asyncio.Task] = set()
         self._accepting = True
@@ -737,6 +744,35 @@ class Gateway:
         log.info("Owner approved guest request %s: %s added with tools %s",
                  r.code, r.aci[:8], ",".join(ans.tools) or "none")
         return self._requests.describe(r, ans.tools)
+
+    async def _profile_surface(self, conversation: str, sender: str | None) -> str | None:
+        """The sender's surface for profile overlap: "dm" for a contact's DM,
+        "group" for the owner/a contact in a group, "guest" for a guest."""
+        if conversation.startswith(GROUP_PREFIX):
+            role = await self._group_role(conversation[len(GROUP_PREFIX):], sender or "",
+                                          self._agent_numbers.get(sender or ""))
+            return {"owner": "group", "contact": "group", "guest": "guest"}.get(role or "")
+        return "dm"
+
+    async def _profile_for(self, conversation: str, sender: str | None = None) -> dict | None:
+        """G8.8: the trust profile bound to this conversation, intersected with
+        the sender's surface, resolved to catalog server configs. None: no
+        binding, or the sender's surface is not in the profile (fail closed)."""
+        if self._profiles_cfg is None or self._is_owner_conversation(conversation):
+            return None
+        catalog, profiles, bindings = self._profiles_cfg
+        name = bindings.get(conversation)
+        prof = profiles.get(name) if name else None
+        if prof is None:
+            return None
+        surface = await self._profile_surface(conversation, sender)
+        if surface is None or surface not in prof["surfaces"]:
+            return None
+        return {"servers": {s: catalog[s] for s in prof["servers"] if s in catalog},
+                "tools": dict(prof["tools"])}
+
+    def _is_owner_conversation(self, conversation: str) -> bool:
+        return self._owner is not None and conversation.strip().lower() == self._owner
 
     async def _owner_group_turn_ok(self, conversation: str, sender: str) -> bool:
         """G8.5: True when this is the owner's turn in a group whose current

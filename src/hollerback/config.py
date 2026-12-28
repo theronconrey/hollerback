@@ -296,6 +296,14 @@ class AgentConfig:
     # the environment variable names passed into the sandboxed agent (only:
     # inherit_env is the owner's process's)
     shared_inherit_env: list[str] = field(default_factory=list)
+    # G8.8: hollerback-owned MCP catalog for non-owner sessions; each server has
+    # its own per-audience credential, never the owner's ~/.claude
+    mcp_catalog: dict[str, dict] = field(default_factory=dict)
+    # named trust profiles: servers from the catalog, allow/ask/deny per tool
+    # glob, and the surfaces (dm, group, guest) the profile applies to
+    profiles: dict[str, dict] = field(default_factory=dict)
+    # conversation key (contact ACI or "group:<id>") -> profile name
+    profile_bindings: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass
@@ -531,7 +539,9 @@ def _agent(ag: dict) -> AgentConfig:
     sessions_file = ag.get("sessions_file")
     if sessions_file is not None and not isinstance(sessions_file, str):
         raise ValueError(f"agent.sessions_file must be a path, got {sessions_file!r}")
+    mcp_catalog, profiles, profile_bindings = _profiles(ag)
     return AgentConfig(backend=backend, busy=busy, typing=typing, **progress, command=command, cwd=cwd, inherit_env=inherit,
+                       mcp_catalog=mcp_catalog, profiles=profiles, profile_bindings=profile_bindings,
                        permission_mode=mode, owner_permission_mode=owner_mode,
                        unprompted_others=unprompted, permission_timeout=float(timeout),
                        shared_cwd=Path(os.path.expanduser(shared_cwd)) if shared_cwd
@@ -541,6 +551,52 @@ def _agent(ag: dict) -> AgentConfig:
                        url=url, secret=secret, discover=discover, tls_cert=tls_cert,
                        sandbox=sandbox, sandbox_home=sandbox_home, shared_login=shared_login,
                        shared_api_key_file=key_file, shared_inherit_env=shared_inherit)
+
+
+_PROFILE_SURFACES = {"dm", "group", "guest"}
+_PROFILE_ACTIONS = {"allow", "ask", "deny"}
+
+
+def _profiles(ag: dict) -> tuple[dict[str, dict], dict[str, dict], dict[str, str]]:
+    """G8.8: agent.mcp_catalog / agent.profiles / agent.profile_bindings,
+    validated. Surfaces are dm/group/guest; actions allow/ask/deny; a binding
+    must name a known profile and a profile only known catalog servers."""
+    catalog = ag.get("mcp_catalog") or {}
+    if not isinstance(catalog, dict):
+        raise ValueError("agent.mcp_catalog must be a mapping of server name to its config")
+    for name, server in catalog.items():
+        if not isinstance(name, str) or not name or not isinstance(server, dict):
+            raise ValueError(f"agent.mcp_catalog entry {name!r} must be a name with a config mapping")
+    profiles_raw = ag.get("profiles") or {}
+    if not isinstance(profiles_raw, dict):
+        raise ValueError("agent.profiles must be a mapping of profile name to its rules")
+    profiles: dict[str, dict] = {}
+    for name, prof in profiles_raw.items():
+        if not isinstance(name, str) or not name or not isinstance(prof, dict):
+            raise ValueError(f"agent.profiles entry {name!r} must be a name with a rules mapping")
+        servers = prof.get("servers") or []
+        if not isinstance(servers, list) or not all(isinstance(s, str) and s in catalog for s in servers):
+            raise ValueError(f"agent.profiles.{name}.servers must list names from agent.mcp_catalog, got {servers!r}")
+        surfaces = prof.get("surfaces") or ["dm", "group", "guest"]
+        if not isinstance(surfaces, list) or not all(s in _PROFILE_SURFACES for s in surfaces):
+            raise ValueError(f"agent.profiles.{name}.surfaces must be a subset of {sorted(_PROFILE_SURFACES)}, got {surfaces!r}")
+        tools = prof.get("tools") or {}
+        if not isinstance(tools, dict):
+            raise ValueError(f"agent.profiles.{name}.tools must be a mapping of tool glob to allow/ask/deny")
+        for glob, action in tools.items():
+            if not isinstance(glob, str) or not glob or action not in _PROFILE_ACTIONS:
+                raise ValueError(f"agent.profiles.{name}.tools.{glob!r} must be allow, ask or deny, got {action!r}")
+        profiles[name] = {"servers": list(servers), "surfaces": list(surfaces),
+                          "tools": {g: a for g, a in tools.items()}}
+    bindings_raw = ag.get("profile_bindings") or {}
+    if not isinstance(bindings_raw, dict):
+        raise ValueError("agent.profile_bindings must be a mapping of conversation key to profile name")
+    bindings: dict[str, str] = {}
+    for key, prof in bindings_raw.items():
+        if not isinstance(key, str) or not key or prof not in profiles:
+            raise ValueError(f"agent.profile_bindings.{key!r} must name a profile from agent.profiles, got {prof!r}")
+        bindings[key] = prof
+    return catalog, profiles, bindings
 
 
 def _sandbox(ag: dict, shared_path: str, owner_path: str):
