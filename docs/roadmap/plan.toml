@@ -2313,9 +2313,24 @@ paths = ["src/hollerback", "tests", "README.md"]
 id = "G8.17"
 milestone = "M8"
 title = "Trust profiles, second half: group opt-in with share/keep-private, explain command, optional expiry"
-outcome = "decisions/connectors.md step 4 remainder: groups opt in to a data-carrying profile; the owner chooses share or keep private for a tool result in a group; an explain command in the owner's DM shows what a conversation can do; optional expiry on shares (e.g. per on-call rotation)."
+outcome = "decisions/connectors.md step 4 remainder: groups opt in via a profile binding; the owner chooses share or keep private for a tool result in a group (a 'private' verdict runs the tool but routes that turn's reply to the owner's DM, not the group); an explain command in the owner's DM shows a binding's profile (servers, tool rules, surfaces, expiry) without credentials or message text; profiles may set expires_after seconds, counted from first use per binding and failing closed once expired."
 depends = ["G8.8"]
-draft = true
+paths = ["src/hollerback", "tests", "README.md"]
+
+  [[goal.check]]
+  id = "g8-17"
+  desc = "test *explain*/*private*/*expires*: the owner's explain command reports the bound profile; a 'yes <code> private' verdict marks the group turn and its reply goes to the owner, not the group; expires_after expires a binding from first use, failing closed"
+  run = "uv run pytest -q -k 'explain or private_turn or private_verdict or expires_after'"
+
+  [[goal.check]]
+  id = "docs"
+  desc = "README documents explain, share/keep-private and expires_after"
+  run = "grep -q 'explain' README.md && grep -q 'private' README.md && grep -q 'expires_after' README.md"
+
+  [[goal.check]]
+  id = "tests"
+  desc = "full suite passes"
+  run = "uv run pytest -q -k 'not (test_sandbox_real or real_bwrap or sandbox_net_real or test_sandbox_filter_proof or test_sandbox_net_tamper or test_sandbox_vsock or userns)'"
 
 [[goal]]
 id = "G8.GATE"

@@ -44,7 +44,7 @@ OWNER_SENDS_KEPT = 100  # recent sends to the owner's DM remembered for the bare
 LOOKBACK = 10.0  # seconds before a prompt in which another message to the owner still makes a bare yes doubtful
 REPEAT_WINDOW = 10.0  # seconds after an answer in which an unquoted yes/no may be a repeat of it
 _ALPHABET = "abcdefghijkmnopqrstuvwxyz"  # no "l": reads like 1 and I
-_VERDICT = re.compile(r"\s*(y|yes|n|no)\s+([a-km-z]{5})\s*", re.IGNORECASE)
+_VERDICT = re.compile(r"\s*(y|yes|n|no)\s+([a-km-z]{5})(\s+private)?\s*", re.IGNORECASE)
 _BARE = re.compile(r"\s*(y|yes|n|no)[.!]?\s*", re.IGNORECASE)
 
 # send(owner, text) -> the sent message's Signal timestamp (0 or None if unknown)
@@ -73,11 +73,16 @@ class _Pending:
 class PermissionBroker:
     def __init__(self, owner_aci: str | None, send: SendToOwner,
                  timeout: float = PERMISSION_TIMEOUT,
-                 describe_sender: DescribeSender = _default_describe):
+                 describe_sender: DescribeSender = _default_describe,
+                 share_private: bool = False, on_private=None):
         self._owner = owner_aci.lower() if owner_aci else None
         self._send = send
         self._timeout = timeout
         self._describe = describe_sender
+        # G8.17: group turns with a bound trust profile may be allowed with
+        # "private": the tool runs, the result is not shared with the group
+        self._share_private = share_private
+        self._on_private = on_private
         self._pending: dict[str, _Pending] = {}
         # codes that timed out or were withdrawn: a late answer gets told so
         self._closed: dict[str, tuple[str, float]] = {}
@@ -198,11 +203,17 @@ class PermissionBroker:
             hidden = len(detail) - DETAIL_LIMIT
             detail = detail[:DETAIL_LIMIT] + f" [... {hidden} more characters not shown]"
             cut = "\nOnly part of the input is shown. Allowing allows all of it."
-        if alone:
+        if self._share_private and req.conversation.startswith("group:"):
+            answer = (f"Reply yes to allow and share with the group, "
+                      f"yes {code} private to allow but keep the result private, "
+                      f"or no to deny (request {code}).")
+        elif alone:
             answer = f"Reply yes to allow or no to deny (request {code})."
         else:
             answer = (f"Reply yes or no to this message (request {code}): "
                       "more than one request is open.")
+        if self._share_private and req.conversation.startswith("group:") and not alone:
+            answer += " Add 'private' to run without sharing the result with the group."
         if req.requested_by:
             who = f"{who}, for {_one_line(req.requested_by, 60)}"
         text = (f"Agent request (conversation with {who}): use {tool}."
@@ -224,7 +235,8 @@ class PermissionBroker:
             return False
         m = _VERDICT.fullmatch(text)
         if m:
-            return self._answer_code(m.group(2).lower(), m.group(1), "code")
+            return self._answer_code(m.group(2).lower(), m.group(1), "code",
+                                     private=bool(m.group(3)) and self._share_private)
         m = _BARE.fullmatch(text)
         if not m or quotes_other:
             return False
@@ -232,7 +244,7 @@ class PermissionBroker:
             return self._take_quoted(quote_ts, m.group(1))
         return self._take_bare(m.group(1))
 
-    def _answer_code(self, code: str, word: str, how: str) -> bool:
+    def _answer_code(self, code: str, word: str, how: str, private: bool = False) -> bool:
         p = self._pending.get(code)
         if p is None or p.answer.done():
             closed = self._closed.pop(code, None)
@@ -247,6 +259,8 @@ class PermissionBroker:
         p.answer.set_result(allowed)
         self._last_answered = time.monotonic()
         self._log_decision(code, p, allowed, how)
+        if private and allowed and self._on_private is not None:
+            self._on_private(p.conversation)  # G8.17: run, but keep the result out of the group
         return True
 
     def _take_quoted(self, quote_ts: int, word: str) -> bool:

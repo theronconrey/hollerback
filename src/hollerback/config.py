@@ -586,8 +586,12 @@ def _profiles(ag: dict) -> tuple[dict[str, dict], dict[str, dict], dict[str, str
         for glob, action in tools.items():
             if not isinstance(glob, str) or not glob or action not in _PROFILE_ACTIONS:
                 raise ValueError(f"agent.profiles.{name}.tools.{glob!r} must be allow, ask or deny, got {action!r}")
+        expires = prof.get("expires_after")
+        if expires is not None and (isinstance(expires, bool) or not isinstance(expires, (int, float)) or expires <= 0):
+            raise ValueError(f"agent.profiles.{name}.expires_after must be a positive number of seconds")
         profiles[name] = {"servers": list(servers), "surfaces": list(surfaces),
-                          "tools": {g: a for g, a in tools.items()}}
+                          "tools": {g: a for g, a in tools.items()},
+                          "expires_after": expires}
     bindings_raw = ag.get("profile_bindings") or {}
     if not isinstance(bindings_raw, dict):
         raise ValueError("agent.profile_bindings must be a mapping of conversation key to profile name")
