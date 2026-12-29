@@ -240,6 +240,8 @@ agent:
 
 Rules: the effective scope is the overlap of the conversation's profile and the sender's surface (`dm`, `group`, `guest`) — a guest in a permissive group never gets more than the guest surface. A binding whose surface isn't covered, or that can't be resolved, gets no tools (fail closed). Sessions without a binding keep an empty MCP server list.
 
+In the owner's DM, `explain` lists the profile bindings and `explain <conversation key>` shows one profile's servers, tool rules, surfaces and expiry — never credentials or message text. A profile may set `expires_after: <seconds>`: the binding stops resolving (fail closed) that long after its first use, e.g. per on-call rotation. In a group, when the agent asks to use a profile tool, the owner can answer `yes <code> private` to run it but keep that turn's result out of the group — the reply goes to the owner's DM instead.
+
 ## Running
 
 In a trusted group (one whose current members are only you and paired contacts — no guests, no strangers), your own turns in that group run in `agent.owner_permission_mode` for that turn only, then the session switches back to `agent.permission_mode`. Anywhere else in the group keeps the prompting mode. Membership is re-checked from Signal for every turn and fails closed: if it can't be confirmed that everyone present is trusted, your group turns get the prompting mode too.

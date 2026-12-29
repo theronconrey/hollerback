@@ -120,3 +120,64 @@ async def test_trust_profile_owner_dm_gets_no_profile(tmp_path):
         assert OWNER not in b._turn_profiles
     finally:
         await b.close()
+
+
+# ── G8.17: explain, expiry, share/keep-private ───────────────────────────────
+
+def _gw(tmp_path, profiles=None, bindings=None):
+    from hollerback.gateway import Gateway
+    from hollerback.groups import TrustedGroups
+    catalog = dict(CATALOG)
+    profs = dict(PROFILES)
+    if profiles:
+        profs.update(profiles)
+    binds = dict(BINDINGS)
+    if bindings is not None:
+        binds = bindings
+    g = Gateway(signal_account="+10000000000", pairing_path=tmp_path / "p.json",
+                dm_policy="pairing", owner=OWNER, agent_backend=None,
+                trusted_groups=TrustedGroups(None, [GID]),
+                profiles_cfg=(catalog, profs, binds))
+    for aci in (OWNER, CONTACT):
+        g._pairing.approve(g._pairing.request_code(aci, None))
+    return g
+
+
+def test_explain_command_owner_dm_only(tmp_path):
+    g = _gw(tmp_path)
+    assert g._is_explain(OWNER, "explain") is True
+    assert g._is_explain(OWNER, "Explain group:" + GID) is True
+    assert g._is_explain(CONTACT, "explain") is False  # not the owner
+    rep = g._explain_report(GROUP)
+    assert "family" in rep and "calendar_delete*=deny" in rep and "group" in rep
+    assert "no profile" in g._explain_report(CONTACT + "x").lower() or "No profile" in g._explain_report(CONTACT + "x")
+
+
+async def test_profile_expires_after_first_use(tmp_path):
+    g = _gw(tmp_path, profiles={"family": {**PROFILES["family"], "expires_after": 0.05}})
+    assert await g._profile_for(GROUP, OWNER) is not None
+    import time as _t
+    _t.sleep(0.06)
+    assert await g._profile_for(GROUP, OWNER) is None  # expired: fail closed
+
+
+async def test_private_turn_reply_goes_to_owner_not_group(tmp_path, monkeypatch):
+    from unittest.mock import AsyncMock, MagicMock
+    g = _gw(tmp_path)
+    sent_owner, sent_group = [], []
+    async def fake_owner(text): sent_owner.append(text)
+    g._send_to_owner = fake_owner
+    g._signal = MagicMock(send_group=AsyncMock(), send=AsyncMock())
+    g._private_turns.add(GROUP)
+    await g._send_agent_reply(GROUP, "secret result")
+    assert sent_owner and "secret result" in sent_owner[0] and "private" in sent_owner[0].lower()
+    g._signal.send_group.assert_not_called()
+    assert GROUP not in g._private_turns  # consumed
+
+
+def test_private_verdict_regex_accepts_private_keyword():
+    import re
+    from hollerback.agent_permissions import _VERDICT
+    m = _VERDICT.fullmatch("yes abcde private")
+    assert m and m.group(3)
+    assert _VERDICT.fullmatch("yes abcde") and not _VERDICT.fullmatch("yes abcde").group(3)

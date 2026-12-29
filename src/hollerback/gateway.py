@@ -48,6 +48,7 @@ GUEST_DM_MESSAGE = "I only talk with you in the groups we share. Mention me ther
 GUEST_DM_REPLY_INTERVAL = 600.0  # seconds between two such replies to one guest
 
 STATUS_COMMAND = "status"  # the owner's DM, trimmed and lower-cased: the gateway's own report (G8.6)
+EXPLAIN_COMMAND = "explain"  # G8.17: the owner's DM, optionally + a conversation key: the bound trust profile
 
 OPEN_GROUPS_WARNING = ("dm_policy is open and groups are trusted: under open everyone counts as "
                        "trusted, so ANY member of a trusted group who addresses the gateway is heard")
@@ -104,8 +105,7 @@ class Gateway:
         mcp_status_path: Path | None = None,  # where the MCP server's state is written for doctor
         profiles_cfg: tuple[dict, dict, dict] | None = None,  # G8.8: (catalog, profiles, bindings)
     ):
-        if profiles_cfg is not None:
-            self._profiles_cfg = profiles_cfg
+        self._profiles_cfg = profiles_cfg  # G8.8: (catalog, profiles, bindings) or None
         if mcp_enabled and not mcp_agents:
             raise ValueError(
                 "MCP is enabled but mcp.agents is empty, so the MCP server would run without "
@@ -126,8 +126,10 @@ class Gateway:
         self._requests = GuestRequests() if guests is not None and self._owner else None
         # per-group intake queues (see _handle_group), dropped when idle
         self._group_locks: dict[str, asyncio.Lock] = {}
-        # G8.8: (mcp_catalog, profiles, profile_bindings) from agent config
-        self._profiles_cfg: tuple[dict, dict, dict] | None = None
+        # G8.8: (mcp_catalog, profiles, profile_bindings) from agent config;
+        # set from profiles_cfg at the top of __init__
+        self._profile_first_use: dict[str, float] = {}  # binding key -> monotonic first use (expiry)
+        self._private_turns: set[str] = set()  # G8.17: group turns whose result stays off the group
         self._group_lock_users: dict[str, int] = {}
 
         pairing_store: PairingStore | None = None
@@ -178,7 +180,9 @@ class Gateway:
         if agent_backend is not None:
             from .agent_permissions import PermissionBroker
             self._broker = PermissionBroker(owner, self._send_to_owner, timeout=permission_timeout,
-                                            describe_sender=self._describe_sender)
+                                            describe_sender=self._describe_sender,
+                                            share_private=self._profiles_cfg is not None,
+                                            on_private=lambda conv: self._private_turns.add(conv))
             if hasattr(agent_backend, "set_permission_callback"):
                 agent_backend.set_permission_callback(self._ask_permission)
         if agent_backend is not None and hasattr(agent_backend, "set_profile_resolver"):
@@ -489,6 +493,10 @@ class Gateway:
                 # turn, not a verdict; built from memory only (under the lock)
                 log.info("Owner asked for status")
                 status_reply = self._status_report()
+            elif trusted and self._is_explain(aci, text):
+                # G8.17: the owner asking what a conversation's trust profile can do
+                log.info("Owner asked for explain")
+                status_reply = self._explain_report(text.strip().split(None, 1)[1] if " " in text.strip() else None)
             elif not trusted:
                 try:
                     code = await asyncio.to_thread(self._pairing.request_code, aci, number)
@@ -765,6 +773,12 @@ class Gateway:
         prof = profiles.get(name) if name else None
         if prof is None:
             return None
+        expires = prof.get("expires_after")
+        if isinstance(expires, (int, float)) and not isinstance(expires, bool) and expires > 0:
+            first = self._profile_first_use.setdefault(conversation, time.monotonic())
+            if time.monotonic() - first > expires:
+                log.info("Profile %s for %s expired; no tools", name, conversation)
+                return None
         surface = await self._profile_surface(conversation, sender)
         if surface is None or surface not in prof["surfaces"]:
             return None
@@ -908,6 +922,12 @@ class Gateway:
         return True
 
     async def _send_agent_reply(self, conversation: str, text: str) -> None:
+        if conversation in self._private_turns:
+            # G8.17: the owner chose "private" for this group turn's tool use:
+            # the result goes to the owner's DM, not the group
+            self._private_turns.discard(conversation)
+            await self._send_to_owner("Kept private (group turn): " + text)
+            return
         if conversation.startswith(GROUP_PREFIX):
             await self._signal.send_group(conversation[len(GROUP_PREFIX):], text)
         else:
@@ -930,6 +950,40 @@ class Gateway:
         """The owner's own DM saying exactly `status` (any case, trimmed)."""
         return bool(self._owner and aci.lower() == self._owner
                     and text.strip().lower() == STATUS_COMMAND)
+
+    def _is_explain(self, aci: str, text: str) -> bool:
+        """G8.17: the owner's own DM starting with `explain` (optionally naming
+        a conversation key)."""
+        if not (self._owner and aci.lower() == self._owner):
+            return False
+        parts = text.strip().lower().split(None, 1)
+        return bool(parts and parts[0] == EXPLAIN_COMMAND)
+
+    def _explain_report(self, key: str | None) -> str:
+        """What a conversation's bound trust profile can do. No message text,
+        no credentials: server names, tool rules, surfaces, expiry."""
+        if self._profiles_cfg is None:
+            return "No trust profiles configured (agent.mcp_catalog / agent.profiles)."
+        catalog, profiles, bindings = self._profiles_cfg
+        if key is None:
+            if not bindings:
+                return "No profile bindings (agent.profile_bindings)."
+            lines = ["Profile bindings:"]
+            for conv, name in sorted(bindings.items()):
+                lines.append(f"- {conv}: {name}")
+            return "\n".join(lines)
+        name = bindings.get(key) or bindings.get(key.strip().lower())
+        prof = profiles.get(name) if name else None
+        if prof is None:
+            return f"No profile bound to {key}."
+        lines = [f"Profile {name} for {key}:",
+                 f"servers: {', '.join(prof['servers']) or 'none'}"]
+        lines.append("surfaces: " + ", ".join(prof["surfaces"]))
+        tools = prof.get("tools") or {}
+        lines.append("tools: " + (", ".join(f"{g}={a}" for g, a in tools.items()) or "defaults (read allow, write ask, delete/unannotated deny)"))
+        if prof.get("expires_after"):
+            lines.append(f"expires_after: {prof['expires_after']}s from first use")
+        return "\n".join(lines)
 
     def _status_report(self) -> str:
         """The gateway's own state, for the owner's DM. Plain text, from
