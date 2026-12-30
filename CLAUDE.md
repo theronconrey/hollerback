@@ -132,13 +132,41 @@ the key are the registry's at the moment each event is sent; a key that
 stops verifying during a replay ends the stream there. `last` moves past
 unheard messages exactly as past untrusted ones, in the replay and live, so
 ids are the buffer's seqs with gaps and a message withheld in the replay is
-not sent later from the live queue. Not filtered: `list_signal_contacts`,
-`list_signal_groups`, sends and /typing (G9.5; /typing still tells any
-key whether an event id is of a conversation it names), `buffered_messages` and `last_signal_event_ms` in
+not sent later from the live queue. Not filtered by `hears`: `list_signal_contacts`,
+`list_signal_groups`, sends and /typing (those follow `answers`, G9.5),
+`buffered_messages` and `last_signal_event_ms` in
 `get_signal_identity`, the `ready` id (documented in `docs/security.md`).
 The channel takes the owner's verdicts from /events (`_take_verdict`), so
 its key must hear `owner` or its permission prompts, still sent through
 /send, are never answered.
+
+G9.5 (decisions/integrations.md, 1): an entry takes `answers`, the classes
+it may send to; `AgentEntry.answers`, `_scope` and `save_config` treat it as
+`hears` (None: unset, all). `agents.agent_answers(agent, owner, group_id=,
+account=)` is the only place sending is decided: None or `all` is
+everywhere; a group needs `groups` or its `group:<id>`; a DM needs every
+class of `conversation_classes`, so an unknown account needs `owner` and
+`contacts` (hearing takes any class, answering every). In `mcp_server.py`
+`_answers_dm(agent, contact, identifier)` classes what `_resolve` returned:
+a contact by its `aci`; nobody or `_AMBIGUOUS` as the owner's DM only if the
+identifier is `access.owner` (without case), else as an unknown account, so
+a key that can't send to every DM gets the refusal, never "not a trusted
+contact" or the ambiguity error, for anyone it couldn't send to anyway.
+`_send` checks right after `_resolve`, `_send_group` before
+`_group_allowed` (both after the lint, which is about the text only), so
+the tools and /send, with or without `"reply": false`, answer
+`{"success": false, "error": NOT_ANSWERED}` (one fixed string, HTTP 200)
+and nothing reaches `_deliver`. /typing checks through `_answers` right
+after its body check, before the event id is looked at: 403 with the same
+body, also with no `channel_typing`; its `still_allowed` asks `_agent` and
+`_answers` again at every refresh. `list_signal_contacts` and
+`list_signal_groups` keep only entries `agent_answers` allows (a contact
+with no `aci` needs both DM classes; signal-cli isn't asked for names when
+no group is left). Refusals are logged at INFO with the agent's name and
+neither the recipient nor the text. Never put the recipient in the refusal
+or its log line. Left as it was: within its `answers` a key still gets the
+recipient errors and the /typing id answer, and a key with only `owner` or
+only `contacts` learns whether a number it names is a contact of that class.
 
 ## MCP usage (HTTP/SSE transport)
 

@@ -204,6 +204,8 @@ class AgentEntry:
     # the conversation classes whose messages the key is shown (G9.4); None
     # (unset): all; []: nothing
     hears: list[str] | None = None
+    # the conversation classes the key may send to (G9.5); same values
+    answers: list[str] | None = None
 
 
 @dataclass
@@ -371,7 +373,8 @@ def _mcp_agents(mc: dict) -> list[AgentEntry]:
     agents_raw = mc.get("agents", [])
     if agents_raw:
         agents = [AgentEntry(name=e["name"], key=e["key"], enabled=e.get("enabled", True),
-                             hears=_scope(e, "hears", e["name"]))
+                             hears=_scope(e, "hears", e["name"]),
+                             answers=_scope(e, "answers", e["name"]))
                   for e in agents_raw]
     elif mc.get("secret"):
         agents = [AgentEntry(name="default", key=mc["secret"])]
@@ -749,10 +752,11 @@ def save_config(config: Config, path: Path = DEFAULT_CONFIG_PATH) -> None:
             "enabled": config.mcp.enabled,
             "host": config.mcp.host,
             "port": config.mcp.port,
-            # enabled is written only when false and hears only when set, so
-            # other files stay as they were
+            # enabled is written only when false, hears and answers only when
+            # set, so other files stay as they were
             "agents": [{"name": e.name, "key": e.key, **({} if e.enabled else {"enabled": False}),
-                        **({} if e.hears is None else {"hears": list(e.hears)})}
+                        **({} if e.hears is None else {"hears": list(e.hears)}),
+                        **({} if e.answers is None else {"answers": list(e.answers)})}
                        for e in config.mcp.agents],
         },
         "signal": {

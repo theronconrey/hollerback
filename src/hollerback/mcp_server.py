@@ -31,7 +31,7 @@ from mcp.server.auth.provider import AccessToken
 from mcp.server.auth.settings import AuthSettings
 from mcp.server.fastmcp import FastMCP
 
-from .agents import AgentRegistry, agent_hears, conversation_classes
+from .agents import AgentRegistry, agent_answers, agent_hears, conversation_classes
 from .channel_typing import GROUP_PREFIX
 from .config import AgentEntry
 from .signal_lint import detect_structural_markdown
@@ -110,6 +110,10 @@ class SendResult(TypedDict):
     error: str | None  # None on success; always present so the schema matches
 
 log = logging.getLogger(__name__)
+
+# G9.5: one answer wherever a key's answers doesn't cover a conversation,
+# whoever was named: it must not say whether they exist or are trusted
+NOT_ANSWERED = "This key may not send to that conversation."
 
 EVENTS_HEARTBEAT = 15.0  # seconds between keepalives on an idle /events stream
 
@@ -249,6 +253,26 @@ def build_mcp_server(
             return _AMBIGUOUS  # the caller must use the aci
         return (paired or matches or [None])[0]
 
+    def _answers_dm(agent: AgentEntry, contact, identifier: str) -> bool:
+        """Whether the agent may send to the DM an identifier names (G9.5);
+        contact is what _resolve made of it. A contact is classed by its
+        account. Anything else (nobody trusted, or ambiguous) is the owner's
+        DM if the identifier is access.owner and otherwise of no known
+        account, so a key that may not send there gets the same answer
+        whether or not such a person exists or is trusted."""
+        if contact is None or contact is _AMBIGUOUS:
+            account = identifier if owner and identifier.lower() == owner.lower() else None
+        else:
+            account = contact["aci"]
+        return agent_answers(agent, owner, account=account)
+
+    async def _answers(agent: AgentEntry, recipient: str | None, group_id: str | None) -> bool:
+        """agent_answers for what a route was given: a group id, or else a
+        DM recipient (a number or an aci)."""
+        if group_id is not None:
+            return agent_answers(agent, owner, group_id=group_id)
+        return _answers_dm(agent, _resolve(await _recipients(), recipient), recipient)
+
     @mcp.tool()
     async def get_signal_identity() -> Identity:
         """
@@ -289,9 +313,10 @@ def build_mcp_server(
         "inbound" (messaged the gateway in the last 24 hours). The gateway owner
         appears here once listed or paired.
         """
-        await _tool_agent()
+        agent = await _tool_agent()
+        # G9.5: the valid recipients are those this key may send to
         return [{"phone_number": c["number"], "aci": c["aci"], "source": c["source"]}
-                for c in await _recipients()]
+                for c in await _recipients() if agent_answers(agent, owner, account=c["aci"])]
 
     async def _trusted_group_ids() -> frozenset[str]:
         """Trusted groups now (config.yaml is re-read if it changed)."""
@@ -431,8 +456,10 @@ def build_mcp_server(
         targets for send_group_message. name is the group's title, set by its
         members (untrusted text), or None if signal-cli can't say right now.
         """
-        await _tool_agent()
-        ids = await _trusted_group_ids() | await _guest_groups()
+        agent = await _tool_agent()
+        # G9.5: only the groups this key may send to
+        ids = {g for g in await _trusted_group_ids() | await _guest_groups()
+               if agent_answers(agent, owner, group_id=g)}
         if not ids:
             return []
         names: dict[str, str | None] = {}
@@ -466,6 +493,9 @@ def build_mcp_server(
         if lint_error is not None:
             log.info("MCP send_group_message rejected: %s", lint_error)
             return {"success": False, "error": lint_error}
+        if not agent_answers(agent, owner, group_id=group_id):  # G9.5, before the group is looked up
+            log.info("MCP send_group_message refused: agent %s may not send to that group", agent.name)
+            return {"success": False, "error": NOT_ANSWERED}
         if not await _group_allowed(group_id):
             log.info("MCP send_group_message refused: not a group this gateway may answer in")
             return {"success": False, "error": (
@@ -509,6 +539,10 @@ def build_mcp_server(
 
         contacts = await _recipients()
         contact = _resolve(contacts, phone_number)
+        # G9.5, before any answer that tells who is a contact
+        if not _answers_dm(agent, contact, phone_number):
+            log.info("MCP send_signal_message refused: agent %s may not send to that DM", agent.name)
+            return {"success": False, "error": NOT_ANSWERED}
         if contact is _AMBIGUOUS:
             acis = sorted(c["aci"] for c in contacts if c["aci"] and c["number"] == phone_number)
             return {
@@ -594,7 +628,7 @@ def build_mcp_server(
         or {"id": ..., "group_id": str}: Claude Code was given that message, so
         show the typing indicator there until a reply or the time limit."""
         from starlette.responses import JSONResponse
-        _, refused = await _refuse(request)
+        agent, refused = await _refuse(request)
         if refused is not None:
             return refused
         try:
@@ -607,6 +641,10 @@ def build_mcp_server(
                 or not isinstance(recipient if "phone_number" in body else group_id, str)):
             return JSONResponse({"success": False, "error": (
                 "need a string id and exactly one of phone_number or group_id")}, status_code=400)
+        # G9.5, before anything is said about the id or the recipient
+        if not await _answers(agent, recipient, group_id):
+            log.info("MCP typing refused: agent %s may not send to that conversation", agent.name)
+            return JSONResponse({"success": False, "error": NOT_ANSWERED}, status_code=403)
         ev_epoch, _, ev_seq = event_id.partition("-")
         known = (ev_epoch == message_buffer.epoch and _SEQ.fullmatch(ev_seq)
                  and int(ev_seq) <= message_buffer.last_seq)
@@ -623,7 +661,10 @@ def build_mcp_server(
             return JSONResponse({"success": False, "error": None})
 
         async def still_allowed() -> bool:
-            return await _typing_allowed(recipient, group_id) == conversation
+            # the key and its answers as config.yaml has them at each refresh
+            caller = await _agent(request)
+            return (caller is not None and await _answers(caller, recipient, group_id)
+                    and await _typing_allowed(recipient, group_id) == conversation)
 
         return JSONResponse({"success": channel_typing.start(conversation, int(ev_seq), still_allowed),
                              "error": None})

@@ -119,3 +119,17 @@ def agent_hears(agent: AgentEntry, owner: str | None, *, group_id: str | None = 
     if group_id is None and (account is None or not account.strip()):
         return False
     return not conversation_classes(owner, group_id=group_id, account=account).isdisjoint(agent.hears)
+
+
+def agent_answers(agent: AgentEntry, owner: str | None, *, group_id: str | None = None,
+                  account: str | None = None) -> bool:
+    """Whether this agent may send to one conversation (G9.5), decided here
+    only: its group:<id> is in its answers, or every other class it has is, or
+    answers has all (unset is all). Every class, where hearing takes any: a
+    DM whose account isn't known may be the owner's or a contact's, so the
+    key needs both."""
+    if agent.answers is None or "all" in agent.answers:
+        return True
+    classes = conversation_classes(owner, group_id=group_id, account=account)
+    one_group = {c for c in classes if c.startswith("group:")}
+    return not one_group.isdisjoint(agent.answers) or classes - one_group <= set(agent.answers)
