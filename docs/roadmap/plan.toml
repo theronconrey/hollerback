@@ -71,6 +71,11 @@ id = "M8"
 title = "Progress on Signal and hardening"
 status = "active"
 
+[[milestone]]
+id = "M9"
+title = "Integrations: who hears, who answers"
+status = "active"
+
 # ============================================================== M0
 
 [[goal]]
@@ -2339,6 +2344,377 @@ title = "M8 exit gate"
 outcome = "All M8 goals closed, regression sweep, release built from the lock (backlog item), tagged and published, live checked, next milestone rolled."
 draft = true
 
+# ============================================================== M9
+# Integrations: who hears, who answers. Design: decisions/integrations.md
+# (owner-approved 2026-12-30). Owner decisions: keys without rights keep
+# today's behaviour; check receipts come from CI (G9.1); each goal's PR is
+# merged after verification and green CI; switching the answerer from Signal
+# stays in the backlog. Goals are implemented by one agent, verified against
+# this text by the coordinator, and reviewed by an agent that did not write
+# them. A goal changes only what its outcome names.
+
+[[goal]]
+id = "G9.0"
+milestone = "M9"
+title = "Detail M9: decision record and goals"
+outcome = "docs/roadmap/decisions/integrations.md records the owner-approved design (rights per key, one answerer per conversation, live and fail closed, identity, /whoami, the commands, the Pi extension, what is left out), and M9's goals G9.1 to G9.GATE are in this plan with concrete checks. No code."
+paths = ["docs/roadmap/decisions/integrations.md", "docs/roadmap/plan.toml"]
+
+  [[goal.check]]
+  id = "decision"
+  desc = "the decision record exists and covers rights, the answerer, /whoami and the commands"
+  run = "grep -q 'Unset means .all.' docs/roadmap/decisions/integrations.md && grep -q 'One answerer per conversation' docs/roadmap/decisions/integrations.md && grep -q 'GET /whoami' docs/roadmap/decisions/integrations.md && grep -q 'hollerback enable <name>' docs/roadmap/decisions/integrations.md"
+
+  [[goal.check]]
+  id = "plan"
+  desc = "the plan lints and holds M9's eleven goals and its gate"
+  run = "python3 scripts/gate.py lint && test \"$(grep -c '^milestone = \"M9\"' docs/roadmap/plan.toml)\" -eq 12"
+
+[[goal]]
+id = "G9.1"
+milestone = "M9"
+title = "Check receipts from CI"
+outcome = "A workflow, .github/workflows/gate-check.yml, runs `python3 scripts/gate.py check <goal>` for the goal a branch is named after (m9/g9.4 is G9.4; scripts/ci_goal.py does the mapping and refuses anything else) on every push to an m<N>/g<N>.<x> branch and on manual dispatch with a goal id, with GATE_ACTOR=ci, the same Python, uv and Pi SDK setup as ci.yml, then prints the goal's receipts file between the marker lines '-----BEGIN RECEIPTS <goal>-----' and '-----END RECEIPTS <goal>-----' and uploads it as an artifact, whether the checks passed or not. It has read-only repository permission and pushes nothing. PROCESS.md says how a receipt gets from a run into the repository. No change to gate.py."
+depends = ["G9.0"]
+# new files: .github/workflows/gate-check.yml, scripts/ci_goal.py, tests/test_ci_goal.py; nothing else under these
+paths = [".github/workflows", "scripts", "tests", "docs/roadmap/PROCESS.md"]
+
+  [[goal.check]]
+  id = "mapping"
+  desc = "test *ci_goal*: m9/g9.4 gives G9.4, m8/g8.16-fds gives G8.16, m9/g9.gate gives G9.GATE; main, a branch without a goal, and a goal that is not in the plan are refused with a non-zero exit"
+  run = "uv run pytest -q -k ci_goal"
+
+  [[goal.check]]
+  id = "workflow"
+  desc = "the workflow parses, triggers on m*/g* branches and on dispatch, has contents: read only, and prints the receipt markers"
+  run = "uv run python -c \"import yaml; w = yaml.safe_load(open('.github/workflows/gate-check.yml')); t = w.get('on') or w.get(True); assert 'workflow_dispatch' in t and any(b.startswith('m') for b in t['push']['branches']); assert w['permissions'] == {'contents': 'read'}\" && grep -q 'BEGIN RECEIPTS' .github/workflows/gate-check.yml && grep -q 'GATE_ACTOR' .github/workflows/gate-check.yml"
+
+  [[goal.check]]
+  id = "docs"
+  desc = "PROCESS.md describes receipts from CI"
+  run = "grep -q 'gate-check.yml' docs/roadmap/PROCESS.md && grep -q 'BEGIN RECEIPTS' docs/roadmap/PROCESS.md"
+
+  [[goal.check]]
+  id = "tests"
+  desc = "the suite passes as ci.yml runs it (the real-sandbox tests need a developer machine; G9.GATE runs them)"
+  run = 'uv run pytest -q -k "not (test_sandbox_real or real_bwrap or sandbox_net_real or test_sandbox_filter_proof or test_sandbox_net_tamper or test_sandbox_vsock or userns)"'
+
+[[goal]]
+id = "G9.2"
+milestone = "M9"
+title = "A key can be switched off, and keys are re-read live"
+outcome = "Each mcp.agents entry takes `enabled` (default true; config loading refuses a non-boolean). A new src/hollerback/agents.py holds AgentRegistry: the mcp.agents entries, re-read from config.yaml whenever the file changes (the TrustedGroups pattern: stamp check, thread-safe, an edit between load and start is not missed), failing closed when the file is unreadable or invalid (no key verifies; the error is logged once per change). The MCP server's token verifier asks the registry, so a disabled or removed key gets the same 401 as an unknown one on /mcp, /send, /typing and /events without a restart, and a newly added or re-enabled key works without one. An open /events stream of a key that stops verifying is closed within one heartbeat. Keys are compared in constant time and never logged. Nothing else about a key changes; hears and answers come in G9.4 and G9.5."
+depends = ["G9.0"]
+paths = ["src/hollerback", "tests", "README.md", "CHANGELOG.md", "CLAUDE.md", "docs/mcp-clients.md", "docs/agent-backends.md", "docs/security.md", "docs/development.md"]
+
+  [[goal.check]]
+  id = "config"
+  desc = "test *agent_registry_config*: enabled defaults to true, false is kept, a non-boolean is refused, the legacy mcp.secret key still loads as agent default"
+  run = "uv run pytest -q -k agent_registry_config"
+
+  [[goal.check]]
+  id = "live"
+  desc = "test *agent_registry_live*: against a running MCP server, a key disabled in config.yaml is refused on /mcp, /send and /events with 401 without a restart, re-enabled it works again, a removed key is refused and an added one accepted"
+  run = "uv run pytest -q -k agent_registry_live"
+
+  [[goal.check]]
+  id = "closed"
+  desc = "test *agent_registry_fails_closed*: an unreadable or invalid config.yaml means no key verifies, and a later valid file restores them; test *agent_registry_stream_closed*: an open /events stream ends once its key is disabled"
+  run = "uv run pytest -q -k 'agent_registry_fails_closed or agent_registry_stream_closed'"
+
+  [[goal.check]]
+  id = "docs"
+  desc = "the MCP clients guide documents enabled and that keys are re-read live; CHANGELOG has the row; CLAUDE.md records G9.2"
+  run = "grep -q 'enabled: false' docs/mcp-clients.md && grep -q 'without a restart' docs/mcp-clients.md && grep -q 'enabled: false' CHANGELOG.md && grep -q 'G9.2' CLAUDE.md"
+
+  [[goal.check]]
+  id = "tests"
+  desc = "the suite passes as ci.yml runs it (the real-sandbox tests need a developer machine; G9.GATE runs them)"
+  run = 'uv run pytest -q -k "not (test_sandbox_real or real_bwrap or sandbox_net_real or test_sandbox_filter_proof or test_sandbox_net_tamper or test_sandbox_vsock or userns)"'
+
+[[goal]]
+id = "G9.3"
+milestone = "M9"
+title = "Every call knows which key is calling"
+outcome = "One helper in mcp_server.py resolves the calling agent (the registry's entry for the presented key) for every MCP tool call and for /send, /typing and /events; a call whose agent can't be resolved is refused as unauthorized. Each successful or refused send through a key is logged at INFO with the agent's name, the kind of conversation (owner DM, contact DM, group) and nothing from the message; keys never appear in logs. No behaviour visible to a client changes."
+depends = ["G9.2"]
+paths = ["src/hollerback", "tests", "README.md", "CHANGELOG.md", "CLAUDE.md", "docs/mcp-clients.md", "docs/agent-backends.md", "docs/security.md", "docs/development.md"]
+
+  [[goal.check]]
+  id = "identity"
+  desc = "test *agent_identity*: with two keys, each MCP tool (get_signal_identity, list_signal_contacts, get_messages, list_signal_groups, send_signal_message, send_group_message) and each route (/send, /typing, /events) resolves the agent that called it"
+  run = "uv run pytest -q -k agent_identity"
+
+  [[goal.check]]
+  id = "log"
+  desc = "test *agent_send_logged*: a send through MCP and through /send logs the agent's name and the conversation kind, and neither the key nor the message text"
+  run = "uv run pytest -q -k agent_send_logged"
+
+  [[goal.check]]
+  id = "docs"
+  desc = "CLAUDE.md records G9.3"
+  run = "grep -q 'G9.3' CLAUDE.md"
+
+  [[goal.check]]
+  id = "tests"
+  desc = "the suite passes as ci.yml runs it (the real-sandbox tests need a developer machine; G9.GATE runs them)"
+  run = 'uv run pytest -q -k "not (test_sandbox_real or real_bwrap or sandbox_net_real or test_sandbox_filter_proof or test_sandbox_net_tamper or test_sandbox_vsock or userns)"'
+
+[[goal]]
+id = "G9.4"
+milestone = "M9"
+title = "A key hears only what it may: hears"
+outcome = "Each mcp.agents entry takes `hears`: a list of conversation classes (owner, contacts, groups, group:<id>, all; [] is nothing; unset is all), validated at config load and held by the registry. A conversation's class is decided in one place: the DM of access.owner is owner, every other DM is contacts (every DM when access.owner is unset), a group is groups and group:<its id>. get_messages and /events (replay and live) give a key only messages of conversations it hears; list_signal_contacts and list_signal_groups list only contacts and groups the key hears or may answer (answers is all until G9.5). /events still advances its event ids past messages a key doesn't hear, so Last-Event-ID resumes correctly. A key with the default hears sees exactly what it saw before."
+depends = ["G9.3"]
+paths = ["src/hollerback", "tests", "README.md", "CHANGELOG.md", "CLAUDE.md", "docs/mcp-clients.md", "docs/agent-backends.md", "docs/security.md", "docs/development.md"]
+
+  [[goal.check]]
+  id = "config"
+  desc = "test *agent_hears_config*: the classes parse, unset is all, [] is nothing, an unknown class or a non-list is refused"
+  run = "uv run pytest -q -k agent_hears_config"
+
+  [[goal.check]]
+  id = "messages"
+  desc = "test *agent_hears_messages*: with the owner's DM, a contact's DM and a group buffered, a key with hears [owner] gets only the owner's DM from get_messages and from /events (replay and live), [groups] and [group:<id>] only the group, [] nothing, and a key without hears everything"
+  run = "uv run pytest -q -k agent_hears_messages"
+
+  [[goal.check]]
+  id = "lists"
+  desc = "test *agent_hears_lists*: list_signal_contacts and list_signal_groups show a key only what it hears; test *agent_hears_event_ids*: the /events cursor moves past unheard messages and a resume skips nothing heard"
+  run = "uv run pytest -q -k 'agent_hears_lists or agent_hears_event_ids'"
+
+  [[goal.check]]
+  id = "docs"
+  desc = "the MCP clients guide documents hears and the conversation classes; CHANGELOG has the row; CLAUDE.md records G9.4"
+  run = "grep -q 'hears: \\[owner\\]' docs/mcp-clients.md && grep -q 'group:<id>' docs/mcp-clients.md && grep -q 'hears' CHANGELOG.md && grep -q 'G9.4' CLAUDE.md"
+
+  [[goal.check]]
+  id = "tests"
+  desc = "the suite passes as ci.yml runs it (the real-sandbox tests need a developer machine; G9.GATE runs them)"
+  run = 'uv run pytest -q -k "not (test_sandbox_real or real_bwrap or sandbox_net_real or test_sandbox_filter_proof or test_sandbox_net_tamper or test_sandbox_vsock or userns)"'
+
+[[goal]]
+id = "G9.5"
+milestone = "M9"
+title = "A key sends only where it may: answers"
+outcome = "Each mcp.agents entry takes `answers`, with the same classes, defaults and validation as hears. send_signal_message, send_group_message, POST /send (with and without \"reply\": false) and POST /typing refuse a conversation outside the calling key's answers before anything reaches signal-cli: the MCP tools and /send with success false and an error that says this key may not send there, /send and /typing with HTTP 403. The refusal doesn't say whether the recipient exists or is trusted. Refusals are logged with the agent's name (G9.3). A key with the default answers sends exactly as before."
+depends = ["G9.3"]
+paths = ["src/hollerback", "tests", "README.md", "CHANGELOG.md", "CLAUDE.md", "docs/mcp-clients.md", "docs/agent-backends.md", "docs/security.md", "docs/development.md"]
+
+  [[goal.check]]
+  id = "config"
+  desc = "test *agent_answers_config*: the classes parse, unset is all, [] is nothing, an unknown class is refused"
+  run = "uv run pytest -q -k agent_answers_config"
+
+  [[goal.check]]
+  id = "sends"
+  desc = "test *agent_answers_sends*: a key with answers [owner] sends to the owner's DM and is refused for a contact's DM and a group, through the MCP tools and /send, including reply false; [] sends nowhere; nothing is handed to signal-cli on a refusal; a key without answers sends everywhere"
+  run = "uv run pytest -q -k agent_answers_sends"
+
+  [[goal.check]]
+  id = "typing"
+  desc = "test *agent_answers_typing*: /typing is refused with 403 outside the key's answers; test *agent_answers_refusal_is_opaque*: the refusal is the same for a trusted, an untrusted and an unknown recipient"
+  run = "uv run pytest -q -k 'agent_answers_typing or agent_answers_refusal_is_opaque'"
+
+  [[goal.check]]
+  id = "docs"
+  desc = "the MCP clients guide documents answers; the security posture no longer says every key can send to everyone without qualification; CHANGELOG has the row; CLAUDE.md records G9.5"
+  run = "grep -q 'answers: \\[owner\\]' docs/mcp-clients.md && grep -q 'answers' docs/security.md && grep -q 'answers' CHANGELOG.md && grep -q 'G9.5' CLAUDE.md"
+
+  [[goal.check]]
+  id = "tests"
+  desc = "the suite passes as ci.yml runs it (the real-sandbox tests need a developer machine; G9.GATE runs them)"
+  run = 'uv run pytest -q -k "not (test_sandbox_real or real_bwrap or sandbox_net_real or test_sandbox_filter_proof or test_sandbox_net_tamper or test_sandbox_vsock or userns)"'
+
+[[goal]]
+id = "G9.6"
+milestone = "M9"
+title = "One answerer per conversation"
+outcome = "A top-level `answering` mapping in config.yaml assigns a conversation class to one answerer: the name of an mcp.agents entry, or backend. The most specific entry wins (group:<id>, then owner / contacts / groups, then all); a conversation with no entry behaves as before. Config loading refuses an answerer that is neither backend nor an mcp.agents name, backend when agent.backend is none, an unknown class, and an answerer whose answers scope doesn't cover its class. The registry re-reads answering live with mcp.agents and fails closed with it. For a conversation whose answerer is X: a message or typing send from any other key is refused (the MCP tools and /send with success false, /send and /typing with 403) with an error that names X and nothing else, including reply false sends; the agent backend submits no turn there unless X is backend, while the message is still buffered and receipted; hearing is unchanged. If X's key is disabled or missing, no key may send there and the backend stays out. The owner's `status` reply gains one line per answering entry, saying who answers it and whether that key is enabled. hollerback's own messages are unaffected."
+depends = ["G9.4", "G9.5"]
+paths = ["src/hollerback", "tests", "README.md", "CHANGELOG.md", "CLAUDE.md", "docs/mcp-clients.md", "docs/agent-backends.md", "docs/security.md", "docs/development.md"]
+
+  [[goal.check]]
+  id = "config"
+  desc = "test *answering_config*: the mapping parses; an unknown answerer, backend without an agent backend, an unknown class and an answerer whose answers doesn't cover the class are refused; group:<id> beats groups beats all"
+  run = "uv run pytest -q -k answering_config"
+
+  [[goal.check]]
+  id = "sends"
+  desc = "test *answering_sends*: with answering owner: pi, pi sends to the owner's DM and another key with answers all is refused there by name through the MCP tools, /send (reply true and false) and /typing, while that key still sends to a contact; with no entry both send"
+  run = "uv run pytest -q -k answering_sends"
+
+  [[goal.check]]
+  id = "backend"
+  desc = "test *answering_backend*: with answering owner: pi the agent backend gets no turn for the owner's DM but the message is buffered and receipted, and it still answers a contact; with owner: backend it answers and pi's send is refused"
+  run = "uv run pytest -q -k answering_backend"
+
+  [[goal.check]]
+  id = "closed"
+  desc = "test *answering_fails_closed*: with the answerer's key disabled nobody sends there and the backend stays out; test *answering_live*: changing answering in config.yaml takes effect without a restart; test *answering_status*: status shows each entry and whether its key is enabled"
+  run = "uv run pytest -q -k 'answering_fails_closed or answering_live or answering_status'"
+
+  [[goal.check]]
+  id = "docs"
+  desc = "the MCP clients guide documents answering and that the Claude Code channel's permission prompts need the channel to be the owner DM's answerer; the agent backends guide says the backend stays out where another agent answers; CHANGELOG has the row; CLAUDE.md records G9.6"
+  run = "grep -q '^answering:' docs/mcp-clients.md && grep -q 'asks in its terminal' docs/mcp-clients.md && grep -q 'answering' docs/agent-backends.md && grep -q 'answering' CHANGELOG.md && grep -q 'G9.6' CLAUDE.md"
+
+  [[goal.check]]
+  id = "tests"
+  desc = "the suite passes as ci.yml runs it (the real-sandbox tests need a developer machine; G9.GATE runs them)"
+  run = 'uv run pytest -q -k "not (test_sandbox_real or real_bwrap or sandbox_net_real or test_sandbox_filter_proof or test_sandbox_net_tamper or test_sandbox_vsock or userns)"'
+
+[[goal]]
+id = "G9.7"
+milestone = "M9"
+title = "GET /whoami: a key learns what it may do"
+outcome = "GET /whoami, authenticated and Host/Origin-checked like /events, returns JSON for the calling key: name, hears and answers as lists of classes, and owner_dm: an object with hears (bool), may_answer (bool) and answerer (the assigned name or null), or null when access.owner is unset. With ?conversation=<an ACI or group:<id>> it adds conversation, an object of the same shape for that conversation; a malformed value is a 400. may_answer is true when the conversation's class is in the key's answers and the conversation has no answerer or the answerer is this key. The answer is the same whether or not the conversation exists or is trusted, reveals no other key's rights, and reflects the config as it is now."
+depends = ["G9.6"]
+paths = ["src/hollerback", "tests", "README.md", "CHANGELOG.md", "CLAUDE.md", "docs/mcp-clients.md", "docs/agent-backends.md", "docs/security.md", "docs/development.md"]
+
+  [[goal.check]]
+  id = "shape"
+  desc = "test *whoami_shape*: name, hears, answers and owner_dm for a default key and a scoped key; owner_dm is null without access.owner; 401 without a key"
+  run = "uv run pytest -q -k whoami_shape"
+
+  [[goal.check]]
+  id = "answer"
+  desc = "test *whoami_may_answer*: may_answer follows answers and answering (true for the answerer, false for another key, true with no entry) and changes live with the config; test *whoami_conversation*: ?conversation= for a DM and a group, and 400 for a malformed value"
+  run = "uv run pytest -q -k 'whoami_may_answer or whoami_conversation'"
+
+  [[goal.check]]
+  id = "opaque"
+  desc = "test *whoami_reveals_nothing_else*: the response is identical for an existing and an unknown conversation of the same class and never contains another key's name except as the answerer"
+  run = "uv run pytest -q -k whoami_reveals_nothing_else"
+
+  [[goal.check]]
+  id = "docs"
+  desc = "the MCP clients guide documents /whoami with an example; CHANGELOG has the row; CLAUDE.md records G9.7"
+  run = "grep -q 'GET /whoami' docs/mcp-clients.md && grep -q 'may_answer' docs/mcp-clients.md && grep -q 'whoami' CHANGELOG.md && grep -q 'G9.7' CLAUDE.md"
+
+  [[goal.check]]
+  id = "tests"
+  desc = "the suite passes as ci.yml runs it (the real-sandbox tests need a developer machine; G9.GATE runs them)"
+  run = 'uv run pytest -q -k "not (test_sandbox_real or real_bwrap or sandbox_net_real or test_sandbox_filter_proof or test_sandbox_net_tamper or test_sandbox_vsock or userns)"'
+
+[[goal]]
+id = "G9.8"
+milestone = "M9"
+title = "hollerback integrations, enable and disable"
+outcome = "Three commands. `hollerback integrations` lists every mcp.agents entry with its state (enabled or disabled), hears, answers and what it is the answerer of, and the agent backend with what it answers. `hollerback enable <name>` creates the entry and a 32-byte key if there is none (never replacing an existing key), sets enabled true and its rights, writes the key to ~/.config/hollerback/agent-keys/<name>.key with mode 0600 (the directory 0700, refusing a symlink), shows the rights it grants and prints the client-side next step. Known integrations are a table in the package: pi (hears owner, answers owner, wants answering owner) and claude-channel (hears all, answers all, no answerer); any other name needs --hears and --answers. An integration that wants to be an answerer is asked for: the prompt names the current answerer; --answerer and --no-answerer answer it for scripts; declined for pi, nothing is changed and the command says so. `hollerback disable <name>` sets enabled false, removes the answering entries that named it and says who answers those conversations now. Names are validated ([a-z0-9][a-z0-9-](0, 31)). The commands change only mcp.agents and answering in config.yaml, keep the rest of the file's values, write it atomically with its mode kept, and need no restart (G9.2). The key is never printed."
+depends = ["G9.7"]
+paths = ["src/hollerback", "tests", "README.md", "CHANGELOG.md", "CLAUDE.md", "docs/mcp-clients.md", "docs/agent-backends.md", "docs/security.md", "docs/development.md"]
+
+  [[goal.check]]
+  id = "list"
+  desc = "test *integrations_cli_list*: the listing shows each key's state, hears, answers and answering, and the backend's row"
+  run = "uv run pytest -q -k integrations_cli_list"
+
+  [[goal.check]]
+  id = "enable"
+  desc = "test *integrations_cli_enable*: enable pi with --answerer creates the key entry with hears and answers [owner], the 0600 key file and answering owner: pi; with --no-answerer nothing is changed; an existing key is kept, not replaced; an unknown name without --hears and --answers is refused; a bad name is refused; the key is not in the output"
+  run = "uv run pytest -q -k integrations_cli_enable"
+
+  [[goal.check]]
+  id = "disable"
+  desc = "test *integrations_cli_disable*: disable sets enabled false, clears the answering entries naming it and leaves the others; test *integrations_cli_config_kept*: every other value in config.yaml and the file's mode survive enable and disable, and a failed write leaves the old file"
+  run = "uv run pytest -q -k 'integrations_cli_disable or integrations_cli_config_kept'"
+
+  [[goal.check]]
+  id = "docs"
+  desc = "the README's guide table and the MCP clients guide document the three commands; CHANGELOG has the row; CLAUDE.md records G9.8"
+  run = "grep -q 'hollerback enable' README.md && grep -q 'hollerback integrations' docs/mcp-clients.md && grep -q 'hollerback disable' docs/mcp-clients.md && grep -q 'hollerback enable' CHANGELOG.md && grep -q 'G9.8' CLAUDE.md"
+
+  [[goal.check]]
+  id = "tests"
+  desc = "the suite passes as ci.yml runs it (the real-sandbox tests need a developer machine; G9.GATE runs them)"
+  run = 'uv run pytest -q -k "not (test_sandbox_real or real_bwrap or sandbox_net_real or test_sandbox_filter_proof or test_sandbox_net_tamper or test_sandbox_vsock or userns)"'
+
+[[goal]]
+id = "G9.9"
+milestone = "M9"
+title = "The extension boundary: a scope file and a CI guard"
+outcome = "integrations/pi/AGENTS.md tells an agent working there that the Pi extension is a separate optional client of hollerback's HTTP routes, that its work stays inside integrations/pi, that 'default' in that folder means the extension's default and never hollerback's, and that it must not make the extension answer without the gateway's say (decisions/integrations.md). scripts/pr_scope.py, given a list of changed paths, exits non-zero when they include both integrations/pi/ and anything outside it other than .github/workflows/, and ci.yml runs it on pull requests against the PR's changed files. The root CLAUDE.md points to the scope file."
+depends = ["G9.0"]
+# new files: integrations/pi/AGENTS.md, scripts/pr_scope.py, tests/test_pr_scope.py; changed: ci.yml, CLAUDE.md; nothing else
+paths = ["integrations/pi", "scripts", "tests", ".github/workflows/ci.yml", "CLAUDE.md"]
+
+  [[goal.check]]
+  id = "scope"
+  desc = "test *pr_scope*: extension-only and core-only path lists pass, a mix fails and names the offending paths, a workflow change alongside either passes, an empty list passes"
+  run = "uv run pytest -q -k pr_scope"
+
+  [[goal.check]]
+  id = "wired"
+  desc = "ci.yml runs the guard on pull requests; the scope file and the pointer exist"
+  run = "grep -q 'pr_scope.py' .github/workflows/ci.yml && grep -q 'separate' integrations/pi/AGENTS.md && grep -q 'integrations/pi/AGENTS.md' CLAUDE.md"
+
+  [[goal.check]]
+  id = "tests"
+  desc = "the suite passes as ci.yml runs it (the real-sandbox tests need a developer machine; G9.GATE runs them)"
+  run = 'uv run pytest -q -k "not (test_sandbox_real or real_bwrap or sandbox_net_real or test_sandbox_filter_proof or test_sandbox_net_tamper or test_sandbox_vsock or userns)"'
+
+[[goal]]
+id = "G9.10"
+milestone = "M9"
+title = "The Pi extension asks before it answers"
+outcome = "Extension files only. Before arming (by command or on session start) the extension calls GET /whoami with its key and arms only when owner_dm.may_answer is true; otherwise it stays disarmed and says once that hollerback has not made this key the owner DM's answerer (silently when unconfigured, as now). A gateway without /whoami (404) does not arm. A send the gateway refuses because the key may not answer disarms it with a notice and is not retried. In hands-free mode the model gets the hands-free system prompt (autoInstruction) and a tool description and tool result that say the reply will be sent; draft mode keeps the draft wording. The transport and the extension accept the same loopback spellings. The duplicate runtime-worker.mjs is one file. README, CONTRACT.md's historical note, VALIDATION.md and the launcher's comment match the code. test_gateway_contract.py covers /whoami against the real routes."
+depends = ["G9.7", "G9.9"]
+paths = ["integrations/pi"]
+
+  [[goal.check]]
+  id = "node"
+  desc = "the extension's own checks and tests pass, including new scenarios: armed only when /whoami allows it, not armed on may_answer false or 404, disarmed by a refused send, and the hands-free prompt and tool wording reach the model in auto mode"
+  run = "cd integrations/pi && npm run check && npm test"
+
+  [[goal.check]]
+  id = "contract"
+  desc = "the gateway contract test passes against the real hollerback routes, /whoami included"
+  run = "uv run pytest -q integrations/pi/test_gateway_contract.py"
+
+  [[goal.check]]
+  id = "docs"
+  desc = "the extension's README says it arms only when hollerback makes it the answerer, and the launcher no longer says it starts disarmed until a command"
+  run = "grep -q 'hollerback enable pi' integrations/pi/README.md && grep -q 'whoami' integrations/pi/README.md && ! grep -q 'disarmed until /hollerback auto' integrations/pi/run-pi.sh"
+
+[[goal]]
+id = "G9.GATE"
+milestone = "M9"
+title = "M9 exit gate"
+outcome = "All M9 goals closed, the regression sweep and the unfiltered suite pass on the owner's machine, the docs and CHANGELOG describe what the code does, and the live checks pass on the owner's gateway."
+depends = ["G9.1", "G9.2", "G9.3", "G9.4", "G9.5", "G9.6", "G9.7", "G9.8", "G9.9", "G9.10"]
+paths = ["src/hollerback", "tests", "integrations/pi", "README.md", "CHANGELOG.md", "CLAUDE.md"]
+
+  [[goal.check]]
+  id = "closed"
+  desc = "every other M9 goal is closed and its receipts verify"
+  run = "python3 scripts/gate.py verify --milestone M9 --exclude G9.GATE"
+
+  [[goal.check]]
+  id = "tests"
+  desc = "the whole suite passes, real-sandbox tests included (the owner's machine)"
+  run = "uv run pytest -q"
+
+  [[goal.check]]
+  id = "live-disable"
+  kind = "manual"
+  desc = "on the owner's gateway: hollerback disable <a key in use> makes that client's next call fail as unauthorized without a restart, and hollerback enable restores it"
+
+  [[goal.check]]
+  id = "live-answerer"
+  kind = "manual"
+  desc = "on the owner's gateway with the agent backend on: hollerback enable pi, answering yes; a DM from the owner is answered once, by Pi, and the backend stays silent; status shows pi as the owner DM's answerer; hollerback disable pi and the backend answers again"
+
+  [[goal.check]]
+  id = "live-refused"
+  kind = "manual"
+  desc = "on the owner's gateway with pi answering the owner's DM: a send to the owner from another MCP client is refused naming pi, and that client still sends to a contact or group it may answer"
+
+  [[goal.check]]
+  id = "live-pi"
+  kind = "manual"
+  desc = "a Pi session whose key is not the owner DM's answerer does not arm and says why; made the answerer, it arms and replies hands-free"
+
 # ============================================================== backlog
 # Not scheduled. Promote into a milestone when rolling the plan.
 
@@ -2352,7 +2728,10 @@ title = "Persist the inbound message buffer across restarts"
 title = "Audit log of every agent send and every approval decision"
 
 [[backlog]]
-title = "Per-agent scoping: which MCP agent keys may message which contacts"
+title = "Switch a conversation's answerer from Signal: a command in the owner's DM that hands it to another agent (left out of M9 by the owner, 2026-12-30; decisions/integrations.md)"
+
+[[backlog]]
+title = "An answerer slot tied to a live connection, with a fallback when the holder disconnects (answering is plain configuration in M9; decisions/integrations.md)"
 
 [[backlog]]
 title = "Report Signal safety-number changes for paired contacts and require re-approval"
