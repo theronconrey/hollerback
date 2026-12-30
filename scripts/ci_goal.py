@@ -8,7 +8,9 @@ A branch is named after its goal: m<milestone>/g<goal>, optionally followed
 by "-<anything>" (m8/g8.16-fds is G8.16, m9/g9.gate is G9.GATE). Prints the
 goal id and exits 0 only when that goal is in docs/roadmap/plan.toml and
 belongs to the branch's milestone. Everything else is refused: a message on
-stderr, nothing on stdout, exit 2.
+stderr, nothing on stdout, exit 2. The message never holds any part of the
+branch or goal it was given, and anything longer than 100 characters is
+refused unread.
 
 Stdlib only, like gate.py, so it runs before `uv sync`.
 """
@@ -22,6 +24,7 @@ import tomllib
 from pathlib import Path
 
 PLAN = Path("docs/roadmap/plan.toml")
+MAX_INPUT = 100  # characters of a branch name or goal id; longer is refused
 
 # m9/g9.4, m8/g8.16-fds, m9/g9.gate: lower case only, as branches are named.
 _BRANCH = re.compile(
@@ -32,7 +35,7 @@ _GOAL = re.compile(r"G[0-9]+\.(?:[0-9]+|[A-Z]+)")
 
 
 class Refused(Exception):
-    pass
+    """Why nothing is printed. Its text goes to CI logs: never put the input in it."""
 
 
 def load_goals(root: Path) -> dict[str, str]:
@@ -52,15 +55,19 @@ def load_goals(root: Path) -> dict[str, str]:
 
 def goal_from_id(goal: str, goals: dict[str, str]) -> str:
     """A goal id given by hand (manual dispatch): it must be a goal in the plan."""
+    if len(goal) > MAX_INPUT:
+        raise Refused(f"goal id is longer than {MAX_INPUT} characters")
     if not _GOAL.fullmatch(goal):
         raise Refused("not a goal id (expected one like G9.4 or G9.GATE)")
     if goal not in goals:
-        raise Refused(f"{goal} is not a goal in {PLAN}")
+        raise Refused(f"that goal is not in {PLAN}")
     return goal
 
 
 def goal_from_branch(branch: str, goals: dict[str, str]) -> str:
     """The goal a branch is named after: it must be in the plan, in the branch's milestone."""
+    if len(branch) > MAX_INPUT:
+        raise Refused(f"branch name is longer than {MAX_INPUT} characters")
     match = _BRANCH.fullmatch(branch)
     if not match:
         raise Refused("branch is not named after a goal (expected one like m9/g9.4)")
@@ -68,7 +75,7 @@ def goal_from_branch(branch: str, goals: dict[str, str]) -> str:
     milestone = "M" + match["milestone"]
     if goals[goal] != milestone:
         raise Refused(
-            f"{goal} belongs to {goals[goal]}, not to the branch's {milestone}"
+            "the branch's goal belongs to another milestone than the branch's"
         )
     return goal
 
@@ -94,7 +101,8 @@ def main(argv: list[str] | None = None) -> int:
         else:
             goal = goal_from_id(args.goal, goals)
     except Refused as exc:
-        # The refused value is not echoed: it is untrusted and ends up in CI logs.
+        # No Refused message holds any part of the input: it is untrusted and
+        # ends up in CI logs.
         print(f"ci_goal: refused: {exc}", file=sys.stderr)
         return 2
     print(goal)

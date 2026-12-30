@@ -102,7 +102,9 @@ goal id.
   `GATE_ACTOR=ci python3 scripts/gate.py check <goal>` on a clean tree. The
   job fails when a check fails. Node 22 is copied under `/usr/local` and put
   first on `PATH`, because the suite reads the host's `node` and expects it
-  under `/usr`, as in `ci.yml`'s test job.
+  under `/usr`, as in `ci.yml`'s test job. A second push to the same branch,
+  or a dispatch on it, while a run is in progress cancels that run; a
+  cancelled run prints and uploads nothing.
 - **What comes back.** Whether the checks passed or not, the run prints the
   goal's receipts file between the lines `-----BEGIN RECEIPTS <goal>-----`
   and `-----END RECEIPTS <goal>-----` and uploads it as the artifact
@@ -114,15 +116,19 @@ goal id.
   artifact (`gh run download <run-id> -n receipts-G9.4`) and append its
   lines, unchanged, to `docs/roadmap/receipts/<goal>.jsonl` on the goal's
   branch. Unchanged means byte for byte: no reformatting, no reordering, no
-  edits to earlier lines. Commit it on that branch
-  (`git commit -m "G9.4: receipts"`) and push. The receipt's `sha` is the
-  commit the run checked out, so it is an ancestor of the branch, and
-  `gate.py status` counts it like one recorded locally. The push of the
-  receipts commit starts another run; its receipt is not needed.
+  edits to earlier lines. Before relying on it, compare the line you are
+  committing with the run's output (the same bytes), and confirm that the
+  receipt's `sha` is the commit that was pushed and that its `dirty` is
+  `false` (not recorded on a dirty tree). Commit it on that branch
+  (`git commit -m "G9.4: receipts"`, with no `Implemented-by:` trailer: it
+  only adds receipts) and push. The receipt's `sha` is the commit the run
+  checked out, so it is an ancestor of the branch, and `gate.py status`
+  counts it like one recorded locally. The push of the receipts commit
+  starts another run; its receipt is not needed.
 - **Who implemented.** Every check receipt from CI is recorded by `ci`, so
   the gate's rule that a reviewer may not be someone who ran the goal's
   checks no longer tells the implementer from the reviewer. Instead, the
-  implementing agent is named in a trailer on each of the goal's commits:
+  implementing agent is named in a trailer on the goal's commits:
 
   ```
   G9.4: map the branch to its goal
@@ -130,12 +136,23 @@ goal id.
   Implemented-by: claude-impl-g9.4
   ```
 
-  `gate.py` does not read the trailer. Whoever closes the goal does: they
-  list the names with
-  `git log --format='%(trailers:key=Implemented-by,valueonly)' <base>..HEAD`
-  and refuse a review recorded by one of them (compared as the gate compares
-  names: ignoring case and extra whitespace), before running
-  `gate.py close`.
+  Every commit that changes anything other than files under
+  `docs/roadmap/receipts/` carries the trailer. Commits that only add
+  receipts (made by whoever takes the receipt from a run, attests or closes)
+  do not.
+
+  `gate.py` does not read the trailer. Whoever closes the goal does, before
+  running `gate.py close`. They list the goal's commits that touch anything
+  outside `docs/roadmap/receipts/`, each with its trailer:
+
+  ```
+  git log --format='%h %(trailers:key=Implemented-by,valueonly,separator=%x2C)' \
+      <base>..HEAD -- . ':(exclude)docs/roadmap/receipts'
+  ```
+
+  They refuse to close if any of those commits has no name after its hash,
+  or if a review was recorded under one of the names (compared as the gate
+  compares names: ignoring case and extra whitespace).
 
 ## Findings format
 

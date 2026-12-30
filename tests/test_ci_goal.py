@@ -106,6 +106,58 @@ def test_ci_goal_refusal_does_not_echo_the_branch(root: Path) -> None:
     assert proc.stdout == ""
 
 
+@pytest.mark.parametrize(
+    ("args", "secrets"),
+    [
+        # goal-shaped, not in the plan
+        (["--goal=G9.7731"], ["7731"]),
+        (["--goal=G7731.GATE"], ["7731"]),
+        (["--goal=G9.QQZZ"], ["QQZZ"]),
+        (["--branch=m9/g9.7731"], ["7731"]),
+        (["--branch=m9/g9.qqzz-xxyy"], ["qqzz", "QQZZ", "xxyy"]),
+        # in the plan, but another milestone's than the branch's
+        (["--branch=m8/g9.4-xxyy"], ["9.4", "M8", "m8", "M9", "xxyy"]),
+        (["--branch=m7731/g9.4"], ["7731", "9.4", "M9"]),
+        (["--branch=m9/g8.16"], ["8.16", "M8", "M9", "m9"]),
+        # not shaped like either
+        (["--goal=qqzz"], ["qqzz"]),
+        (["--branch=qqzz/g9.4"], ["qqzz"]),
+    ],
+)
+def test_ci_goal_refusals_hold_no_part_of_the_input(
+    root: Path, args: list[str], secrets: list[str]
+) -> None:
+    proc = run(root, *args)
+    assert proc.returncode != 0
+    assert proc.stdout == ""
+    assert "refused" in proc.stderr
+    for secret in secrets:
+        assert secret not in proc.stderr
+
+
+def test_ci_goal_refuses_input_longer_than_100_characters(root: Path) -> None:
+    prefix = "m9/g9.4-"
+    fits = prefix + "a" * (100 - len(prefix))
+    assert len(fits) == 100
+    proc = run(root, "--branch", fits)
+    assert proc.returncode == 0, proc.stderr
+    assert proc.stdout == "G9.4\n"
+
+    for args in (
+        ["--branch", fits + "a"],
+        ["--branch", prefix + "a" * 100_000],
+        ["--goal=G" + "9" * 100 + ".4"],
+        ["--goal=G9." + "4" * 100_000],
+    ):
+        proc = run(root, *args)
+        assert proc.returncode != 0
+        assert proc.stdout == ""
+        assert "refused" in proc.stderr
+        assert "aaaa" not in proc.stderr
+        assert "9999" not in proc.stderr
+        assert "4444" not in proc.stderr
+
+
 @pytest.mark.parametrize("goal", ["G9.4", "G8.16", "G9.GATE"])
 def test_ci_goal_goal_id_in_the_plan_is_accepted(root: Path, goal: str) -> None:
     proc = run(root, "--goal", goal)

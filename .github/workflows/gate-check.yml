@@ -55,14 +55,24 @@ jobs:
       # suite reads the host's `node` from PATH (the sandbox plan binds a node
       # outside /usr on its own), and ci.yml's test job, which has no
       # setup-node, sees the runner's own under /usr. So the checks get the
-      # same Node 22 from a copy under /usr/local, first on PATH.
+      # same Node 22 from a copy under /usr/local, first on PATH. A Node that
+      # is already under /usr is left where it is: copying its directory
+      # would copy /usr itself.
       - name: Put Node 22 under /usr
         run: |
-          node_home="$(dirname "$(dirname "$(readlink -f "$(command -v node)")")")"
-          sudo mkdir -p "$NODE_UNDER_USR"
-          sudo cp -a "$node_home/." "$NODE_UNDER_USR/"
-          sudo chown -R "$(id -u):$(id -g)" "$NODE_UNDER_USR"
-          echo "$NODE_UNDER_USR/bin" >> "$GITHUB_PATH"
+          node_path="$(readlink -f "$(command -v node)")"
+          case "$node_path" in
+            /usr/*)
+              echo "node is already under /usr: $node_path"
+              ;;
+            *)
+              node_home="$(dirname "$(dirname "$node_path")")"
+              sudo mkdir -p "$NODE_UNDER_USR"
+              sudo cp -a "$node_home/." "$NODE_UNDER_USR/"
+              sudo chown -R "$(id -u):$(id -g)" "$NODE_UNDER_USR"
+              echo "$NODE_UNDER_USR/bin" >> "$GITHUB_PATH"
+              ;;
+          esac
       - uses: astral-sh/setup-uv@7de2e473a0ea5c3b2a3b86fc1e446248e4d499fb # v6
         with:
           enable-cache: true
@@ -99,8 +109,8 @@ jobs:
           case "$node_path" in /usr/*) ;; *) echo "node is not under /usr"; exit 1 ;; esac
           case "$npm_path" in /usr/*) ;; *) echo "npm is not under /usr"; exit 1 ;; esac
           case "$(node --version)" in v22.*) ;; *) echo "node is not Node 22"; exit 1 ;; esac
-          case "$PI_SDK_ROOT" in "$NODE_UNDER_USR"/*) ;; *) echo "the Pi SDK is not installed for this Node"; exit 1 ;; esac
-          test -d "$PI_SDK_ROOT"
+          case "$PI_SDK_ROOT" in /usr/*) ;; *) echo "the Pi SDK is not under /usr"; exit 1 ;; esac
+          test -d "$PI_SDK_ROOT" || { echo "the Pi SDK directory does not exist"; exit 1; }
 
       # Exits non-zero when a check fails or the tree is not clean, which
       # fails the job; the two steps after it still run.
