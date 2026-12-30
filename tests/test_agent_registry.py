@@ -237,7 +237,11 @@ def test_agent_registry_fails_closed_key_also_in_a_disabled_entry(tmp_path):
         registry = AgentRegistry(write(path, agents), [AgentEntry("a", KEY_A)])
         assert registry.verify(KEY_A) is None, agents
         assert registry.verify(KEY_B) == "b"
-    assert AgentRegistry(write(path, [A, twin, B]), []).verify(KEY_A) == "a"  # both on: the first
+    # both on: it names no one agent, so it is refused too (G9.3), in either order
+    for agents in ([A, twin, B], [twin, A, B]):
+        registry = AgentRegistry(write(path, agents), [])
+        assert registry.verify(KEY_A) is None and registry.entry(KEY_A) is None, agents
+        assert registry.verify(KEY_B) == "b"
 
 
 def test_agent_registry_fails_closed_reload_is_atomic(tmp_path, monkeypatch):

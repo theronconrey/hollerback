@@ -58,10 +58,11 @@ def test_conversation_classes():
         assert conversation_classes(owner, account=OTHER) == {"contacts"}
         # a number not yet seen holding an account may be either: both
         assert conversation_classes(owner) == {"owner", "contacts"}
-        assert conversation_classes(owner, account=None) == {"owner", "contacts"}
+        for unknown in (None, "", " ", "\t\n"):
+            assert conversation_classes(owner, account=unknown) == {"owner", "contacts"}
         assert conversation_classes(owner, group_id=GID) == {"groups", "group:" + GID}
     for unset in (None, ""):  # without access.owner every DM is contacts
-        for account in (OWNER, OWNER.upper(), OTHER, None):
+        for account in (OWNER, OWNER.upper(), OTHER, None, "", " "):
             assert conversation_classes(unset, account=account) == {"contacts"}
         assert conversation_classes(unset, group_id=GID) == {"groups", "group:" + GID}
     # a group is never a DM, whoever is named with it; ids keep their case
@@ -134,6 +135,39 @@ async def test_agent_identity_is_the_registrys_entry_now(tmp_path):
     Rig(tmp_path, [{**A, "enabled": False}, B])
     assert registry.entry(KEY_A) is None and registry.verify(KEY_A) is None
     assert registry.entry(KEY_B).name == registry.verify(KEY_B) == "b"
+
+
+@pytest.mark.parametrize("scheme", ["bearer", "BEARER", "bEaReR"])
+async def test_agent_identity_auth_scheme_in_any_case(tmp_path, scheme):
+    # the routes' only parser of the header: the scheme's case doesn't matter
+    async with with_owner(tmp_path) as rig:
+        seen = spy(rig.gw._agent_registry)
+        for key, name in ((KEY_A, "a"), (KEY_B, "b")):
+            h = {"Authorization": f"{scheme} {key}"}
+            del seen[:]
+            r = await rig.http.post("/send", json={"phone_number": NUMBER, "message": "hi"}, headers=h)
+            assert r.json() == {"success": True, "error": None} and [e.name for e in seen] == [name]
+            del seen[:]
+            r = await rig.http.post("/typing", json={"id": "x-1", "phone_number": NUMBER}, headers=h)
+            assert r.status_code == 200 and [e.name for e in seen] == [name]
+            del seen[:]
+            async with rig.http.stream("GET", "/events", headers=h) as r:
+                assert r.status_code == 200 and [e.name for e in seen] == [name]
+        assert rig.gw._signal.send.await_count == 2
+    with as_agent(f"{scheme} {KEY_B}"):  # and for a tool
+        await server()[0].call_tool("get_signal_identity", {})
+
+
+async def test_agent_identity_key_in_two_entries_is_nobody(tmp_path):
+    # one key, two enabled entries: no single agent, so no call is made as either
+    twin = {"name": "twin", "key": KEY_A}
+    path = Rig(tmp_path, [A, twin, B]).path
+    mcp, signal, _ = server(registry=AgentRegistry(path, []))
+    with as_agent("Bearer " + KEY_A), pytest.raises(ToolError, match="unauthorized"):
+        await mcp.call_tool("send_signal_message", {"phone_number": NUMBER, "message": "hi"})
+    signal.send.assert_not_awaited()
+    await call_tool(mcp, "send_signal_message", {"phone_number": NUMBER, "message": "hi"}, key=KEY_B)
+    signal.send.assert_awaited_once()
 
 
 def server(signal=None, registry=None, owner=OWNER.upper()):

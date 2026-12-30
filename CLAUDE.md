@@ -108,7 +108,10 @@ conversation is classed: a group is `groups` and `group:<id>`; a DM is
 the account is unknown (a listed number that hasn't sent a DM) and an owner
 is set. Nothing is enforced with either yet: `_deliver`'s three log lines
 (sent, not confirmed, failed) end with `(agent <name>; <classes>)`, classes
-sorted, a group's id in full. `build_mcp_server` takes `owner`.
+sorted, a group's id in full. `build_mcp_server` takes `owner`. A blank
+account counts as unknown. A key written in more than one entry, enabled or
+not, verifies for nobody (`_find` behind `verify` and `entry`; still not
+refused at load).
 
 ## MCP usage (HTTP/SSE transport)
 
