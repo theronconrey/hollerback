@@ -14,7 +14,7 @@ A small daemon on your Linux box that gives your agents a dedicated Signal numbe
 
 Built on [signal-cli](https://github.com/AsamK/signal-cli). MCP clients connect over streamable HTTP with per-agent Bearer keys; agent backends over ACP. Without an agent backend, hollerback never replies on an agent's behalf.
 
-> **Status:** Prototype. Core loop implemented, in daily use on Fedora. `main` is 0.5.9: every conversation except your own DM runs in a bubblewrap sandbox, with no connectors and a directory per conversation. See [What doesn't work yet](#what-doesnt-work-yet).
+> **Status:** Prototype. Core loop implemented, in daily use on Fedora. The latest release is 0.5.9: every conversation except your own DM runs in a bubblewrap sandbox, with no connectors and a directory per conversation. `main` also carries two changes that are not released and not yet reviewed: [your own mode for your turns in a group](#agent-backends) and [trust profiles](#trust-profiles). See [What doesn't work yet](#what-doesnt-work-yet).
 
 ---
 
@@ -215,36 +215,7 @@ Send a message to your bot from Signal to test: under the default `pairing` poli
 
 ---
 
-## Trust profiles (non-owner conversations)
-
-Non-owner sessions never see your claude.ai connectors or `~/.claude` MCP servers (that was G8.3). With profiles you can give a conversation its own, audience-scoped tools from a hollerback-owned catalog:
-
-```yaml
-agent:
-  mcp_catalog:            # each server with its own per-audience credential
-    calendar:
-      command: ["family-calendar-mcp"]
-      env: { CAL_TOKEN: "…" }   # a token that only sees the family calendar
-  profiles:
-    family:
-      servers: [calendar]
-      surfaces: [dm, group]      # which surfaces this profile covers
-      tools:                     # allow / ask / deny per tool glob; deny wins
-        "calendar_read*": allow  # reads run without asking
-        "calendar_write*": ask   # writes ask you on Signal
-        "calendar_delete*": deny # deletes are stripped; unannotated tools count as deny
-  profile_bindings:        # conversation key -> profile
-    "group:…": family
-    "<contact ACI>": family
-```
-
-Rules: the effective scope is the overlap of the conversation's profile and the sender's surface (`dm`, `group`, `guest`) — a guest in a permissive group never gets more than the guest surface. A binding whose surface isn't covered, or that can't be resolved, gets no tools (fail closed). Sessions without a binding keep an empty MCP server list.
-
-In the owner's DM, `explain` lists the profile bindings and `explain <conversation key>` shows one profile's servers, tool rules, surfaces and expiry — never credentials or message text. A profile may set `expires_after: <seconds>`: the binding stops resolving (fail closed) that long after its first use, e.g. per on-call rotation. In a group, when the agent asks to use a profile tool, the owner can answer `yes <code> private` to run it but keep that turn's result out of the group — the reply goes to the owner's DM instead.
-
 ## Running
-
-In a trusted group (one whose current members are only you and paired contacts — no guests, no strangers), your own turns in that group run in `agent.owner_permission_mode` for that turn only, then the session switches back to `agent.permission_mode`. Anywhere else in the group keeps the prompting mode. Membership is re-checked from Signal for every turn and fails closed: if it can't be confirmed that everyone present is trusted, your group turns get the prompting mode too.
 
 ```bash
 hollerback status             # is it active?
@@ -266,10 +237,23 @@ The file rotates at 5 MB (three old copies are kept), is readable only by you, a
 
 ## Upgrading from 0.4.0
 
-0.5.0 to 0.5.5 were never published, so if you are on 0.4.0 (the last release before 0.5.6) apply every section below, from "0.4.0 to 0.5.0" up to "0.5.7 to 0.5.8". Two changes need action before the gateway will start or behave as before:
+0.5.0 to 0.5.5 were never published, so if you are on 0.4.0 (the last release before 0.5.6) apply every section below, from "0.4.0 to 0.5.0" up to "0.5.8 to 0.5.9". Two changes need action before the gateway will start or behave as before:
 
 - If `agent.permission_mode` is `auto`, `acceptEdits`, `bypassPermissions`, `dontAsk`, `smart_approve` or `agent`, config loading now refuses it: those modes would apply to contacts, groups and guests. Move it to `agent.owner_permission_mode` (your own DM only), or set `agent.unprompted_others: true` if you really want everyone to run tools without asking.
 - "Your own DM" means the conversation with `access.owner`. Without `access.owner` set, every DM, yours included, is treated as someone else's: it gets its own directory under `agent.shared_cwd`, the restricted tools and the contact note, `owner_permission_mode` does nothing (a warning is logged), and your old session is not resumed. Set `access.owner` to your Signal ACI first.
+
+---
+
+## Upgrading from 0.5.9 to `main` (not released)
+
+These changes are on `main` after 0.5.9 and in no release yet. Their goals (G8.5, G8.8, G8.17) have check receipts but no independent review, so read them as unfinished.
+
+| What changed | What to do |
+|--------------|------------|
+| In a group whose current members, apart from you and the gateway, are all trusted on their own, your own turns now run in `agent.owner_permission_mode` for that turn; the session goes back to `agent.permission_mode` afterwards. Before, a group's session asked before every tool whoever was talking. Under `dm_policy: open` everyone counts as trusted, so this covers every group you're heard in. See "Your turns in a group" under [Agent backends](#agent-backends). | Nothing if `owner_permission_mode` is unset. If it is a mode that doesn't ask (`auto`, say), your tools in those groups now run unasked, with the other members' messages in the session's context. There is no setting that keeps it to your DM. |
+| With an agent backend, the permission prompt for a group conversation now offers `yes <code> private`: the tool runs and that turn's reply comes to your DM instead of going to the group. | Nothing. |
+| A message in your own DM whose first word is `explain` (any case) is answered by hollerback with the trust profile bindings and never reaches the agent, like `status`. | Start a message meant for the agent with another word. |
+| New settings `agent.mcp_catalog`, `agent.profiles` and `agent.profile_bindings`. | Nothing. See [Trust profiles](#trust-profiles) for what they do today. |
 
 ---
 
@@ -716,6 +700,8 @@ Queued messages: your DM 1.
 Open permission requests: kqzpw (edit, group "Family", 30s).
 ```
 
+**Explain.** (On `main`, after 0.5.9.) A message in your own DM whose first word is `explain` (any case) is answered by hollerback itself too. Alone, it lists `agent.profile_bindings`: each conversation key and its profile's name. `explain <conversation key>` shows that binding's [trust profile](#trust-profiles): its servers by name, surfaces, tool rules and `expires_after`, never a server's command or `env`. Write the key as it is in the config. Like `status` it is not buffered and never given to the agent, so anything you send the agent that starts with "explain" ("explain this error") is answered by hollerback instead: word it differently.
+
 **Your DM and everyone else's.** Your own DM with the gateway (the conversation with `access.owner`) and every other conversation (contacts' DMs, groups, guests' turns) get separate permission modes and working directories:
 
 | Setting | Applies to | Default |
@@ -727,13 +713,25 @@ Open permission requests: kqzpw (edit, group "Family", 30s).
 
 `owner_permission_mode` may be any of the agent's modes, e.g. `auto`, so your own requests run without prompts. `permission_mode` must ask before every tool use: `auto`, `acceptEdits`, `bypassPermissions`, `dontAsk`, goose's `smart_approve` (its own classifier runs tools it judges read-only, such as reading any file, without asking) and `agent` are refused at config load, with an error naming the setting, unless you also set `agent.unprompted_others: true`, which is logged as a warning at start. Without `access.owner`, every conversation counts as everyone else (and `owner_permission_mode` is unused, with a warning).
 
+**Your turns in a group.** (On `main`, after 0.5.9.) A group's session runs in `agent.permission_mode` whoever is talking, with one exception: when the message is yours (`access.owner`) and every current member of the group other than you and the gateway is trusted on their own, that one turn runs in `agent.owner_permission_mode`, and the session is put back in `agent.permission_mode` when the turn ends, also when it fails. Everyone else's turns there keep asking. With `owner_permission_mode` unset nothing changes.
+
+"Trusted on their own" is what `access.dm_policy` says about the member's Signal account, without a phone number:
+
+| `dm_policy` | Who counts | So |
+|-------------|-----------|----|
+| `pairing` | accounts with a pairing approval | a member who is only in `access.allowed_users`, a guest or a stranger keeps the group asking |
+| `allowlist` | nobody (`allowed_users` names numbers, members are checked by account) | your group turns always ask |
+| `open` | everyone | it applies in every group you're heard in, strangers and guests included |
+
+Membership is read from Signal for each turn (through the same 15-second cache guests use). If it can't be read, the group has no known members or `access.owner` is unset, your turn asks. Other members' messages are in the group session's context, so someone there can write text that steers a turn of yours that runs unasked; the reasoning is in [`decisions/owner_group_mode.md`](docs/roadmap/decisions/owner_group_mode.md). It has been tested with a stand-in acp-stdio agent only.
+
 **A directory per conversation.** Every conversation but your own DM runs in its own directory under `shared_cwd`: `conv-` followed by 32 hex digits of a SHA-256 hash of the gateway's account and the conversation (a contact's ACI or a group's id), so the name is stable across restarts and reveals neither. claude-agent-acp in its default mode reads and searches inside its working directory without asking, so anyone who can talk to the agent in a conversation can have it read what is in that conversation's directory (in a group, everyone in it): keep nothing private there. Reading another conversation's directory or `shared_cwd` itself is outside the working directory, so it asks you, but only while two things hold. First, the session runs in a mode that asks: hollerback puts every conversation but your own DM in one (refusing at config load any `agent.permission_mode` that doesn't ask, unless `agent.unprompted_others: true`, which removes this protection), won't use a session it can't put in that mode, and puts it back if the agent switches. Second, no Claude settings the session loads widen what it may read. Since 0.5.9 those sessions load no settings files and no `CLAUDE.md` at all (`settingSources: []`: not your `~/.claude/settings.json` or `~/.claude/CLAUDE.md`, not a `.claude/` or `CLAUDE.md` in `shared_cwd`, a conversation directory or any directory above them), only hollerback's flag settings, so this holds by construction; the rest of this paragraph describes 0.5.8: any `Bash` allow rule, an allow rule for `Read`, `Edit`, `Write`, `Glob` or `Grep` (or the bare tool name), or a `permissions.additionalDirectories` entry, in your `~/.claude/settings.json` (or in a `.claude/settings.json` / `settings.local.json` in `shared_cwd` or a conversation directory) that covers `shared_cwd` or a directory above it, such as `Read(~/**)`, lets every such conversation read the others' directories without asking. At start hollerback reads those files (best effort; a file it can't parse is skipped) and logs a warning naming the file and the rule for each such entry (every `Bash` allow rule included); remove the rule, or narrow a file rule to paths outside `shared_cwd`. hollerback creates each directory 0700; an existing one must be a real directory (not a symlink), yours, with nothing for group or others, or that conversation's session is refused (its turn fails with an error; the directory is never chmodded). It is checked, with `shared_cwd`, before each new or resumed session. Files that were directly in `shared_cwd` before 0.5.8 stay there, outside every conversation's directory. Sessions outside your DM are also denied reading, editing and writing any dot path in their directory (`.claude/`, `.mcp.json`, `.env`, `.git/`, ...): hollerback sends `permissions.deny` rules (`Read(//<dir>/**/.*)`, `Read(//<dir>/**/.*/**)` and the same for `Edit`, which covers `Write` and `NotebookEdit`; `Read` covers `Grep` and `Glob`) in the session's flag settings, where deny wins over any allow in your settings files. A Bash command is not covered by these rules; it asks you, but only while no settings file those sessions load has a `Bash` allow rule (a bare `Bash`, `Bash(*)`, or a prefix such as `Bash(cat:*)` can read anything, other conversations' directories and dot paths included, without asking), so hollerback's start-up warning below names every `Bash` allow rule it finds. `shared_cwd` must be an absolute path (or start with `~`), and must not be `agent.cwd` (your home when `agent.cwd` is unset) or a directory containing it, such as `~`; config loading refuses both. A directory inside `agent.cwd` is allowed, like the default under your home. hollerback creates it 0700 if it is missing. If it exists, it must be a real directory (not a symlink), owned by you, with no permissions for group or others, and neither `agent.cwd` nor a directory containing it once symlinks are followed; otherwise the gateway refuses to start with an error naming `agent.shared_cwd`. It never changes an existing directory's mode: run `chmod 700` on it yourself. The check runs again before each new or resumed session there, and a failure fails that turn.
 
 Each session is put in its conversation's mode when it is created or resumed, and put back if the agent switches it. Your DM's sessions and everyone else's are stored under separate keys, so the two never share one.
 
 **Tools outside your DM.** With claude-agent-acp, every conversation except your own DM gets only these built-in tools: `Read`, `Glob`, `Grep`, `Write`, `Edit`, `NotebookEdit`, `Bash`, `WebFetch`, `WebSearch` and the todo list, `TaskCreate`, `TaskGet`, `TaskList` and `TaskUpdate`, which only edit that session's own task list (the others still ask you as above). Tools that start, resume or message other agents or schedule work are not there: `Agent`/`Task` (subagents and background agents), `SendMessage`, `TaskOutput`, `TaskStop`, `Monitor`, `Workflow`, `CronCreate`, `CronDelete`, `CronList`, `ScheduleWakeup`, `RemoteTrigger`, `EnterWorktree` and `ExitWorktree`, and Bash's `run_in_background` and the cron scheduler are switched off (`CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1`, `CLAUDE_CODE_DISABLE_CRON=1`). Those two are set both in the agent's environment and in the session's flag settings, the tier Claude Code ranks above `~/.claude/settings.json` and the project and local settings in `shared_cwd/.claude/`, so none of those files can turn them back on; only managed (policy) settings rank higher. (Since 0.5.8, sessions outside your DM are also denied reading or writing any dot path, `.claude/` included, in their own directory.) hollerback sends all this as session options (`_meta.claudeCode.options` `tools`, `disallowedTools`, `env` and `settings.env`; if you pass `CLAUDE_MODEL_CONFIG` through `agent.inherit_env`, its `modelOverrides` and `availableModels` go into the same `settings`, as claude-agent-acp would otherwise put them there itself) in session/new, session/resume and session/load, and claude-agent-acp rebuilds a resumed session with it, so a stored session comes back restricted too. Your own DM gets no such options: every tool the agent has. A Bash command can still start a process that outlives it (`nohup ... &`), which asks you like any command.
 
-**No MCP servers or connectors outside your DM.** Those sessions also get no MCP servers and none of your claude.ai connectors: `strictMcpConfig: true` with an empty `mcpServers` (so the servers in `~/.claude.json`, a project `.mcp.json` in `shared_cwd`, plugins and agent definitions aren't loaded; the ACP `mcpServers` list hollerback sends is empty too), `ENABLE_CLAUDEAI_MCP_SERVERS=0` in the environment and in the flag settings' `env` (the connectors aren't fetched), `disableClaudeAiConnectors: true` in the flag settings (true in any settings source wins), and `mcp__*` in `disallowedTools`, which removes every MCP tool should one still appear. hollerback's own settings keys are applied after the `CLAUDE_MODEL_CONFIG` fragment, so it can't change them. Your own DM gets none of this and keeps every server and connector. This does not hide your credentials from a shell command you approve in such a session: it runs as you and can read `~/.claude`.
+**No MCP servers or connectors outside your DM.** Those sessions also get no MCP servers and none of your claude.ai connectors: `strictMcpConfig: true` with an empty `mcpServers` (so the servers in `~/.claude.json`, a project `.mcp.json` in `shared_cwd`, plugins and agent definitions aren't loaded; the ACP `mcpServers` list hollerback sends is empty too), `ENABLE_CLAUDEAI_MCP_SERVERS=0` in the environment and in the flag settings' `env` (the connectors aren't fetched), `disableClaudeAiConnectors: true` in the flag settings (true in any settings source wins), and `mcp__*` in `disallowedTools`, which removes every MCP tool should one still appear. hollerback's own settings keys are applied after the `CLAUDE_MODEL_CONFIG` fragment, so it can't change them. Your own DM gets none of this and keeps every server and connector. On `main`, a [trust profile](#trust-profiles) bound to a conversation is meant to give it chosen servers back; it is unfinished. This does not hide your credentials from a shell command you approve in such a session: it runs as you and can read `~/.claude`.
 
 A contact's DM reaches the agent after a line naming the sender (`[Signal message from a contact (<first 8 of their ACI>), not the gateway owner.]`), like group messages, so it never starts with `/` and can't run a slash command such as `/list-agents`; your own DM is sent as you wrote it. goose serve ignores these options and has none of these Claude Code tools: nothing is sent to it, but its shared sessions stored by an earlier version are dropped once after each upgrade that changes the versioned key (0.5.6, 0.5.7, 0.5.8) and new ones then resume as before. goose serve does get the per-conversation directories (0.5.8), but not the dot-path deny rules or the settings warning.
 
@@ -746,6 +744,8 @@ Reply yes to allow or no to deny (request abcde).
 ```
 
 The easiest answer is to reply to the prompt: use Signal's reply on that message and send `yes` or `no`. That answers exactly that request, even when several are open. `yes <code>` / `no <code>` also work. A plain `yes` or `no` that isn't a reply counts only when nothing could make it mean something else: it is the only open request, its prompt went out at least 2 seconds earlier, no other request ended unanswered in the last minute, none was answered since it went out or in the last 10 seconds (it could be a repeat), and nothing else (such as the agent's own question) was sent to you from 10 seconds before it on. Otherwise hollerback tells you why and decides nothing. A reply to a prompt that has timed out is told so, and a reply to a prompt already answered or to one of hollerback's notices decides nothing and doesn't go to the agent. With no request open, `yes` is an ordinary message to the agent, unless a request ended in the last minute, in which case you're told nothing was approved. Every decision is logged at INFO with the request's code, tool kind and conversation, never the tool's input. Only the owner's direct-message replies count, and they aren't passed to the agent as a message. An answer allows that one use, never "always". No answer within `agent.permission_timeout` (default 300 seconds), or no `access.owner` set, means no. Long input is cut at 1,200 characters and the prompt says so. If the agent repeats an identical request for the same tool call in the same turn (goose serve does), your answer is reused instead of asking again. If a session can't be put in its mode, hollerback doesn't use it and the sender gets an error reply; `owner_permission_mode: agent` (or `permission_mode: agent` with `unprompted_others: true`) accepts the agent's own mode instead.
+
+(On `main`, after 0.5.9.) For a group conversation the prompt's last line reads `Reply yes to allow and share with the group, yes <code> private to allow but keep the result private, or no to deny (request <code>).` Answering `yes <code> private` allows that tool use and sends that turn's reply to your DM, behind "Kept private (group turn): ", instead of to the group; the group is told nothing. Only the form with the code can be private: a reply to the prompt, or a plain `yes`, shares as usual, and `yes private` without the code decides nothing. It is offered for every tool request in a group, with or without a [trust profile](#trust-profiles), and the same answer works for a request from a contact's DM though the prompt doesn't offer it there. The mark is cleared when a reply is sent, so if that turn ends without one, the conversation's next reply comes to you instead.
 
 **Sandbox.** See [Sandbox](#sandbox) below: with claude-agent-acp, every conversation but your own DM runs in a bubblewrap sandbox.
 
@@ -786,6 +786,48 @@ The file must be a regular file (not a symlink) owned by you with nothing for gr
 
 **Checking it.** `hollerback doctor` reports the sandbox mode, whether `bwrap` and `pasta` are installed, whether the self-test passes and whether the sandbox's login is readable.
 
+### Trust profiles
+
+> On `main` after 0.5.9: not released, and not yet through the roadmap's review. The settings load and are validated, but most of what they are meant to do is not enforced yet. Read "What it does today" before relying on it.
+
+Conversations outside your DM get no MCP servers and none of your connectors. A trust profile is meant to give one conversation chosen tools from a catalog hollerback owns, each server with a credential made for that audience and never your own `~/.claude` setup. The design is in [`decisions/connectors.md`](docs/roadmap/decisions/connectors.md).
+
+```yaml
+agent:
+  mcp_catalog:                    # server name -> its config, handed to claude-agent-acp as written
+    calendar:
+      command: ["family-calendar-mcp"]
+      env: { CAL_TOKEN: "..." }   # a token that only sees the family calendar
+  profiles:
+    family:
+      servers: [calendar]         # names from mcp_catalog
+      surfaces: [dm, group]       # any of dm, group, guest (default: all three)
+      tools:                      # tool glob -> allow, ask or deny
+        "calendar_read*": allow
+        "calendar_write*": ask
+        "calendar_delete*": deny
+      # expires_after: 604800     # seconds, counted from the binding's first use
+  profile_bindings:               # conversation -> profile
+    "group:<group id>": family
+    "<a contact's ACI, lower case>": family
+```
+
+Config loading refuses a catalog entry that isn't a name with a mapping, a profile that lists a server missing from the catalog, a surface other than `dm`, `group` or `guest`, a tool rule other than `allow`, `ask` or `deny`, an `expires_after` that isn't a positive number, and a binding to an unknown profile. It doesn't check a server's config itself.
+
+**Which turns get the profile.** Before each turn in a conversation other than your own DM, hollerback looks up the binding by the conversation's key (a contact's ACI, or `group:<id>`; an exact match). The sender's surface is `dm` in a contact's DM, `group` for you or a contact in a group and `guest` for a guest. If the profile's `surfaces` doesn't list it, or the binding has expired, the turn gets no profile: a guest in a group bound to a profile without `guest` gets nothing. Your own DM never gets one. The config is read at start.
+
+**What it does today.** This is from reading the code; none of it has been tried against a real claude-agent-acp.
+
+- When a session is opened (new, or reopened after a restart) in a turn that got a profile, the profile's servers go into the session options' `mcpServers` and each `deny` glob is added to `disallowedTools`.
+- `allow` and `ask` are accepted and shown by `explain`, and that is all: a profile makes nothing run unasked, and every tool request still comes to you. The defaults in the decision record (reads allowed, writes ask, deletes and unannotated tools denied) are not implemented either: a tool without a rule is not denied by the profile.
+- Those sessions still have `mcp__*` in `disallowedTools` and only the built-in tools in `tools` (see "No MCP servers or connectors outside your DM"), which looks as if it removes the profile's own tools along with every other MCP tool.
+- A session that is already open keeps what it was opened with. A profile that expires, or a sender on another surface, stops the profile being attached to sessions opened later; it does not take the servers away from an open one.
+- `expires_after` is counted in memory, from the binding's first use since the gateway started. A restart starts it again.
+- With the [sandbox](#sandbox), the server's command must exist inside it (`/usr`, `/etc`, the agent's install and node are all it sees), and its `env` is handed to the agent in the sandbox every non-owner conversation shares, so treat that credential like the sandbox's API key: an approved command there may be able to read it.
+- goose serve ignores session options, so profiles do nothing with `agent.backend: acp-goose`.
+
+`explain` in your own DM shows the bindings (see "Explain" above), and `yes <code> private` keeps a group turn's reply out of the group (see "Tool use asks the owner").
+
 ### Signal conversations in Goose Desktop
 
 With `discover: true` and Goose Desktop open, hollerback uses Desktop's own `goose serve`, so the conversations it starts for Signal senders are Goose sessions like any other. Desktop lists them once **Include ACP sessions** is ticked in its session history; they carry an **ACP** badge. The agent has to be reachable when the gateway starts: if it isn't (Desktop not open, a wrong secret, an untrusted certificate, a bad `agent.command`), the whole gateway exits with that error. Under `hollerback start --detach`, systemd starts it again every 5 seconds, so it comes up once Desktop is open. After startup, a failed connection gets the sender an error reply and is tried again on the next message; if Desktop restarts, the next message finds its new server and reconnects.
@@ -817,8 +859,8 @@ With `discover: true` and Goose Desktop open, hollerback uses Desktop's own `goo
 - **Buffer is not persisted** - a gateway restart empties it.
 - **Groups need addressing** - in a group the gateway hears only messages that @mention it, reply to it or use the prefix; it can't follow the rest of the conversation.
 - **The sandbox is Linux on x86_64 only** - it needs bubblewrap and pasta, and its seccomp filter is written for x86_64; elsewhere, or with `agent.sandbox: none`, contacts', groups' and guests' agent sessions run as your Linux user (see [Sandbox](#sandbox)).
-- **No sharing of connectors or MCP tools outside your DM** - other conversations get none; per-conversation trust profiles (for example a family group that may read one calendar) are planned after the sandbox.
-- **Your turns in a group ask before every tool** - a group's session runs in the prompting mode whoever is talking; work in your own DM to avoid the prompts. Per-person modes are planned.
+- **No sharing of connectors or MCP tools outside your DM** - in every release other conversations get none. [Trust profiles](#trust-profiles) (for example a family group that may read one calendar) are on `main` but unfinished: `allow` and `ask` rules and the defaults are not enforced.
+- **Your turns in a group ask before every tool** - in every release a group's session runs in the prompting mode whoever is talking; work in your own DM to avoid the prompts. On `main` your own turns get your mode in a group where everyone else is trusted on their own (see "Your turns in a group" under [Agent backends](#agent-backends)).
 - **Text only** - no voice, video, reactions, attachments.
 - **signal-cli 0.14.2 quirks** - `editMessage` and `sendReadReceipt` missing from the HTTP daemon; hollerback sends read receipts with `sendReceipt` instead.
 
@@ -829,7 +871,7 @@ With `discover: true` and Goose Desktop open, hollerback uses Desktop's own `goo
 Planned work, and the reasoning behind it, lives in [`docs/roadmap/`](docs/roadmap/README.md). The current milestone, M8, is about the gap between your own DM and everyone else's conversations, and about telling a working agent from a hung one:
 
 - **Done:** the typing indicator while the agent works; progress notes and a `status` reply during long turns; no MCP servers or connectors outside your DM; a directory per conversation; a stricter roadmap gate tool; a bubblewrap sandbox for every conversation except your own DM, with its own Claude API key, its own network namespace with no access to your machine's local services, and no view of your home ([decision](docs/roadmap/decisions/sandbox.md)).
-- **Next:** trust profiles, so a conversation can be given specific MCP servers and tools with their own credentials (allow, ask or deny per tool; [decision](docs/roadmap/decisions/connectors.md)); your own mode for your turns in groups where everyone else is trusted.
+- **On `main`, waiting for review:** your own mode for your turns in groups where everyone else is trusted ([decision](docs/roadmap/decisions/owner_group_mode.md)); a first cut of trust profiles, so a conversation can be given specific MCP servers and tools with their own credentials ([decision](docs/roadmap/decisions/connectors.md)), whose allow and ask rules and defaults are not enforced yet.
 
 ---
 
@@ -838,18 +880,26 @@ Planned work, and the reasoning behind it, lives in [`docs/roadmap/`](docs/roadm
 ```
 src/hollerback/
 ├── agent_permissions.py # agent tool-use requests to the owner on Signal, yes/no codes
-├── agent_router.py    # one agent turn at a time per sender; replies after a trust re-check
+├── agent_router.py    # one agent turn at a time per conversation; replies after a trust re-check
 ├── approvals.py       # Signal-side yes/no approval prompt (not used by the gateway at the moment)
-├── backends/          # agent backends: acp_stdio.py (claude-agent-acp), acp_goose.py (goose serve)
+├── backends/          # agent backends
+│   ├── acp_stdio.py   #   claude-agent-acp (or another ACP agent) over stdio
+│   ├── acp_goose.py   #   goose serve over WebSocket
+│   ├── sandbox.py     #   the bubblewrap sandbox for every conversation but your own DM
+│   └── sandbox_net.py #   the sandbox's packet filter and seccomp filter (stdlib only)
 ├── channel.py         # Claude Code channel: stdio MCP, pushes messages, reply tool, permission relay
+├── channel_typing.py  # the channel's typing indicator
 ├── cli.py             # hollerback CLI entry point
 ├── config.py          # config model + YAML load/save
 ├── dedup.py           # message deduplication
 ├── gateway.py         # main loop: receive → trust check → buffer → read receipt
+├── groups.py          # trusted groups, group membership, addressing
+├── guest_requests.py  # a stranger in a group asks; the owner makes them a guest or not
+├── guests.py          # guests: people trusted only in groups the owner is in
 ├── message_buffer.py  # in-memory per-sender message buffer
 ├── mcp_server.py      # MCP HTTP server + per-agent Bearer auth, /events and /send for the channel
 ├── pairing.py         # sender pairing handshake, approvals keyed on ACI
-├── session_map.py     # SessionStore: each sender's agent session, kept across restarts
+├── session_map.py     # SessionStore: each conversation's agent session, kept across restarts
 ├── signal_client.py   # signal-cli HTTP client (send, typing, receipts, SSE)
 ├── signal_lint.py     # rejects structural Markdown in outgoing messages
 └── trust.py           # TrustPolicy: one trust check for every dm_policy
@@ -858,8 +908,14 @@ systemd/
 ├── hollerback.service     # user unit for the gateway
 └── signal-cli.service     # reference unit for signal-cli daemon
 
+integrations/
+└── pi/                    # optional Pi extension (not part of the Python package); see its README
+
+scripts/
+└── gate.py                # the roadmap gate: checks, receipts, reviews
+
 docs/
-├── roadmap/                     # plan, goals, gate process and receipts
+├── roadmap/                     # plan, goals, gate process, decisions and receipts
 ├── acp-findings.md              # goosed API contract notes (historical)
 ├── desktop-integration.md       # Desktop session visibility investigation (historical)
 ├── mcp-server-research.md       # MCP direction research and Goose internals (historical)

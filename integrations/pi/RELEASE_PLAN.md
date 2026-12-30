@@ -1,5 +1,7 @@
 # Hands-free release plan
 
+> **Historical.** A plan written during the build, before the integration was committed on 2026-12-23 (its "tonight" and "tomorrow" are days of that build), kept for the record. "Upstream" here means this repository. What was and wasn't verified is in [VALIDATION.md](VALIDATION.md), whose last line still lists two live checks as not done.
+
 ## Release definition
 
 The releasable feature is opt-in hands-free replies to the configured owner's Signal DMs in one running Pi TUI. A confirmed-only build is not a release. No changes to Hollerback's Python gateway or Claude channel, no ACP auto-responder, no groups, no workspace tools during Signal turns, and no promises beyond a running Pi session and the gateway's retained SSE buffer. OpenAI `gpt-6.2-sol` is the initially verified provider candidate; Mistral API entitlement is separate and not a release dependency.

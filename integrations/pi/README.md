@@ -22,7 +22,7 @@ In Pi, enter `/hollerback auto` to explicitly arm hands-free mode. Check `/holle
 - Only one Pi process can arm for a given local port and owner. Do not run a Claude channel or ACP responder for the same DM while this one is armed; the extension's local lock cannot coordinate those. After a forced kill, a lock may remain in `/tmp/hollerback-pi-<uid>/<port>-<owner-aci>.lock`. Remove only that empty directory with `rmdir` after checking no owning Pi process is running. Normal `/hollerback off` releases it.
 - Accepted messages appear in Pi's transcript and are sent to the configured model. Reconnection can replay only retained events. A send timeout can mean it already reached Signal: the extension never automatically retries it. The extension is not a background service; there are no replies after Pi closes or while the extension is disarmed. Groups, typing indicators, and remote tool approvals are out of scope.
 
-# Optional Pi integration for Hollerback
+## Status of this directory
 
 This directory is an **optional** integration. It is not part of Hollerback's Python
 package, is not installed by default, and is not exercised by the default test job. The
@@ -39,3 +39,7 @@ npm test
 ```
 
 The Node runtime tests use the installed Pi SDK, a fake model, a fake loopback gateway, and an isolated temporary home. Set `PI_SDK_ROOT` to the installed `@earendil-works/pi-coding-agent` package directory if needed; `tsconfig.json` paths point at a local Pi 1.11.0 install and may need adjusting. The Python test uses the real Hollerback HTTP routes and a mocked Signal client. No API credentials, live model calls, or real Signal sends are needed for the checks. See [release plan](RELEASE_PLAN.md) and [validation](VALIDATION.md).
+
+## Other files here
+
+[CONTRACT.md](CONTRACT.md) and [RELEASE_PLAN.md](RELEASE_PLAN.md) are the working notes the agents that built this integration wrote for each other. They are kept as history and are out of date in places; this README and the code are current. [VALIDATION.md](VALIDATION.md) is the test log, oldest entry first, so read it to the end before quoting a result.

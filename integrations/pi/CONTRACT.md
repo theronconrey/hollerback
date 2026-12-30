@@ -1,5 +1,7 @@
 # Prototype contract (internal)
 
+> **Historical.** This is the brief the building agents worked from, before hands-free mode. It says the prototype is confirmation-only and must not auto-send; the shipped extension has `/hollerback auto`, which sends without confirmation (see [README.md](README.md)). It also names a test file, `extension.test.mjs`, that was never added. Not a description of the code.
+
 Node 22 / installed Pi 1.11.0. No Python or gateway changes, no package install, no live Signal or external model calls in tests. The prototype is confirmation-only; do not implement auto-send.
 
 - `transport.mjs`: `createTransport({ baseUrl, token, ownerAci, fetchImpl = globalThis.fetch, reconnectMs?, sendTimeoutMs? })` returns `{ follow({signal,onMessage,onStatus}), send(text, {signal} = {}) }`. `follow` starts live-only on each invocation; on reconnect use `Last-Event-ID` and dedup within this run. Call `onMessage({id,text})` only for validated owner DMs. `onStatus` receives a short status string without message text or credentials. `send` uses the pinned normalized owner ACI and returns `{status:'sent'|'rejected'|'unknown', error?:string}`; never auto-retry. Default auth/URL are not supplied by this module. Export `isOwnerAci(value)` if useful. Tests owned by transport author: `transport.test.mjs`.
