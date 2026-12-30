@@ -84,6 +84,76 @@ draft -> todo -> in-progress -> ready -> done
 Receipts in `docs/roadmap/receipts/` don't make the tree dirty for gate
 purposes, so recording them never invalidates themselves.
 
+## Check receipts from CI
+
+Step 4 can also be run by GitHub Actions, for work done where the suite
+can't pass locally. `.github/workflows/gate-check.yml` runs on every push to
+a branch matching `m[0-9]*/g*` (never `main`) and on manual dispatch with a
+goal id.
+
+- **Which goal.** The branch is named after its goal: `m9/g9.4` is G9.4,
+  `m8/g8.16-fds` is G8.16, `m9/g9.gate` is G9.GATE. `scripts/ci_goal.py`
+  does the mapping and refuses anything else: a branch without a goal, a
+  goal that is not in `plan.toml`, a goal of another milestone than the
+  branch's. A manual dispatch gives the goal id instead (`G9.4`), which must
+  be in the plan, and checks the branch it was dispatched on.
+- **What runs.** The pushed commit, checked out with full history, with the
+  Python, uv, Node and Pi SDK setup of `ci.yml`'s two jobs, then
+  `GATE_ACTOR=ci python3 scripts/gate.py check <goal>` on a clean tree. The
+  job fails when a check fails. Node 22 is copied under `/usr/local` and put
+  first on `PATH`, because the suite reads the host's `node` and expects it
+  under `/usr`, as in `ci.yml`'s test job. A second push to the same branch,
+  or a dispatch on it, while a run is in progress cancels that run; a
+  cancelled run prints and uploads nothing.
+- **What comes back.** Whether the checks passed or not, the run prints the
+  goal's receipts file between the lines `-----BEGIN RECEIPTS <goal>-----`
+  and `-----END RECEIPTS <goal>-----` and uploads it as the artifact
+  `receipts-<goal>`. That is the file as it was in the pushed commit plus
+  the run's receipt as its last line. The workflow has `contents: read` only
+  and pushes nothing. If `gate.py` refused to run (a dirty tree, a plan that
+  doesn't lint), there is no new line.
+- **Into the repository.** Take the run's receipt from the log or the
+  artifact (`gh run download <run-id> -n receipts-G9.4`) and append its
+  lines, unchanged, to `docs/roadmap/receipts/<goal>.jsonl` on the goal's
+  branch. Unchanged means byte for byte: no reformatting, no reordering, no
+  edits to earlier lines. Before relying on it, compare the line you are
+  committing with the run's output (the same bytes), and confirm that the
+  receipt's `sha` is the commit that was pushed and that its `dirty` is
+  `false` (not recorded on a dirty tree). Commit it on that branch
+  (`git commit -m "G9.4: receipts"`, with no `Implemented-by:` trailer: it
+  only adds receipts) and push. The receipt's `sha` is the commit the run
+  checked out, so it is an ancestor of the branch, and `gate.py status`
+  counts it like one recorded locally. The push of the receipts commit
+  starts another run; its receipt is not needed.
+- **Who implemented.** Every check receipt from CI is recorded by `ci`, so
+  the gate's rule that a reviewer may not be someone who ran the goal's
+  checks no longer tells the implementer from the reviewer. Instead, the
+  implementing agent is named in a trailer on the goal's commits:
+
+  ```
+  G9.4: map the branch to its goal
+
+  Implemented-by: claude-impl-g9.4
+  ```
+
+  Every commit that changes anything other than files under
+  `docs/roadmap/receipts/` carries the trailer. Commits that only add
+  receipts (made by whoever takes the receipt from a run, attests or closes)
+  do not.
+
+  `gate.py` does not read the trailer. Whoever closes the goal does, before
+  running `gate.py close`. They list the goal's commits that touch anything
+  outside `docs/roadmap/receipts/`, each with its trailer:
+
+  ```
+  git log --format='%h %(trailers:key=Implemented-by,valueonly,separator=%x2C)' \
+      <base>..HEAD -- . ':(exclude)docs/roadmap/receipts'
+  ```
+
+  They refuse to close if any of those commits has no name after its hash,
+  or if a review was recorded under one of the names (compared as the gate
+  compares names: ignoring case and extra whitespace).
+
 ## Findings format
 
 `--findings` takes a JSON list:
