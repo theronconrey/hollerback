@@ -72,7 +72,7 @@ message is buffered, acknowledged, or shown to an agent.
 
 Auth header is `Authorization: Bearer <agent_key>` (not `X-Gateway-Key` — that was the old scheme). Keys are per-agent entries under `mcp.agents` in `config.yaml`. Backwards-compatible: a legacy `mcp.secret` field is migrated to a single `default` agent on load.
 
-G9.2 (`agents.py`, `docs/roadmap/decisions/integrations.md`; no review yet): an
+G9.2 (`agents.py`, `docs/roadmap/decisions/integrations.md`): an
 entry takes `enabled` (default true, must be a bool); `_mcp_agents` in
 `config.py` validates the entries for loading and for the live re-read, and
 refuses a duplicate name and the name `backend` (`RESERVED_AGENT_NAME`);
@@ -90,6 +90,25 @@ after every wait (`EVENTS_HEARTBEAT`, 15 s, or a message) and ends if it no
 longer verifies. `save_config` writes `enabled` only when false. The `mode`
 in `get_signal_identity` and the empty-keys refusal still use the entries
 loaded at start. Never log a key or a config error's text from the live read.
+
+G9.3 (decisions/integrations.md, 1 and 4): `_agent` in `mcp_server.py` is the
+one place a caller is identified. It returns `AgentRegistry.entry` (the
+enabled `AgentEntry`, read live) for the Bearer key of the request, or None.
+The six MCP tools ask through `_tool_agent` (no agent: `PermissionError`, a
+tool error) and /send, /typing and /events through `_refuse` (401);
+`_key_ok` is `_agent` too. For a tool the request is the HTTP request that
+carried that call (`mcp.get_context().request_context.request`), not the
+SDK's `get_access_token()`, which holds the key that opened the MCP session;
+a tool called without a request (in-process) is refused, so tests call
+through `call_tool` in `tests/test_agent_identity.py`.
+`agents.conversation_classes(owner, group_id=, account=)` is the only place a
+conversation is classed: a group is `groups` and `group:<id>`; a DM is
+`owner` if its account is `access.owner` (compared without case), else
+`contacts`; all `contacts` with no owner set; `owner` and `contacts` when
+the account is unknown (a listed number that hasn't sent a DM) and an owner
+is set. Nothing is enforced with either yet: `_deliver`'s three log lines
+(sent, not confirmed, failed) end with `(agent <name>; <classes>)`, classes
+sorted, a group's id in full. `build_mcp_server` takes `owner`.
 
 ## MCP usage (HTTP/SSE transport)
 

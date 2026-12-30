@@ -14,6 +14,7 @@ from hollerback.pairing import PairingStore
 from hollerback.signal_client import IncomingMessage
 from hollerback.trust import TrustPolicy
 from test_agent_backend import FakeBackend
+from test_agent_identity import call_tool  # G9.3: a tool call needs its agent's key
 
 ACCOUNT = "+10000000000"
 OWNER = "aaaaaaaa-0000-4000-8000-000000000001"
@@ -198,7 +199,7 @@ async def test_guest_recheck_owner_left(tmp_path):
 
 
 async def call(mcp, name, args=None):
-    content = await mcp.call_tool(name, args or {})
+    content = await call_tool(mcp, name, args)
     content = content[0] if isinstance(content, tuple) else content
     return [json.loads(c.text) for c in content]
 

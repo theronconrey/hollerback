@@ -64,18 +64,43 @@ class AgentRegistry:
                      len(entries), sum(1 for a in entries if a.enabled))
         self._entries = entries
 
-    def verify(self, token: str) -> str | None:
-        """The name of the enabled agent whose key this is, else None."""
+    def _find(self, token: str) -> AgentEntry | None:
         with self._lock:
             self._reload()
             entries = self._entries
         # compare bytes: compare_digest raises TypeError on non-ASCII str
         candidate = token.encode("utf-8", "surrogatepass")
-        name, off = None, False
+        found, off = None, False
         for a in entries:  # no early exit: every key is compared, in constant time
             if secrets.compare_digest(candidate, a.key.encode("utf-8")):
                 if a.enabled:
-                    name = name or a.name
+                    found = found or a
                 else:
                     off = True  # switched off in any entry: refused, whatever else it matches
-        return None if off else name
+        return None if off else found
+
+    def verify(self, token: str) -> str | None:
+        """The name of the enabled agent whose key this is, else None."""
+        found = self._find(token)
+        return None if found is None else found.name
+
+    def entry(self, token: str) -> AgentEntry | None:
+        """The enabled agent whose key this is, else None (G9.3): what a call
+        is made as, read live like verify."""
+        return self._find(token)
+
+
+def conversation_classes(owner: str | None, *, group_id: str | None = None,
+                         account: str | None = None) -> frozenset[str]:
+    """The classes of one conversation (decisions/integrations.md, 1), decided
+    here only. owner is access.owner. A group: pass group_id. A DM: pass the
+    account (ACI) of the other side, or None if it isn't known (a number not
+    yet seen holding an account): that DM may be the owner's or a contact's,
+    so it is both, and never unclassified."""
+    if group_id is not None:
+        return frozenset({"groups", "group:" + group_id})
+    if not owner:
+        return frozenset({"contacts"})
+    if account is None:
+        return frozenset({"owner", "contacts"})
+    return frozenset({"owner" if account.lower() == owner.lower() else "contacts"})

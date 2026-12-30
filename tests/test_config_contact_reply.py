@@ -16,6 +16,7 @@ from hollerback.channel import Channel
 from hollerback.gateway import Gateway
 from hollerback.mcp_server import build_mcp_server
 from hollerback.signal_client import IncomingMessage, StreamStatus
+from test_agent_identity import call_tool  # G9.3: a tool call needs its agent's key
 
 KEY = "reply-agent-key-0123456789"
 GATEWAY = "+10000000000"
@@ -47,7 +48,7 @@ class Rig:
         self.signal.send.reset_mock()  # forget pairing replies
 
     async def send(self, to):
-        _, result = await self.mcp.call_tool("send_signal_message",
+        _, result = await call_tool(self.mcp, "send_signal_message",
                                              {"phone_number": to, "message": "hello"})
         return result
 
@@ -110,7 +111,7 @@ async def test_config_contact_send_goes_to_the_account(tmp_path, policy, to):
 async def test_config_contact_is_listed_with_its_aci(tmp_path):
     rig = Rig(tmp_path)
     async def listed():
-        _, out = await rig.mcp.call_tool("list_signal_contacts", {})
+        _, out = await call_tool(rig.mcp, "list_signal_contacts")
         return out["result"]
     assert await listed() == [{"phone_number": LISTED, "aci": None, "source": "config"}]
     await rig.receive(ACI, LISTED)
