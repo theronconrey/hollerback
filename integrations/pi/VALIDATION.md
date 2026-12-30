@@ -1,5 +1,7 @@
 # Offline validation
 
+> A log, oldest entry first; later entries supersede earlier ones (the first table describes the confirmation-only prototype). Paths such as `hollerback-pi/` and `/tmp/hollerback-pi-0.1.0-rc.1` are from the machine it was built on and are not in this repository. "Upstream" means hollerback itself.
+
 Prototype tested with Node 22.24 and Pi 1.11.0. Hollerback checkout was unchanged; no real Signal traffic or live model calls.
 
 | Check | Result |

@@ -25,6 +25,21 @@ and discovery were removed with it. `docs/acp-findings.md`,
 are historical. Old config keys `acp`, `signal.provider` and `signal.model` are
 ignored with one warning (`_warn_legacy_goosed_keys` in `config.py`).
 
+## Where documentation goes
+
+`README.md` is the overview and install guide for people: what hollerback is,
+prerequisites, install, setup, running, and short pointers. Keep reference
+detail out of it. How a feature behaves goes in its guide: `docs/trust.md`
+(pairing, groups, guests), `docs/mcp-clients.md` (MCP clients, the channel,
+tools), `docs/agent-backends.md` (agent backends, permission prompts, status,
+trust profiles), `docs/sandbox.md`, `docs/security.md`. Every change a user
+can notice gets a row in `CHANGELOG.md` (what changed, what to do), under
+"Unreleased" until it is tagged. Put new text in the section it belongs to,
+and update what it contradicts elsewhere ("What doesn't work yet" and "Where
+this is going" in the README, this file). Describe what the code does, not
+what the goal's outcome says it should do. The `docs` checks in `plan.toml`
+grep `README.md CHANGELOG.md docs/*.md`; write new ones the same way.
+
 ## Working over Signal
 
 When a session is driven from Signal (the owner's messages arrive through
@@ -257,6 +272,52 @@ reply, and `clear_all` runs when the last `/events` stream closes.
   kind only (`_label`: your DM / contact <ACI prefix> / group "<scrubbed
   name>"); no message text, tool input or phone numbers. Anyone else, or a
   group, saying `status` is ordinary chat.
+- Owner's turns in a group (G8.5, on main after 0.5.9, check receipt only,
+  no review; `docs/roadmap/decisions/owner_group_mode.md`): `AgentRouter`
+  asks `owner_turn_ok(conversation, sender)` (`Gateway._owner_group_turn_ok`)
+  before each turn and passes `owner_turn` to `backend.prompt`. True only for
+  a `group:<id>` turn sent by `access.owner` when every member ACI
+  (`GuestAccess.member_acis`, the 15 s `GroupMembers` cache) other than the
+  owner and the gateway passes `TrustPolicy.is_trusted(aci, None)`: pairing
+  approvals under `pairing`, nobody under `allowlist` (no number to match),
+  EVERYONE under `open`. Unknown or empty membership, a lookup error or no
+  owner mean False. `AcpStdioBackend.prompt` then calls `_switch_mode` to
+  `owner_permission_mode` for that turn and back in its `finally` (errors
+  swallowed; `_wanted_mode` re-asserts it next turn); `_modes_cache` holds
+  each session's mode list. Other senders' turns in the group are untouched.
+- Trust profiles (G8.8, G8.17, on main after 0.5.9, check receipts only, no
+  review; `docs/roadmap/decisions/connectors.md`): `agent.mcp_catalog`,
+  `agent.profiles` (`servers`, `surfaces` dm/group/guest, `tools` glob ->
+  allow/ask/deny, `expires_after`) and `agent.profile_bindings` (conversation
+  key -> profile), validated by `_profiles` in `config.py` and passed to
+  `Gateway(profiles_cfg=...)`, which `cli.py` always sets. `Gateway._profile_for`
+  (the backend's `set_profile_resolver`; `SandboxedBackend` gives it to the
+  shared backend only) resolves the binding per turn: exact key, surface from
+  `_profile_surface` (`_group_role`), expiry from `_profile_first_use`
+  (monotonic, in memory, reset by a restart). `AcpStdioBackend` keeps it in
+  `_turn_profiles` for the turn, and `_session_meta` adds the profile's
+  servers to `mcpServers` and its `deny` globs to `disallowedTools`. NOT
+  implemented, whatever the plan's outcome text says: `allow` (nothing runs
+  unasked), `ask` (no profile-specific routing), the read/write/delete
+  defaults and "unannotated counts as delete". `mcp__*` stays in
+  `SHARED_DISALLOWED_TOOLS`, `tools` stays `SHARED_TOOLS` and ACP
+  `mcp_servers=[]`, so the profile's tools are probably stripped anyway
+  (not tried against a real agent). `_session_meta` is only sent at
+  new/resume/load, so an open session never gains or loses a profile.
+- `explain` (G8.17): the owner's DM whose first word is `explain`
+  (`Gateway._is_explain`, right after `_is_status` in `_handle`) gets
+  `_explain_report`: bindings, or one binding's servers, surfaces, tool rules
+  and expiry. Never buffered, never a turn. It swallows any owner message
+  starting with that word.
+- Private verdicts (G8.17): `_VERDICT` takes `yes <code> private`.
+  `PermissionBroker(share_private=..., on_private=...)`: `share_private` is
+  `profiles_cfg is not None`, so always on from the CLI, and it changes the
+  prompt's last line for every `group:` conversation. A private allow adds
+  the request's conversation (a DM too) to `Gateway._private_turns`;
+  `_send_agent_reply` then sends that conversation's next reply to the owner
+  behind "Kept private (group turn): " and clears the mark. Nothing clears
+  it when the turn ends without a reply. Quoted and bare answers can't be
+  private.
 - Discovery only uses a same-user `goose serve` that itself holds the
   listening socket; secrets are never logged (websockets' DEBUG handshake
   log is clamped).

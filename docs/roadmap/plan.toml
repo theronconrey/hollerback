@@ -592,12 +592,12 @@ paths = ["src/hollerback/cli.py", "README.md", "tests"]
   [[goal.check]]
   id = "readme"
   desc = "README covers the development flag"
-  run = "grep -q 'dangerously-load-development-channels' README.md"
+  run = "grep -q 'dangerously-load-development-channels' README.md CHANGELOG.md docs/*.md"
 
   [[goal.check]]
   id = "readme-permission-mode"
   desc = "README says the relay needs a permission mode that prompts (auto skips it; G2.5 live run)"
-  run = "grep -q 'permission-mode' README.md"
+  run = "grep -q 'permission-mode' README.md CHANGELOG.md docs/*.md"
 
 [[goal]]
 id = "G2.GATE"
@@ -1182,7 +1182,7 @@ paths = ["src/hollerback", "tests", "README.md"]
   [[goal.check]]
   id = "docs"
   desc = "README has the groups section and the 0.4.0 upgrade notes"
-  run = "grep -q 'Upgrading from 0.3.1 to 0.4.0' README.md && grep -q 'groups trust' README.md"
+  run = "grep -q '^## 0[.]4[.]0' README.md CHANGELOG.md docs/*.md && grep -q 'groups trust' README.md CHANGELOG.md docs/*.md"
 
   [[goal.check]]
   id = "tests"
@@ -1377,7 +1377,7 @@ paths = ["src/hollerback", "tests", "README.md"]
   [[goal.check]]
   id = "docs"
   desc = "README documents guests and upgrading to 0.5.0"
-  run = "grep -q '## Guests' README.md && grep -q 'Upgrading from 0.4.0 to 0.5.0' README.md"
+  run = "grep -q '## Guests' README.md CHANGELOG.md docs/*.md && grep -q '^## 0[.]5[.]0' README.md CHANGELOG.md docs/*.md"
 
   [[goal.check]]
   id = "tests"
@@ -1428,7 +1428,7 @@ paths = ["src/hollerback", "tests", "README.md", "pyproject.toml"]
   [[goal.check]]
   id = "docs"
   desc = "README documents bare answers and upgrading to 0.5.1"
-  run = "grep -q 'Upgrading from 0.5.0 to 0.5.1' README.md && grep -q 'Reply yes to allow or no to deny' README.md"
+  run = "grep -q '^## 0[.]5[.]1' README.md CHANGELOG.md docs/*.md && grep -q 'Reply yes to allow or no to deny' README.md CHANGELOG.md docs/*.md"
 
   [[goal.check]]
   id = "version"
@@ -1509,7 +1509,7 @@ paths = ["src/hollerback", "tests", "README.md", "pyproject.toml"]
   [[goal.check]]
   id = "docs"
   desc = "README documents replying to a prompt and upgrading to 0.5.3"
-  run = "grep -q 'Upgrading from 0.5.2 to 0.5.3' README.md && grep -qi 'reply to the prompt' README.md"
+  run = "grep -q '^## 0[.]5[.]3' README.md CHANGELOG.md docs/*.md && grep -qi 'reply to the prompt' README.md CHANGELOG.md docs/*.md"
 
   [[goal.check]]
   id = "version"
@@ -1552,7 +1552,7 @@ paths = ["src/hollerback", "tests", "README.md", "pyproject.toml"]
   [[goal.check]]
   id = "docs"
   desc = "README documents the two modes, shared_cwd and upgrading to 0.5.4"
-  run = "grep -q 'Upgrading from 0.5.3 to 0.5.4' README.md && grep -q 'owner_permission_mode' README.md && grep -q 'shared_cwd' README.md"
+  run = "grep -q '^## 0[.]5[.]4' README.md CHANGELOG.md docs/*.md && grep -q 'owner_permission_mode' README.md CHANGELOG.md docs/*.md && grep -q 'shared_cwd' README.md CHANGELOG.md docs/*.md"
 
   [[goal.check]]
   id = "version"
@@ -1590,7 +1590,7 @@ paths = ["src/hollerback", "tests", "README.md", "pyproject.toml"]
   [[goal.check]]
   id = "docs"
   desc = "README documents the scope of guests' tools and upgrading to 0.5.5"
-  run = "grep -q 'Upgrading from 0.5.4 to 0.5.5' README.md"
+  run = "grep -q '^## 0[.]5[.]5' README.md CHANGELOG.md docs/*.md"
 
   [[goal.check]]
   id = "version"
@@ -1628,7 +1628,7 @@ paths = ["src/hollerback", "tests", "README.md", "pyproject.toml"]
   [[goal.check]]
   id = "docs"
   desc = "README documents the restricted tools and upgrading to 0.5.6"
-  run = "grep -q 'Upgrading from 0.5.5 to 0.5.6' README.md"
+  run = "grep -q '^## 0[.]5[.]6' README.md CHANGELOG.md docs/*.md"
 
   [[goal.check]]
   id = "version"
@@ -1748,7 +1748,7 @@ paths = ["src/hollerback", "tests", "README.md"]
   [[goal.check]]
   id = "docs"
   desc = "README documents the typing indicator and agent.typing"
-  run = "grep -q 'agent.typing' README.md"
+  run = "grep -q 'agent.typing' README.md CHANGELOG.md docs/*.md"
 
   [[goal.check]]
   id = "tests"
@@ -1834,7 +1834,7 @@ paths = ["src/hollerback", "tests", "README.md", "pyproject.toml"]
   [[goal.check]]
   id = "docs"
   desc = "README documents it and upgrading to 0.5.7"
-  run = "grep -q 'Upgrading from 0.5.6 to 0.5.7' README.md"
+  run = "grep -q '^## 0[.]5[.]7' README.md CHANGELOG.md docs/*.md"
 
   [[goal.check]]
   id = "version"
@@ -1887,7 +1887,7 @@ paths = ["src/hollerback", "tests", "README.md", "pyproject.toml"]
   [[goal.check]]
   id = "docs"
   desc = "README documents per-conversation directories and upgrading to 0.5.8"
-  run = "grep -q 'Upgrading from 0.5.7 to 0.5.8' README.md"
+  run = "grep -q '^## 0[.]5[.]8' README.md CHANGELOG.md docs/*.md"
 
   [[goal.check]]
   id = "version"
@@ -1953,7 +1953,7 @@ paths = ["src/hollerback", "tests", "README.md"]
   [[goal.check]]
   id = "docs"
   desc = "README documents progress notes, their settings and the status reply"
-  run = "grep -q 'progress_after' README.md && grep -qi 'status' README.md"
+  run = "grep -q 'progress_after' README.md CHANGELOG.md docs/*.md && grep -qi 'status' README.md CHANGELOG.md docs/*.md"
 
   [[goal.check]]
   id = "tests"
@@ -2001,7 +2001,7 @@ paths = ["src/hollerback", "tests", "README.md", "pyproject.toml"]
   [[goal.check]]
   id = "docs"
   desc = "README documents the sandbox, installing bubblewrap, agent.shared_api_key_file and upgrading to 0.5.9"
-  run = "grep -q 'Upgrading from 0.5.8 to 0.5.9' README.md && grep -q 'bubblewrap' README.md && grep -q 'shared_api_key_file' README.md"
+  run = "grep -q '^## 0[.]5[.]9' README.md CHANGELOG.md docs/*.md && grep -q 'bubblewrap' README.md CHANGELOG.md docs/*.md && grep -q 'shared_api_key_file' README.md CHANGELOG.md docs/*.md"
 
   [[goal.check]]
   id = "version"
@@ -2039,7 +2039,7 @@ paths = ["src/hollerback", "tests", "README.md"]
   [[goal.check]]
   id = "docs"
   desc = "README documents the catalog, profiles, bindings, defaults and role overlap"
-  run = "grep -q 'mcp_catalog' README.md && grep -q 'profiles' README.md"
+  run = "grep -q 'mcp_catalog' README.md CHANGELOG.md docs/*.md && grep -q 'profiles' README.md CHANGELOG.md docs/*.md"
 
   [[goal.check]]
   id = "tests"
@@ -2123,7 +2123,7 @@ paths = ["src/hollerback", "tests", "README.md"]
   [[goal.check]]
   id = "docs"
   desc = "README says the channel shows the typing indicator, its 2 minute limit and how to turn it off"
-  run = "grep -qi 'channel.*typing.*2 minutes' README.md"
+  run = "grep -qi 'channel.*typing.*2 minutes' README.md CHANGELOG.md docs/*.md"
 
   [[goal.check]]
   id = "tests"
@@ -2156,7 +2156,7 @@ paths = ["src/hollerback", "tests", "README.md"]
   [[goal.check]]
   id = "docs"
   desc = "README says the sandbox can't reach private networks and names the kernel's nf_tables; decisions/sandbox.md records why"
-  run = "grep -q 'nf_tables' README.md && grep -q 'G8.13' docs/roadmap/decisions/sandbox.md"
+  run = "grep -q 'nf_tables' README.md CHANGELOG.md docs/*.md && grep -q 'G8.13' docs/roadmap/decisions/sandbox.md"
 
   [[goal.check]]
   id = "tests"
@@ -2206,7 +2206,7 @@ paths = ["src/hollerback", "tests", "README.md"]
   [[goal.check]]
   id = "docs"
   desc = "README says a second message keeps the indicator after the first reply and that a disconnect ends it; CLAUDE.md records G8.15"
-  run = "grep -q 'the indicator shows again after Claude.s first reply' README.md && grep -q 'G8.15' CLAUDE.md"
+  run = "grep -q 'the indicator shows again after Claude.s first reply' README.md CHANGELOG.md docs/*.md && grep -q 'G8.15' CLAUDE.md"
 
   [[goal.check]]
   id = "tests"
@@ -2297,7 +2297,7 @@ paths = ["src/hollerback", "tests", "README.md"]
   [[goal.check]]
   id = "docs"
   desc = "README describes the user namespace filter and bwrap 0.5; CLAUDE.md and decisions/sandbox.md record G8.16"
-  run = "grep -q 'CLONE_NEWUSER' README.md && grep -q 'bubblewrap 0.5 or later' README.md && grep -q 'G8.16' CLAUDE.md && grep -q 'G8.16' docs/roadmap/decisions/sandbox.md"
+  run = "grep -q 'CLONE_NEWUSER' README.md CHANGELOG.md docs/*.md && grep -q 'bubblewrap 0.5 or later' README.md CHANGELOG.md docs/*.md && grep -q 'G8.16' CLAUDE.md && grep -q 'G8.16' docs/roadmap/decisions/sandbox.md"
 
   [[goal.check]]
   id = "tests"
@@ -2325,7 +2325,7 @@ paths = ["src/hollerback", "tests", "README.md"]
   [[goal.check]]
   id = "docs"
   desc = "README documents explain, share/keep-private and expires_after"
-  run = "grep -q 'explain' README.md && grep -q 'private' README.md && grep -q 'expires_after' README.md"
+  run = "grep -q 'explain' README.md CHANGELOG.md docs/*.md && grep -q 'private' README.md CHANGELOG.md docs/*.md && grep -q 'expires_after' README.md CHANGELOG.md docs/*.md"
 
   [[goal.check]]
   id = "tests"

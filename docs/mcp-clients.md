@@ -1,0 +1,130 @@
+# Connecting an MCP client
+
+[hollerback](../README.md) · Claude CLI, Goose Desktop, Cursor and others; the Claude Code channel; several agents on one number; the tools they get.
+
+hollerback accepts connections from any MCP client. Auth is a Bearer token; each agent gets its own key.
+
+**Claude CLI:**
+```bash
+claude mcp add --transport http hollerback http://127.0.0.1:7322/mcp \
+  --header "Authorization: Bearer $(cat ~/.config/hollerback/agent-keys/default.key)"
+```
+
+**Goose Desktop extension:**
+
+1. Select **Extensions** in the left column
+2. Click **Add custom extension**
+3. Fill in the fields as follows:
+
+<img src="goose-add-extension.png" width="50%"/>
+
+| Field | Value |
+|-------|-------|
+| Extension Name | `hollerback` |
+| Type | `Streamable HTTP` *(change from the default STDIO)* |
+| Endpoint | `http://127.0.0.1:7322/mcp` |
+| Header name | `Authorization` |
+| Header value | `Bearer <contents of default.key>` |
+
+4. Click **Add Extension**
+
+**Claude Desktop / Cursor / others:** standard HTTP MCP connection to `http://127.0.0.1:7322/mcp` with `Authorization: Bearer <key>`.
+
+## Claude Code channel
+
+The tools above wait for an agent to call `get_messages`. The channel pushes messages instead: a trusted Signal message shows up in a running Claude Code session as it arrives, and Claude answers with the channel's `reply` tool. Claude Code channels are a research preview, so this needs a development flag and may change with Claude Code.
+
+`hollerback setup` prints these settings with your paths filled in.
+
+1. Add the channel to `.mcp.json` in your project directory. Claude Code starts it over stdio; it follows the gateway, so `hollerback start` must be running.
+
+   ```json
+   {
+     "mcpServers": {
+       "hollerback-channel": {
+         "command": "/path/to/hollerback",
+         "args": ["channel"]
+       }
+     }
+   }
+   ```
+
+   With a config file other than `~/.config/hollerback/config.yaml`, use `"args": ["--config", "/path/to/config.yaml", "channel"]`. `--agent <name>` picks an `mcp.agents` key other than the first.
+
+2. Allow the reply tool in `.claude/settings.json`. Without this, Claude Code asks before every reply, and Signal messages that arrive meanwhile wait until you answer.
+
+   ```json
+   {
+     "permissions": {
+       "allow": ["mcp__hollerback-channel__reply"]
+     }
+   }
+   ```
+
+3. Start Claude Code in that directory and approve the `hollerback-channel` server when asked:
+
+   ```bash
+   claude --permission-mode manual --dangerously-load-development-channels server:hollerback-channel
+   ```
+
+   The channel has its own name so it doesn't clash with a `hollerback` HTTP server added with `claude mcp add`.
+
+Limits: channels work in interactive sessions only, and messages reach the session only while it is running. Messages that arrive while no session is open stay in the buffer for `get_messages`.
+
+**Approving tool use from your phone.** Set `access.owner` in `config.yaml` to your Signal account ID: the `aci` on your messages in `get_messages`, or the ACI `hollerback pairing list` shows if you paired.
+
+```yaml
+access:
+  owner: "<your aci>"
+```
+
+When Claude Code asks permission for a tool, the channel sends the request to the owner on Signal with a 5-letter code. Reply `yes <code>` or `no <code>`. Only the owner's replies count. The prompt also shows in the terminal, so you can answer in either place. A code you haven't answered within 10 minutes stops working from the phone; the terminal prompt stays.
+
+Requests reach your phone only when Claude Code would ask you. A permission mode that approves a tool without asking, such as `auto`, sends nothing; `--permission-mode manual` in the command above makes it ask.
+
+**Typing indicator.** Once the channel has handed a message to Claude Code, the conversation shows Signal's "typing..." until the reply is sent, or for 2 minutes if none is: the channel can't see whether Claude is still working, so on a long task the indicator ends before the reply arrives. A newer message starts the 2 minutes again. If you send a second message before Claude replies to the first, the indicator shows again after Claude's first reply, for the second message (the channel can't tell which one a reply answers, so if one reply answered both, it lingers until the 2 minutes are up). It also ends when Claude Code's channel disconnects (unless another client is following the gateway's `/events` stream), and when a reply's send timed out (it may still have been delivered). Permission answers and messages replayed after a reconnect don't show it. Set `agent.typing: false` to turn it off. With an agent backend set, only the backend's own indicator is used.
+
+## Multi-agent access ("party line")
+
+Multiple agents can share one Signal number. Each entry under `mcp.agents` in `config.yaml` gets its own named Bearer key:
+
+```yaml
+mcp:
+  agents:
+    - name: claude-cli
+      key: <32-byte secret>
+    - name: goose-desktop
+      key: <different secret>
+    - name: cursor
+      key: <another secret>
+```
+
+All agents see the same contact pool and the same inbound buffer. Calls are authenticated per-agent via `secrets.compare_digest`; `get_signal_identity` returns `"mode": "multi"` so clients can detect they're sharing the line.
+
+**What multi-agent does and doesn't do today:**
+- ✅ Coexistence - multiple agents connect without stepping on each other.
+- ✅ Per-agent identification - the server knows which key made each call.
+- ❌ Per-agent scoping - every agent sees every contact.
+- ❌ Inter-agent visibility - agents don't see each other's sends.
+- ❌ Per-agent audit - identification is captured internally but not yet in logs.
+
+Enough for a personal "three agents on my desktop share my Signal number" setup. Not enough for multi-tenant.
+
+## Available tools
+
+| Tool | Description |
+|------|-------------|
+| `get_signal_identity` | Gateway Signal account, mode (`single`/`multi`), `dm_policy`, live Signal stream status |
+| `list_signal_contacts` | Trusted contacts any agent can message, each with a `source`: `config`, `pairing`, or (open policy only) `inbound` |
+| `send_signal_message(phone_number, message)` | Send to a contact listed by `list_signal_contacts`, by number or `aci` |
+| `get_messages(phone_number?, since?, group_id?)` | Buffered inbound messages from senders heard right now, in direct messages and groups; filter by number, `aci`, timestamp (ms) or group |
+| `list_signal_groups` | Trusted groups (see [Groups](trust.md#groups)), plus other groups with a visible message, each with `group_id` and `name` |
+| `send_group_message(group_id, message)` | Send to one of those groups |
+
+**Fields:** contacts have `phone_number` (`null` if hidden), `aci` and `source`. Messages have `phone_number`, `aci`, `text`, `timestamp`, `seq`, `group_id`, `group_name` and `role` (these three are `null` for a direct message; `role` is `owner`, `contact` or `guest`). On a group message `phone_number` is always `null`, so an agent can't repeat a member's number in the group; the Claude Code channel likewise leaves out `sender_number` for group messages. `send_signal_message` returns `success` and `error` (`null` on success). `get_signal_identity` reports `signal_connected`, `last_signal_event_ms`, `last_signal_error` and `buffered_messages`; `signal_connected: false` means new Signal messages are not arriving right now (signal-cli down or reconnecting), and `last_signal_error` says why.
+
+**Contact gating:** agents can only message contacts trusted under the current `access.dm_policy`: numbers in `access.allowed_users`, plus pairing approvals under `pairing`, plus anyone who messaged in the last 24 hours under `open`. The agent cannot cold-call arbitrary numbers, and approvals or revokes apply immediately. Write `allowed_users` entries in E.164 form (`"+15551234567"`).
+
+**Sent to the account, not the number:** when a contact's `aci` is known, `send_signal_message` sends to the ACI, so a reassigned number can't redirect the message. An `allowed_users` entry that hasn't paired gets its `aci` from the latest direct message sent from that number; until then, and again after each gateway restart, it has no `aci`, is sent to by number, and can't be reached through the Claude Code channel (which replies by `aci`). The `aci` is dropped as soon as that account writes with another or a hidden number, or another account writes from the listed one. If one number matches more than one paired account, the send is refused; retry with the `aci`.
+
+**Buffer:** `get_messages` reads from an in-memory ring (500 messages per sender, up to 1000 senders; group messages have their own ring per group). Resets on gateway restart; not persisted.
