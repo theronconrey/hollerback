@@ -37,8 +37,8 @@ can notice gets a row in `CHANGELOG.md` (what changed, what to do), under
 "Unreleased" until it is tagged. Put new text in the section it belongs to,
 and update what it contradicts elsewhere ("What doesn't work yet" and "Where
 this is going" in the README, this file). Describe what the code does, not
-what the goal's outcome says it should do. Older goals' `docs` checks in
-`plan.toml` grep `README.md` for text that now lives in these files.
+what the goal's outcome says it should do. The `docs` checks in `plan.toml`
+grep `README.md CHANGELOG.md docs/*.md`; write new ones the same way.
 
 ## Working over Signal
 
