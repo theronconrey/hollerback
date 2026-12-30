@@ -100,7 +100,9 @@ goal id.
 - **What runs.** The pushed commit, checked out with full history, with the
   Python, uv, Node and Pi SDK setup of `ci.yml`'s two jobs, then
   `GATE_ACTOR=ci python3 scripts/gate.py check <goal>` on a clean tree. The
-  job fails when a check fails.
+  job fails when a check fails. Node 22 is copied under `/usr/local` and put
+  first on `PATH`, because the suite reads the host's `node` and expects it
+  under `/usr`, as in `ci.yml`'s test job.
 - **What comes back.** Whether the checks passed or not, the run prints the
   goal's receipts file between the lines `-----BEGIN RECEIPTS <goal>-----`
   and `-----END RECEIPTS <goal>-----` and uploads it as the artifact
