@@ -461,4 +461,36 @@ if (process.argv[2] === 'smoke') await smoke();
 else if (process.argv[2] === 'integration') await integration();
 else if (process.argv[2] === 'local-config') await localConfig();
 else if (process.argv[2] === 'hands-free') await handsFree();
+else if (process.argv[2] === 'auto-arm') await autoArm();
 else throw new Error('unknown scenario');
+
+async function autoArm() {
+  // Same as hands-free's first leg, but the session must arm itself on
+  // session_start (HOLLERBACK_PI_DISARM unset in this scenario's env).
+  delete process.env.HOLLERBACK_PI_DISARM;
+  const { createHollerbackExtension } = await loadPrototype();
+  const { createTransport } = await import('../transport.mjs');
+  const gw = await gateway();
+  let releases = 0;
+  const factory = createHollerbackExtension({ loadConfig: () => gw.config,
+    acquireLock: () => () => { releases++; }, makeTransport: config => createTransport(config) });
+  let r;
+  try {
+    r = await runtime([factory]);
+    const gets = () => gw.requests.filter(([m]) => m === 'GET').length;
+    await until(() => gets() > 0, 'auto-arm connected without any command');
+    assert.ok(r.notices.some(n => /Armed auto/.test(n)), 'auto-armed notice shown');
+    const tool = answer(fauxToolCall('hollerback_reply', { messageId: id(1), text: draft }), { stopReason: 'toolUse' });
+    r.plans.set(id(1), [tool, answer('done')]);
+    gw.emit(1, 'auto arm DM', { phone_number: '+12025550199' });
+    await r.wait(1);
+    await until(() => gw.posts.length === 1, 'hands-free POST after auto-arm');
+    assert.equal(gw.posts[0].phone_number, ownerAci);
+    assert.equal(gw.posts[0].message, draft);
+    assert.deepEqual(r.previews, [], 'no confirmation in auto mode');
+    await r.session.prompt('/hollerback off');
+    await until(() => releases === 1, 'off released lock');
+    assert.deepEqual(r.errors, []);
+  } finally { await r?.close(); await gw.close(); }
+}
+

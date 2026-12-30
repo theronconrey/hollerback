@@ -1,7 +1,5 @@
 # Offline validation
 
-> A log, oldest entry first; later entries supersede earlier ones (the first table describes the confirmation-only prototype). Paths such as `hollerback-pi/` and `/tmp/hollerback-pi-0.1.0-rc.1` are from the machine it was built on and are not in this repository. "Upstream" means hollerback itself.
-
 Prototype tested with Node 22.24 and Pi 1.11.0. Hollerback checkout was unchanged; no real Signal traffic or live model calls.
 
 | Check | Result |
@@ -28,3 +26,5 @@ Mistral probe (set-aside item, re-run): `mistral-large-latest` via the API now r
 Live Gate 4 pilot (Mistral, staged rc.1): real Pi SDK session with `mistral-large-latest` and the staged extension, `/hollerback auto` armed against the live gateway. The owner sent 10 fresh DMs (seq 5–14); the extension reported **8 hands-free "Reply sent." with zero confirmation prompts** (`confirmSeen=false`). The pilot process then exited, disarming the session; post-exit, no further sends occurred. One stale lock from the unclean exit was verified ownerless and removed with `rmdir`. Not observed: per-DM one-to-one mapping on the phone (8 sends for 10 DMs; loss is surfaced, not hidden, per spec) and an explicit `/hollerback off` mid-session check — the process exited by timeout instead.
 
 Not yet validated: per-message phone-side verification of each reply and an explicit `/hollerback off` silence check with a post-off DM.
+
+Update (auto-arm on load): `session_start` arms hands-free automatically in a TUI session with a real model unless `HOLLERBACK_PI_DISARM=1`; new `auto-arm` runtime scenario passes (22/22).
