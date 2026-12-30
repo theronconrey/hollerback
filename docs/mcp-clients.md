@@ -99,7 +99,7 @@ mcp:
       key: <another secret>
 ```
 
-All agents see the same contact pool, and the same inbound buffer unless a key's `hears` narrows it (below). Calls are authenticated per-agent via `secrets.compare_digest`; `get_signal_identity` returns `"mode": "multi"` so clients can detect they're sharing the line.
+All agents see the same contact pool and the same inbound buffer, unless a key's `answers` or `hears` narrows them (below). Calls are authenticated per-agent via `secrets.compare_digest`; `get_signal_identity` returns `"mode": "multi"` so clients can detect they're sharing the line.
 
 **Switching a key off.** Add `enabled: false` to an entry and its key is refused with HTTP 401, exactly like a key nobody was given, on `/mcp`, `/send`, `/typing` and `/events`:
 
@@ -137,13 +137,30 @@ A conversation is the group a message was sent in, or else the direct message of
 
 A key hears a conversation when any one of its classes is listed, so `hears: [owner, "group:<id>"]` is your own DM and that one group. `hears: []` is nothing. Leaving `hears` out means `all`, so existing keys see what they always saw. Anything else (an unknown class, a value that is not a list, `hears:` with nothing after it) is refused when the config is loaded.
 
-`hears` is re-read with the keys: narrow it in `config.yaml` and the next `get_messages` call, and the next event on a stream that is already open, follow the new list. A message a key doesn't hear is never sent to it, but still takes its number in the `/events` ids, so resuming with `Last-Event-ID` replays exactly the later messages the key hears. The Claude Code channel's key must hear `owner` for approvals from your phone to arrive: the channel still sends its permission prompts to your DM, but your `yes <code>` reaches it only as a message on `/events`, so without `owner` the prompt goes unanswered and Claude Code asks in its terminal. `hears` limits messages only: `list_signal_contacts` and `list_signal_groups` still show every key the same lists, and a key may still send to any of them. What a narrowed key can still learn about the conversations it doesn't hear is in the [security posture](security.md).
+`hears` is re-read with the keys: narrow it in `config.yaml` and the next `get_messages` call, and the next event on a stream that is already open, follow the new list. A message a key doesn't hear is never sent to it, but still takes its number in the `/events` ids, so resuming with `Last-Event-ID` replays exactly the later messages the key hears. The Claude Code channel's key must hear `owner` for approvals from your phone to arrive: the channel still sends its permission prompts to your DM, but your `yes <code>` reaches it only as a message on `/events`, so without `owner` the prompt goes unanswered and Claude Code asks in its terminal. `hears` limits messages only: where a key may send, and which contacts and groups it is listed, is `answers` (next). What a narrowed key can still learn about the conversations it doesn't hear is in the [security posture](security.md).
+
+**Limiting where a key sends.** `answers` on an entry lists the conversations that key may send to, with the same classes as `hears`:
+
+```yaml
+mcp:
+  agents:
+    - name: pi
+      key: <another secret>
+      hears: [owner]
+      answers: [owner]
+```
+
+It covers every way a key sends: `send_signal_message`, `send_group_message`, `POST /send` (the Claude Code channel's `reply` tool and its permission prompts) and `POST /typing` (the channel's typing indicator). A send outside the key's `answers` is refused before anything is handed to signal-cli, with `success: false` and the error `This key may not send to that conversation.`; `/typing` answers HTTP 403 with the same body. That answer is the same whoever was named: it doesn't say whether the recipient exists or is trusted. The gateway logs each refusal at INFO with the key's name, never the recipient or the message.
+
+A key may send to a group when `groups` or that `group:<id>` is listed. It may send to a direct message when every class the conversation has is listed. That matters for one case: a number in `access.allowed_users` that hasn't sent a direct message since the gateway started has no known account yet, so it may be yours or a contact's, and with `access.owner` set a key needs both `owner` and `contacts` to send to it. A recipient the gateway doesn't know as a contact is treated the same way unless it is the `access.owner` account itself, so a key with only `owner` or only `contacts` gets the refusal above for it, and a key with both (or `all`) gets the usual "not a trusted contact" error. Give the owner's account (ACI) rather than a number to a key that answers only `owner`.
+
+`list_signal_contacts` and `list_signal_groups` are the lists of valid recipients, so they show a key only the contacts and groups it may send to. `answers: []` is nowhere. Leaving `answers` out means `all`, so existing keys send and list as they always did. It is validated like `hears`, and re-read with the keys: the next send follows the new list, and a typing indicator already showing stops at its next refresh (within 10 seconds) once the key may no longer send there. `answers` doesn't limit what a key hears, and `hears` doesn't limit where it sends. The Claude Code channel's key needs `owner` in `answers` for its permission prompts to reach your DM.
 
 **What multi-agent does and doesn't do today:**
 - ✅ Coexistence - multiple agents connect without stepping on each other.
 - ✅ Per-agent identification - the server knows which key made each call.
 - ✅ Per-agent hearing - `hears` limits the messages a key is shown.
-- ❌ Per-agent sending - every agent sees every contact and group, and may send to them.
+- ✅ Per-agent sending - `answers` limits where a key may send, and the contacts and groups it is listed.
 - ❌ Inter-agent visibility - agents don't see each other's sends.
 - ✅ Per-agent audit of sends - the log line for each message a key sends (sent, not confirmed, failed) names the agent. Reads are not logged.
 
