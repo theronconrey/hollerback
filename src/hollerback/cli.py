@@ -63,6 +63,7 @@ def version():
 # ── start ─────────────────────────────────────────────────────────────────────
 
 def _build_gateway(cfg: Config, acct: str, config_path: Path | None = None):
+    from .agents import AgentRegistry
     from .backends import build_backend
     from .gateway import Gateway
     from .groups import TrustedGroups
@@ -97,6 +98,7 @@ def _build_gateway(cfg: Config, acct: str, config_path: Path | None = None):
         mcp_status_path=MCP_STATUS_FILE,
         profiles=TrustProfiles(cfg.agent.mcp_catalog, cfg.agent.profiles, cfg.agent.profile_bindings,
                                FirstUse(PROFILE_FIRST_USE_FILE)),
+        agent_registry=AgentRegistry(config_path, cfg.mcp.agents),
     )
 
 

@@ -72,6 +72,21 @@ message is buffered, acknowledged, or shown to an agent.
 
 Auth header is `Authorization: Bearer <agent_key>` (not `X-Gateway-Key` — that was the old scheme). Keys are per-agent entries under `mcp.agents` in `config.yaml`. Backwards-compatible: a legacy `mcp.secret` field is migrated to a single `default` agent on load.
 
+G9.2 (`agents.py`, `docs/roadmap/decisions/integrations.md`; no review yet): an
+entry takes `enabled` (default true, must be a bool); `_mcp_agents` in
+`config.py` validates the entries for loading and for the live re-read, and
+refuses a duplicate name and the name `backend` (`RESERVED_AGENT_NAME`).
+`AgentRegistry` holds the entries and re-reads config.yaml when it changes
+(the `TrustedGroups` pattern); an unreadable or invalid file means no key
+verifies, with one warning per change that carries the error's type only,
+never its text. `MultiKeyTokenVerifier` asks `AgentRegistry.verify` (every
+key compared with `compare_digest`, no early exit) for /mcp, and `_key_ok`
+does for /send, /typing and /events; an open /events stream re-checks its key
+after every wait (`EVENTS_HEARTBEAT`, 15 s, or a message) and ends if it no
+longer verifies. `save_config` writes `enabled` only when false. The `mode`
+in `get_signal_identity` and the empty-keys refusal still use the entries
+loaded at start. Never log a key or a config error's text from the live read.
+
 ## MCP usage (HTTP/SSE transport)
 
 The server uses the MCP streamable-HTTP transport. Every session requires a two-step handshake before calling tools:

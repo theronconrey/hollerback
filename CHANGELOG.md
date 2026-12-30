@@ -22,6 +22,7 @@ These changes are on `main` after 0.5.9 and in no release yet. Their goals (G8.5
 | With trust profiles bound, your own DM saying `explain`, or `explain <conversation>`, is answered by hollerback with the bindings or that binding's profile, like `status`. Other messages starting with the word still reach the agent. | Nothing. |
 | A permission prompt for a group that has a trust profile bound offers `yes <code> private`: the tool runs and that turn's reply comes to your DM instead of going to the group. | Nothing. |
 | A profile's `expires_after` is counted from the binding's first use, kept in `~/.local/state/hollerback/profile-first-use.json`. | Nothing. |
+| An `mcp.agents` entry takes `enabled: false`: its key is refused with HTTP 401 like an unknown one. The keys are re-read whenever `config.yaml` changes, so switching a key off or on, removing or adding one needs no restart, and an open `/events` stream of a key that stops verifying is closed within 15 seconds. If the changed file can't be read or its `mcp` section is invalid, every key is refused until it is fixed. See [Multi-agent access](docs/mcp-clients.md#multi-agent-access-party-line). | Nothing for the new setting. Config loading now refuses two `mcp.agents` entries with the same name, and an entry named `backend` (reserved): rename such an entry before upgrading, or the gateway won't start. Editing `config.yaml` while the gateway runs now takes effect on the keys at once, so a half-saved or invalid file locks every MCP client out until it is valid again. |
 
 ## 0.5.9 - 2026-12-24
 

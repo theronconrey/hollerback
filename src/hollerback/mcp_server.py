@@ -21,7 +21,6 @@ import asyncio
 import json
 import logging
 import re
-import secrets as _secrets
 import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -32,7 +31,9 @@ from mcp.server.auth.provider import AccessToken
 from mcp.server.auth.settings import AuthSettings
 from mcp.server.fastmcp import FastMCP
 
+from .agents import AgentRegistry
 from .channel_typing import GROUP_PREFIX
+from .config import AgentEntry
 from .signal_lint import detect_structural_markdown
 
 
@@ -110,20 +111,22 @@ class SendResult(TypedDict):
 
 log = logging.getLogger(__name__)
 
+EVENTS_HEARTBEAT = 15.0  # seconds between keepalives on an idle /events stream
+
 
 class MultiKeyTokenVerifier:
-    """Validates a Bearer token against a list of named agent keys."""
+    """Validates a Bearer token against the agent keys in an AgentRegistry,
+    which re-reads config.yaml: a disabled or removed key stops verifying."""
 
-    def __init__(self, agents: list[tuple[str, str]]):
-        self._agents = agents
+    def __init__(self, agents: list[tuple[str, str]], registry: AgentRegistry | None = None):
+        # no registry: the (name, key) pairs as given, never re-read
+        self._registry = registry or AgentRegistry(
+            None, [AgentEntry(name=n, key=k) for n, k in agents])
 
     async def verify_token(self, token: str) -> AccessToken | None:
-        # compare bytes: compare_digest raises TypeError on non-ASCII str
-        candidate = token.encode("utf-8", "surrogatepass")
-        for name, key in self._agents:
-            if _secrets.compare_digest(candidate, key.encode("utf-8")):
-                return AccessToken(token=token, client_id=name, scopes=[])
-        return None
+        # in a thread: the registry may re-read config.yaml
+        name = await asyncio.to_thread(self._registry.verify, token)
+        return None if name is None else AccessToken(token=token, client_id=name, scopes=[])
 
 
 def build_mcp_server(
@@ -138,6 +141,7 @@ def build_mcp_server(
     groups=None,
     guest_access=None,
     channel_typing=None,
+    registry: AgentRegistry | None = None,
 ) -> FastMCP:
     """
     Build and return a configured FastMCP instance.
@@ -153,6 +157,7 @@ def build_mcp_server(
                       send_signal_message tool description (always in context)
     groups:           groups.TrustedGroups (re-read live); None: no group is trusted
     channel_typing:   channel_typing.ChannelTyping behind POST /typing; None: it shows nothing
+    registry:         agents.AgentRegistry (re-read live) that verifies keys; None: `agents` as given
     """
     if not agents:
         raise ValueError(
@@ -168,7 +173,7 @@ def build_mcp_server(
     if agents:
         # an IPv6 address goes in brackets ("::" was an invalid URL before G8.9)
         base_url = f"http://[{host}]:{port}" if ":" in host else f"http://{host}:{port}"
-        token_verifier = MultiKeyTokenVerifier(agents)
+        token_verifier = MultiKeyTokenVerifier(agents, registry)
         auth_settings = AuthSettings(
             issuer_url=base_url,
             resource_server_url=base_url,
@@ -494,11 +499,15 @@ def build_mcp_server(
         rejected = await _transport_security.validate_request(request, is_post=request.method == "POST")
         if rejected is not None:
             return rejected
-        auth = request.headers.get("authorization", "")
-        token = auth[7:] if auth.lower().startswith("bearer ") else ""
-        if not token or await token_verifier.verify_token(token) is None:
+        if not await _key_ok(request):
             return JSONResponse({"error": "unauthorized"}, status_code=401)
         return None
+
+    async def _key_ok(request) -> bool:
+        """The request carries an agent key that verifies right now."""
+        auth = request.headers.get("authorization", "")
+        token = auth[7:] if auth.lower().startswith("bearer ") else ""
+        return bool(token) and await token_verifier.verify_token(token) is not None
 
     @mcp.custom_route("/send", methods=["POST"])
     async def send_route(request):
@@ -662,8 +671,14 @@ def build_mcp_server(
                         yield "event: overflow\ndata: {}\n\n"
                         return
                     try:
-                        m = await asyncio.wait_for(q.get(), timeout=15)
+                        m = await asyncio.wait_for(q.get(), timeout=EVENTS_HEARTBEAT)
                     except asyncio.TimeoutError:
+                        m = None
+                    # G9.2: a key disabled or removed since gets nothing more,
+                    # and its stream ends within one heartbeat
+                    if not await _key_ok(request):
+                        return
+                    if m is None:
                         yield ": keepalive\n\n"
                         continue
                     if m["seq"] <= last:
