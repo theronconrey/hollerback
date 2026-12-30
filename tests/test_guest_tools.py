@@ -376,7 +376,7 @@ def _group_mock(members):
     return s
 
 
-async def test_owner_group_turn_ok_only_when_all_members_trusted(tmp_path):
+async def test_owner_group_mode_turn_ok_only_when_all_members_trusted(tmp_path):
     def gw_with(members):
         g, _ = build(tmp_path, None, trusted=[GID])
         g._signal = _group_mock(members)
@@ -395,3 +395,50 @@ async def test_owner_group_turn_ok_only_when_all_members_trusted(tmp_path):
     assert await g._owner_group_turn_ok(GROUP_PREFIX + GID, CONTACT) is False
     # a DM is never an owner group turn
     assert await g._owner_group_turn_ok(OWNER, OWNER) is False
+
+
+
+def _owner_group_gateway(tmp_path, members, policy="pairing", allowed_users=None, own_aci=OWN_ACI):
+    store = GuestStore(tmp_path / "guests.json")
+    store.add(GUEST, None, "read")
+    g = Gateway(signal_account=ACCOUNT, pairing_path=tmp_path / "pairing.json", dm_policy=policy,
+                allowed_users=allowed_users, owner=OWNER, agent_backend=None,
+                trusted_groups=TrustedGroups(None, [GID]), guests=store)
+    g._signal = _group_mock(members)
+    g._signal.own_aci = own_aci
+    return g
+
+
+async def test_owner_group_mode_turn_ok_never_under_open_policy(tmp_path):
+    # dm_policy open lets everyone in; it makes nobody a contact. Before, every
+    # member counted as trusted there, strangers and guests included
+    g = _owner_group_gateway(tmp_path, [OWNER, CONTACT, OWN_ACI], policy="open")
+    assert g._trust.is_trusted(CONTACT, None) is True
+    assert await g._owner_group_turn_ok(GROUP_PREFIX + GID, OWNER) is False
+
+
+async def test_owner_group_mode_turn_ok_allowlisted_contact_counts_once_seen(tmp_path):
+    number = "+15550001111"
+    g = _owner_group_gateway(tmp_path, [OWNER, CONTACT, OWN_ACI], policy="allowlist", allowed_users=[number])
+    # which account holds a listed number is unknown until it sends a DM
+    assert await g._owner_group_turn_ok(GROUP_PREFIX + GID, OWNER) is False
+    g._trust.observe(CONTACT, number, dm=True)
+    assert await g._owner_group_turn_ok(GROUP_PREFIX + GID, OWNER) is True
+    # the number moves to another account: the old holder is no contact any more
+    g._trust.observe("dddddddd-0000-4000-8000-000000000004", number, dm=True)
+    assert await g._owner_group_turn_ok(GROUP_PREFIX + GID, OWNER) is False
+
+
+async def test_owner_group_mode_turn_ok_fails_closed(tmp_path):
+    conv = GROUP_PREFIX + GID
+    # the gateway's own account unknown: it can't be told apart from a stranger
+    g = _owner_group_gateway(tmp_path, [OWNER, CONTACT, OWN_ACI], own_aci=None)
+    assert await g._owner_group_turn_ok(conv, OWNER) is False
+    # the owner is not (seen as) a member
+    g = _owner_group_gateway(tmp_path, [CONTACT, OWN_ACI])
+    g._pairing.approve(g._pairing.request_code(CONTACT, None))
+    assert await g._owner_group_turn_ok(conv, OWNER) is False
+    # the membership lookup fails
+    g = _owner_group_gateway(tmp_path, [OWNER, OWN_ACI])
+    g._signal.list_groups = AsyncMock(side_effect=RuntimeError("signal-cli down"))
+    assert await g._owner_group_turn_ok(conv, OWNER) is False

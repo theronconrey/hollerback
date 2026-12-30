@@ -17,10 +17,16 @@ from typing import Literal
 import httpx
 import yaml
 
+from .profiles import ACTIONS as PROFILE_ACTIONS
+from .profiles import SURFACES as PROFILE_SURFACES
+from .profiles import conversation_key, looks_like_key
+
 DEFAULT_CONFIG_PATH = Path.home() / ".config" / "hollerback" / "config.yaml"
 _STATE = Path.home() / ".local" / "state" / "hollerback"
 # G8.9: the running gateway's MCP server state, for `hollerback doctor`
 MCP_STATUS_FILE = _STATE / "mcp-status.json"
+# when each trust profile binding was first used, for expires_after (G8.17)
+PROFILE_FIRST_USE_FILE = _STATE / "profile-first-use.json"
 
 DEFAULT_SIGNAL_CLI_HOST = "127.0.0.1"
 DEFAULT_SIGNAL_CLI_PORT = 8080
@@ -553,20 +559,43 @@ def _agent(ag: dict) -> AgentConfig:
                        shared_api_key_file=key_file, shared_inherit_env=shared_inherit)
 
 
-_PROFILE_SURFACES = {"dm", "group", "guest"}
-_PROFILE_ACTIONS = {"allow", "ask", "deny"}
+def _str_map(value) -> bool:
+    return isinstance(value, dict) and all(isinstance(k, str) and isinstance(v, str) for k, v in value.items())
+
+
+def _catalog_server(name, server) -> None:
+    """One agent.mcp_catalog entry, in the shape the agent's `mcpServers`
+    option takes: a command (with args and env) or a url (with headers).
+    Errors name the entry and the field, never a value: it holds a credential."""
+    where = f"agent.mcp_catalog.{name}"
+    if not isinstance(name, str) or not name or not isinstance(server, dict):
+        raise ValueError(f"agent.mcp_catalog entry {name!r} must be a name with a config mapping")
+    command, url = server.get("command"), server.get("url")
+    if (command is None) == (url is None):
+        raise ValueError(f"{where} needs either a command or a url")
+    if command is not None and (not isinstance(command, str) or not command):
+        raise ValueError(f"{where}.command must be a string (the program); its arguments go in args")
+    if url is not None and (not isinstance(url, str) or not url):
+        raise ValueError(f"{where}.url must be a string")
+    args = server.get("args", [])
+    if not isinstance(args, list) or not all(isinstance(a, str) for a in args):
+        raise ValueError(f"{where}.args must be a list of strings")
+    for key in ("env", "headers"):
+        if key in server and not _str_map(server[key]):
+            raise ValueError(f"{where}.{key} must be a mapping of strings to strings")
 
 
 def _profiles(ag: dict) -> tuple[dict[str, dict], dict[str, dict], dict[str, str]]:
     """G8.8: agent.mcp_catalog / agent.profiles / agent.profile_bindings,
-    validated. Surfaces are dm/group/guest; actions allow/ask/deny; a binding
-    must name a known profile and a profile only known catalog servers."""
+    validated; see profiles.py for what they do. A profile names only catalog
+    servers, surfaces dm/group/guest (all three when unset, never an empty
+    list) and allow/ask/deny per tool glob; a binding's key is a contact's ACI
+    or group:<id> and names a known profile."""
     catalog = ag.get("mcp_catalog") or {}
     if not isinstance(catalog, dict):
         raise ValueError("agent.mcp_catalog must be a mapping of server name to its config")
     for name, server in catalog.items():
-        if not isinstance(name, str) or not name or not isinstance(server, dict):
-            raise ValueError(f"agent.mcp_catalog entry {name!r} must be a name with a config mapping")
+        _catalog_server(name, server)
     profiles_raw = ag.get("profiles") or {}
     if not isinstance(profiles_raw, dict):
         raise ValueError("agent.profiles must be a mapping of profile name to its rules")
@@ -574,31 +603,40 @@ def _profiles(ag: dict) -> tuple[dict[str, dict], dict[str, dict], dict[str, str
     for name, prof in profiles_raw.items():
         if not isinstance(name, str) or not name or not isinstance(prof, dict):
             raise ValueError(f"agent.profiles entry {name!r} must be a name with a rules mapping")
+        where = f"agent.profiles.{name}"
         servers = prof.get("servers") or []
         if not isinstance(servers, list) or not all(isinstance(s, str) and s in catalog for s in servers):
-            raise ValueError(f"agent.profiles.{name}.servers must list names from agent.mcp_catalog, got {servers!r}")
-        surfaces = prof.get("surfaces") or ["dm", "group", "guest"]
-        if not isinstance(surfaces, list) or not all(s in _PROFILE_SURFACES for s in surfaces):
-            raise ValueError(f"agent.profiles.{name}.surfaces must be a subset of {sorted(_PROFILE_SURFACES)}, got {surfaces!r}")
+            raise ValueError(f"{where}.servers must list names from agent.mcp_catalog, got {servers!r}")
+        surfaces = prof.get("surfaces")
+        if surfaces is None:
+            surfaces = list(PROFILE_SURFACES)
+        if not isinstance(surfaces, list) or not surfaces or not all(s in PROFILE_SURFACES for s in surfaces):
+            raise ValueError(f"{where}.surfaces must list one or more of {', '.join(PROFILE_SURFACES)}, "
+                             f"got {surfaces!r}")
         tools = prof.get("tools") or {}
         if not isinstance(tools, dict):
-            raise ValueError(f"agent.profiles.{name}.tools must be a mapping of tool glob to allow/ask/deny")
+            raise ValueError(f"{where}.tools must be a mapping of tool glob to allow, ask or deny")
         for glob, action in tools.items():
-            if not isinstance(glob, str) or not glob or action not in _PROFILE_ACTIONS:
-                raise ValueError(f"agent.profiles.{name}.tools.{glob!r} must be allow, ask or deny, got {action!r}")
+            if not isinstance(glob, str) or not glob or action not in PROFILE_ACTIONS:
+                raise ValueError(f"{where}.tools.{glob!r} must be allow, ask or deny, got {action!r}")
         expires = prof.get("expires_after")
-        if expires is not None and (isinstance(expires, bool) or not isinstance(expires, (int, float)) or expires <= 0):
-            raise ValueError(f"agent.profiles.{name}.expires_after must be a positive number of seconds")
+        if expires is not None and (isinstance(expires, bool) or not isinstance(expires, (int, float))
+                                    or expires <= 0):
+            raise ValueError(f"{where}.expires_after must be a positive number of seconds")
         profiles[name] = {"servers": list(servers), "surfaces": list(surfaces),
-                          "tools": {g: a for g, a in tools.items()},
-                          "expires_after": expires}
+                          "tools": dict(tools), "expires_after": expires}
     bindings_raw = ag.get("profile_bindings") or {}
     if not isinstance(bindings_raw, dict):
         raise ValueError("agent.profile_bindings must be a mapping of conversation key to profile name")
     bindings: dict[str, str] = {}
     for key, prof in bindings_raw.items():
-        if not isinstance(key, str) or not key or prof not in profiles:
+        if not isinstance(key, str) or not looks_like_key(key.strip()):
+            raise ValueError(f"agent.profile_bindings key {key!r} must be a contact's ACI or group:<group id>")
+        if prof not in profiles:
             raise ValueError(f"agent.profile_bindings.{key!r} must name a profile from agent.profiles, got {prof!r}")
+        key = conversation_key(key)
+        if key in bindings:
+            raise ValueError(f"agent.profile_bindings has {key!r} more than once")
         bindings[key] = prof
     return catalog, profiles, bindings
 

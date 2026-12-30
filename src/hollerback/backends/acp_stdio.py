@@ -19,7 +19,7 @@ import logging
 import os
 import shutil
 import stat
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from types import SimpleNamespace
 from importlib.metadata import version as _pkg_version
 from pathlib import Path
@@ -41,6 +41,7 @@ from ..config import path_contains
 from ..session_map import SessionStore
 from ..signal_lint import flatten_markdown
 from . import AGENT_DECLINED_REPLY, AGENT_NO_ANSWER_REPLY, ALLOW_UNCACHED, PermissionCallback, PermissionRequest
+from ..profiles import SessionProfile
 
 log = logging.getLogger(__name__)
 
@@ -71,11 +72,13 @@ REFUSAL_SEVERITIES = ("warning", "error")
 # and start nothing.
 SHARED_TOOLS = ("Read", "Glob", "Grep", "Write", "Edit", "NotebookEdit", "Bash",
                 "WebFetch", "WebSearch", "TaskCreate", "TaskGet", "TaskList", "TaskUpdate")
+ALL_MCP_TOOLS = "mcp__*"
+ProfileResolver = Callable[[str, "str | None"], Awaitable["SessionProfile | None"]]
 SHARED_DISALLOWED_TOOLS = ("Agent", "Task", "SendMessage", "TaskOutput", "TaskStop", "Monitor",
                            "Workflow", "CronCreate", "CronDelete", "CronList", "ScheduleWakeup",
                            "RemoteTrigger", "EnterWorktree", "ExitWorktree",
                            # G8.3: every MCP tool (the SDK's server-level spec)
-                           "mcp__*")
+                           ALL_MCP_TOOLS)
 # G8.3: no MCP servers and none of the owner's claude.ai connectors either.
 # ENABLE_CLAUDEAI_MCP_SERVERS=0 makes the CLI skip the connector fetch
 # ("[claudeai-mcp] Disabled via env var"); with it, strictMcpConfig (only the
@@ -243,8 +246,12 @@ class AcpStdioBackend:
                  unsandboxed_warning: str | None = None):
         if not command:
             raise ValueError("agent.command is required for agent.backend acp-stdio")
-        self._profile_resolver = None  # G8.8, set via set_profile_resolver
-        self._turn_profiles: dict[str, dict] = {}  # conversation -> profile for the running turn
+        # G8.8: trust profiles. The resolver says which profile a turn gets;
+        # _turn_profile holds it while the turn runs, and _opened_with the
+        # fingerprint of the profile each session was opened with ("" for none)
+        self._profile_resolver: ProfileResolver | None = None
+        self._turn_profile: dict[str, SessionProfile] = {}
+        self._opened_with: dict[str, str] = {}
         self._command = [str(Path(command[0]).expanduser()), *command[1:]]
         self._cwd = str(Path(cwd).expanduser()) if cwd else str(Path.home())
         self._env = dict(env) if env is not None else \
@@ -290,7 +297,7 @@ class AcpStdioBackend:
         self._can_load = self._can_resume = self._can_list = False
         self._listed_cache: dict[str, set[str]] = {}  # cwd -> the agent's session ids there
         self._wanted_mode: dict[str, str] = {}  # session id -> the mode it must stay in
-        self._modes_cache: dict[str, object] = {}  # session id -> the modes its creation reported
+        self._available_modes: dict[str, tuple[str, ...]] = {}  # session id -> the mode ids the agent offers
         self._reopen_failures: dict[str, int] = {}
         self._cancel_before_start: set[str] = set()  # cancelled while its session was opening
         self._asking: dict[str, set[asyncio.Task]] = {}  # session id -> open permission asks
@@ -343,26 +350,45 @@ class AcpStdioBackend:
     def _key(self, cwd: str, *marker: str) -> str:
         return json.dumps([self._namespace, self._command, cwd, *marker])
 
-    def set_profile_resolver(self, resolver) -> None:
-        """G8.8: resolver(conversation, sender) -> (maybe awaitable) {"servers":
-        {name: cfg}, "tools": {glob: action}} for the conversation's bound trust
-        profile, or None."""
+    def set_profile_resolver(self, resolver: ProfileResolver | None) -> None:
+        """G8.8: resolver(conversation, sender) gives the trust profile a turn
+        gets (a profiles.SessionProfile), or None for none."""
         self._profile_resolver = resolver
+
+    async def _resolve_profile(self, conversation: str, sender: str | None) -> SessionProfile | None:
+        """The trust profile for this turn. The owner's DM never has one, and
+        a resolver that fails means none (fail closed)."""
+        if self._profile_resolver is None or self._is_owner_dm(conversation):
+            return None
+        try:
+            return await self._profile_resolver(conversation, sender)
+        except Exception as e:
+            log.error("Trust profile lookup failed for %s (%s): no profile for this turn", conversation[:16], e)
+            return None
+
+    def _profile_mark(self, conversation: str) -> str:
+        profile = self._turn_profile.get(conversation)
+        return profile.fingerprint() if profile is not None else ""
 
     def _session_meta(self, conversation: str) -> dict:
         """The _meta of session/new, resume and load for the conversation: the
         owner's DM gets none (all the agent's tools); every other conversation
         gets the restricted tool set (G6.12) and no MCP servers or connectors
-        (G8.3) — unless a trust profile is bound to it (G8.8), which adds the
-        profile's catalog servers and strips its deny-listed tools."""
+        (G8.3). With a trust profile for the turn that opens the session
+        (G8.8), `mcpServers` holds the profile's catalog servers, and those
+        only: strictMcpConfig still keeps every other server out and the
+        connectors stay off. The blanket ban on MCP tools is then lifted, since
+        it would remove the profile's own, and the profile's `deny` rules are
+        added to the disallowed tools. The session stays in its asking mode."""
         if self._is_owner_dm(conversation):
             return {}
-        profile = self._turn_profiles.get(conversation)
-        servers = dict(profile["servers"]) if profile else {}
-        disallowed = list(SHARED_DISALLOWED_TOOLS)
-        if profile:
-            # deny wins: stripped from the session's tool set entirely
-            disallowed += [g for g, a in profile["tools"].items() if a == "deny"]
+        profile = self._turn_profile.get(conversation)
+        if profile is None:
+            servers: dict = {}
+            disallowed = list(SHARED_DISALLOWED_TOOLS)
+        else:
+            servers = {name: dict(cfg) for name, cfg in profile.servers.items()}
+            disallowed = [t for t in SHARED_DISALLOWED_TOOLS if t != ALL_MCP_TOOLS] + list(profile.deny)
         return {"claudeCode": {"options": {
             "tools": list(SHARED_TOOLS),
             "disallowedTools": disallowed,
@@ -410,12 +436,10 @@ class AcpStdioBackend:
         # a DM's conversation is the sender's ACI; a group's is "group:<id>"
         return self._owner is not None and conversation.strip().lower() == self._owner
 
-    def _mode_for(self, conversation: str, owner_turn: bool = False) -> str:
-        # G8.5: the owner's turn in an all-trusted group gets the owner's mode
-        # for that turn; every other conversation gets the prompting mode.
-        if self._is_owner_dm(conversation) or owner_turn:
-            return self._owner_permission_mode
-        return self._permission_mode
+    def _mode_for(self, conversation: str) -> str:
+        """The mode a conversation's session is kept in. The owner's turn in a
+        group may leave it for that turn (G8.5: _enter_owner_mode)."""
+        return self._owner_permission_mode if self._is_owner_dm(conversation) else self._permission_mode
 
     def _mode_setting(self, conversation: str | None) -> str:
         if conversation is not None and self._is_owner_dm(conversation):
@@ -649,7 +673,8 @@ class AcpStdioBackend:
         self._can_list = getattr(sc, "list", None) is not None
         self._listed_cache = {}
         self._wanted_mode.clear()
-        self._modes_cache.clear()
+        self._available_modes.clear()
+        self._opened_with.clear()
         log.info("ACP agent started: %s (protocol %s)", self._label(), init.protocol_version)
 
     async def _wait_exit(self, proc, exited: asyncio.Event) -> None:
@@ -705,6 +730,17 @@ class AcpStdioBackend:
 
     async def _session(self, conn, exited: asyncio.Event, conversation: str) -> str:
         sid = self._sessions.get(conversation)
+        mark = self._profile_mark(conversation)
+        if sid is not None and self._opened_with.get(sid, "") != mark:
+            # G8.8: opened with other MCP servers than this turn may have (another
+            # sender's surface, an expired or changed profile). Never reuse it as
+            # it is: reopen it with this turn's servers, or start a new one.
+            log.info("Reopening the agent session for %s: its trust profile differs for this turn",
+                     conversation[:16])
+            self._sessions.pop(conversation, None)
+            self._conversation_of.pop(sid, None)
+            self._opened_with.pop(sid, None)
+            sid = None
         if sid is None:
             try:
                 sid = await self._reopen(conn, conversation)
@@ -720,6 +756,7 @@ class AcpStdioBackend:
                 raise AgentExited("the connection to the agent closed") from e
             self._sessions[conversation] = sid
             self._conversation_of[sid] = conversation
+            self._opened_with[sid] = mark
         return sid
 
     async def prompt(self, conversation: str, text: str, sender: str | None = None,
@@ -729,25 +766,32 @@ class AcpStdioBackend:
         self._cancel_before_start.discard(conversation)
         self._check_serves(conversation)
         conn, exited = await self._ensure_running()
-        # G8.8: resolve the conversation's bound trust profile for this turn
-        # before the session is (re)opened, so its servers and deny-list apply
-        if self._profile_resolver is not None:
-            resolved = self._profile_resolver(conversation, sender)
-            if asyncio.iscoroutine(resolved):
-                resolved = await resolved
-            if resolved:
-                self._turn_profiles[conversation] = resolved
-        sid = await self._session(conn, exited, conversation)
-        # G8.5: the owner's turn in an all-trusted group runs in the owner's
-        # mode for this turn only; restored in the finally below.
-        turn_mode = self._mode_for(conversation, owner_turn)
-        switched = turn_mode != self._wanted_mode.get(sid)
-        if switched:
-            await self._switch_mode(conn, sid, turn_mode)
-        if conversation in self._cancel_before_start:
-            # cancelled while the session was being opened: don't start the turn
-            self._cancel_before_start.discard(conversation)
-            return None
+        # G8.8: this turn's trust profile, in place before the session is
+        # opened or reused, and gone when the turn is over however it ends
+        profile = await self._resolve_profile(conversation, sender)
+        if profile is not None:
+            self._turn_profile[conversation] = profile
+        else:
+            self._turn_profile.pop(conversation, None)
+        try:
+            sid = await self._session(conn, exited, conversation)
+            if conversation in self._cancel_before_start:
+                # cancelled while the session was being opened: don't start the turn
+                self._cancel_before_start.discard(conversation)
+                return None
+            # G8.5: the owner's turn in a group of their own contacts runs in
+            # the owner's mode, for this turn only
+            owner_mode = owner_turn and await self._enter_owner_mode(conn, sid, conversation)
+            try:
+                return await self._turn(conn, exited, conversation, sid, text)
+            finally:
+                if owner_mode:
+                    await self._leave_owner_mode(conn, sid, conversation)
+        finally:
+            self._turn_profile.pop(conversation, None)
+
+    async def _turn(self, conn, exited: asyncio.Event, conversation: str, sid: str, text: str) -> str | None:
+        """One prompt in an open session: the reply text, or None."""
         chunks: list[str] = []
         self._collecting[sid] = chunks
         self._cut_pending.discard(sid)
@@ -771,15 +815,6 @@ class AcpStdioBackend:
                 exited.set()  # the stream is gone; the next turn starts a new process
                 raise AgentExited("the connection to the agent closed during the turn") from e
         finally:
-            self._turn_profiles.pop(conversation, None)
-            if switched:
-                # G8.5: the owner's group turn is over; the session goes back to
-                # its conversation's mode. A dead connection can't be switched;
-                # _mode_changed re-asserts the wanted mode on the next turn.
-                try:
-                    await self._switch_mode(conn, sid, self._mode_for(conversation))
-                except Exception:
-                    pass
             died.cancel()
             if not turn.done():
                 turn.cancel()
@@ -941,22 +976,50 @@ class AcpStdioBackend:
         self._reopen_failures[conversation] = n
         raise RuntimeError(f"could not reopen the agent session ({error}); try again") from error
 
-    async def _switch_mode(self, conn, sid: str, wanted: str) -> None:
-        """G8.5: put an existing session in `wanted` for one turn (the owner's
-        turn in an all-trusted group), or back to its conversation's mode. Same
-        fail-closed rules as _set_mode; a session whose mode list is unknown is
-        left as the agent set it."""
-        self._wanted_mode[sid] = wanted
-        if not wanted or wanted == KEEP_AGENT_MODE:
-            return
-        modes = self._modes_cache.get(sid)
-        if modes is None or modes.current_mode_id == wanted:
-            return
-        if wanted not in [m.id for m in modes.available_modes]:
-            raise PermissionModeError(
-                f"mode {wanted!r} is not one of the agent's modes "
-                f"({', '.join(m.id for m in modes.available_modes)})")
-        await conn.set_session_mode(session_id=sid, mode_id=wanted)
+    async def _enter_owner_mode(self, conn, sid: str, conversation: str) -> bool:
+        """G8.5: put a group's session in the owner's mode for the owner's
+        turn. False, leaving the session in its own (asking) mode, when there
+        is nothing to switch to: the two modes are the same, either is "agent"
+        (no mode of ours to set or to go back to), or the agent doesn't offer
+        the owner's mode. Whoever gets True must call _leave_owner_mode."""
+        owner_mode, own_mode = self._owner_permission_mode, self._mode_for(conversation)
+        if not owner_mode or not own_mode or owner_mode == own_mode or KEEP_AGENT_MODE in (owner_mode, own_mode):
+            return False
+        if owner_mode not in self._available_modes.get(sid, ()):
+            log.warning("The agent doesn't offer mode %r for session %s: the owner's turn in %s asks as usual",
+                        owner_mode, sid, conversation[:16])
+            return False
+        self._wanted_mode[sid] = owner_mode  # a switch the agent reports meanwhile is judged against this
+        try:
+            await conn.set_session_mode(session_id=sid, mode_id=owner_mode)
+        except BaseException:
+            await self._leave_owner_mode(conn, sid, conversation)  # whatever mode it is in now
+            raise
+        return True
+
+    async def _leave_owner_mode(self, conn, sid: str, conversation: str) -> None:
+        """Put the session back in its conversation's mode after the owner's
+        turn, always by asking the agent (what we last knew of its mode may be
+        stale). If that can't be confirmed, for any reason including this task
+        being cancelled, the session is never used again: the next turn gets a
+        new one, which starts in the asking mode."""
+        own_mode = self._mode_for(conversation)
+        self._wanted_mode[sid] = own_mode
+        restored = False
+        try:
+            await conn.set_session_mode(session_id=sid, mode_id=own_mode)
+            restored = True
+        except Exception as e:
+            log.error("Could not put session %s back in mode %r after the owner's turn (%s)", sid, own_mode, e)
+        finally:
+            if not restored:
+                # no awaits here: this must also hold while being cancelled
+                if self._sessions.get(conversation) == sid:
+                    del self._sessions[conversation]
+                self._conversation_of.pop(sid, None)
+                self._opened_with.pop(sid, None)
+                self._abandoned.add(sid)
+                log.warning("Session %s may still be in the owner's mode: it will not be reused", sid)
 
     async def _set_mode(self, conn, resp, conversation: str) -> None:
         """Put a new or reopened session in its conversation's mode before its
@@ -967,7 +1030,7 @@ class AcpStdioBackend:
         # recorded first: a mode switch reported while this runs is undone too
         self._wanted_mode[resp.session_id] = wanted
         if modes is not None:
-            self._modes_cache[resp.session_id] = modes
+            self._available_modes[resp.session_id] = tuple(m.id for m in modes.available_modes)
         if not wanted or wanted == KEEP_AGENT_MODE:
             return
         if modes is None:

@@ -74,14 +74,16 @@ class PermissionBroker:
     def __init__(self, owner_aci: str | None, send: SendToOwner,
                  timeout: float = PERMISSION_TIMEOUT,
                  describe_sender: DescribeSender = _default_describe,
-                 share_private: bool = False, on_private=None):
+                 offers_private: Callable[[str], bool] | None = None,
+                 on_private: Callable[[str], None] | None = None):
         self._owner = owner_aci.lower() if owner_aci else None
         self._send = send
         self._timeout = timeout
         self._describe = describe_sender
-        # G8.17: group turns with a bound trust profile may be allowed with
-        # "private": the tool runs, the result is not shared with the group
-        self._share_private = share_private
+        # G8.17: offers_private(conversation) says a request from there may be
+        # answered "yes <code> private": the tool runs and on_private(conversation)
+        # is told, so that turn's reply is kept out of the conversation
+        self._offers_private = offers_private
         self._on_private = on_private
         self._pending: dict[str, _Pending] = {}
         # codes that timed out or were withdrawn: a late answer gets told so
@@ -203,17 +205,13 @@ class PermissionBroker:
             hidden = len(detail) - DETAIL_LIMIT
             detail = detail[:DETAIL_LIMIT] + f" [... {hidden} more characters not shown]"
             cut = "\nOnly part of the input is shown. Allowing allows all of it."
-        if self._share_private and req.conversation.startswith("group:"):
-            answer = (f"Reply yes to allow and share with the group, "
-                      f"yes {code} private to allow but keep the result private, "
-                      f"or no to deny (request {code}).")
-        elif alone:
+        if alone:
             answer = f"Reply yes to allow or no to deny (request {code})."
         else:
             answer = (f"Reply yes or no to this message (request {code}): "
                       "more than one request is open.")
-        if self._share_private and req.conversation.startswith("group:") and not alone:
-            answer += " Add 'private' to run without sharing the result with the group."
+        if self._private_offered(req.conversation):
+            answer += f" To allow it but keep this turn's reply out of the group, reply yes {code} private."
         if req.requested_by:
             who = f"{who}, for {_one_line(req.requested_by, 60)}"
         text = (f"Agent request (conversation with {who}): use {tool}."
@@ -235,8 +233,7 @@ class PermissionBroker:
             return False
         m = _VERDICT.fullmatch(text)
         if m:
-            return self._answer_code(m.group(2).lower(), m.group(1), "code",
-                                     private=bool(m.group(3)) and self._share_private)
+            return self._answer_code(m.group(2).lower(), m.group(1), "code", private=bool(m.group(3)))
         m = _BARE.fullmatch(text)
         if not m or quotes_other:
             return False
@@ -254,14 +251,24 @@ class PermissionBroker:
             self._notify(f"Request {code} {closed[0]}, so nothing was approved. "
                          "The agent was told no.")
             return True
-        self._pending.pop(code)
         allowed = word.lower().startswith("y")
+        if private and not self._private_offered(p.conversation):
+            # asked to keep a reply private where that can't be done: deciding
+            # anyway would share what the owner meant to keep back
+            self._notify(f"Request {code}: private isn't available for that conversation, so nothing "
+                         f"was decided. Reply yes {code} or no {code}.")
+            return True
+        self._pending.pop(code)
+        if private and allowed:
+            self._on_private(p.conversation)  # before the agent hears the answer
         p.answer.set_result(allowed)
         self._last_answered = time.monotonic()
-        self._log_decision(code, p, allowed, how)
-        if private and allowed and self._on_private is not None:
-            self._on_private(p.conversation)  # G8.17: run, but keep the result out of the group
+        self._log_decision(code, p, allowed, how + ", private" if private and allowed else how)
         return True
+
+    def _private_offered(self, conversation: str) -> bool:
+        return (self._offers_private is not None and self._on_private is not None
+                and self._offers_private(conversation))
 
     def _take_quoted(self, quote_ts: int, word: str) -> bool:
         """A yes/no sent as a reply answers the prompt it quotes. A reply to

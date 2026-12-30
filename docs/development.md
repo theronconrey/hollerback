@@ -35,6 +35,7 @@ src/hollerback/
 ├── message_buffer.py  # in-memory per-sender message buffer
 ├── mcp_server.py      # MCP HTTP server + per-agent Bearer auth, /events and /send for the channel
 ├── pairing.py         # sender pairing handshake, approvals keyed on ACI
+├── profiles.py        # trust profiles: catalog servers bound to conversations, expiry, explain
 ├── session_map.py     # SessionStore: each conversation's agent session, kept across restarts
 ├── signal_client.py   # signal-cli HTTP client (send, typing, receipts, SSE)
 ├── signal_lint.py     # rejects structural Markdown in outgoing messages

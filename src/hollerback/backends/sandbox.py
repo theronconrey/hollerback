@@ -1167,6 +1167,7 @@ class SandboxedBackend:
         self._unavailable = unavailable
         self._shared = None
         self._ask = None
+        self._profile_resolver = None
         self._owner_started = False
 
     @property
@@ -1212,7 +1213,9 @@ class SandboxedBackend:
                 b.set_permission_callback(ask_permission)
 
     def set_profile_resolver(self, resolver) -> None:
-        # G8.8: only the shared (non-owner) backend resolves profiles
+        # G8.8: only the shared (non-owner) backend has trust profiles. It is
+        # made in start(), so the resolver is kept for it (as _ask is).
+        self._profile_resolver = resolver
         if self._shared is not None and hasattr(self._shared, "set_profile_resolver"):
             self._shared.set_profile_resolver(resolver)
 
@@ -1253,6 +1256,8 @@ class SandboxedBackend:
         shared = self._make_shared(env, argv, box.shared_cwd)
         if self._ask is not None and hasattr(shared, "set_permission_callback"):
             shared.set_permission_callback(self._ask)
+        if self._profile_resolver is not None and hasattr(shared, "set_profile_resolver"):
+            shared.set_profile_resolver(self._profile_resolver)
         try:
             await shared.start()
         except BaseException:

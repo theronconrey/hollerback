@@ -21,7 +21,8 @@ from hollerback.session_map import SessionStore
 from test_guest_tools import GID, GUEST, OWNER, CONTACT, build, gmsg, until
 
 FAKE = str(Path(__file__).parent / "fixtures" / "fake_acp_agent.py")
-ENV = ["FAKE_ACP_LOG", "FAKE_ACP_STATE", "FAKE_ACP_MODESET", "FAKE_ACP_CAPS"]
+ENV = ["FAKE_ACP_LOG", "FAKE_ACP_STATE", "FAKE_ACP_MODESET", "FAKE_ACP_CAPS",
+       "FAKE_ACP_START_MODE", "FAKE_ACP_SETMODE_FAIL"]
 GROUP = "group:" + GID
 
 
@@ -598,5 +599,66 @@ async def test_owner_group_mode_owner_turn_restored_even_when_turn_fails(env):
             assert await turn(b2, GROUP, "mode") == "default"  # a fresh process starts in its own mode
         finally:
             await b2.close()
+    finally:
+        await b.close()
+
+
+async def test_owner_group_mode_restored_when_the_session_started_in_its_own_mode(env, monkeypatch):
+    # claude-agent-acp starts a session in "default", the mode a group's
+    # session is kept in. What the agent reported when the session was made
+    # says nothing about its mode after the owner's turn: it must be set back
+    monkeypatch.setenv("FAKE_ACP_START_MODE", "default")
+    b = env.backend()
+    await b.start()
+    try:
+        assert await turn(b, GROUP, "mode") == "default"
+        assert await asyncio.wait_for(b.prompt(GROUP, "mode", sender=OWNER, owner_turn=True), 30) == "acceptEdits"
+        assert await asyncio.wait_for(b.prompt(GROUP, "mode", sender=CONTACT), 30) == "default"
+        assert [e["mode"] for e in env.events("set_mode")] == ["acceptEdits", "default"]
+    finally:
+        await b.close()
+
+
+async def test_owner_group_mode_session_dropped_when_it_cant_be_set_back(env, monkeypatch):
+    # fail closed: a session that may still be in the owner's mode is never
+    # used for the next turn
+    monkeypatch.setenv("FAKE_ACP_START_MODE", "default")
+    monkeypatch.setenv("FAKE_ACP_SETMODE_FAIL", "default")
+    b = env.backend()
+    await b.start()
+    try:
+        assert await asyncio.wait_for(b.prompt(GROUP, "mode", sender=OWNER, owner_turn=True), 30) == "acceptEdits"
+        first = env.events("new_session")[0]["session"]
+        assert first in b._abandoned and GROUP not in b._sessions
+        assert await asyncio.wait_for(b.prompt(GROUP, "mode", sender=CONTACT), 30) == "default"
+        sessions = [e["session"] for e in env.events("new_session")]
+        assert len(sessions) == 2 and sessions[1] != first  # a new session, not the old one resumed
+    finally:
+        await b.close()
+
+
+@pytest.mark.parametrize("owner_mode, mode", [
+    ("bypassEverything", None),   # not a mode the agent offers
+    ("agent", None),              # "keep the agent's own": nothing to switch to
+    ("default", None),            # the same as the group's own mode
+])
+async def test_owner_group_mode_not_entered_keeps_asking(env, owner_mode, mode):
+    b = env.backend(owner_mode=owner_mode, mode=mode)
+    await b.start()
+    try:
+        assert await asyncio.wait_for(b.prompt(GROUP, "mode", sender=OWNER, owner_turn=True), 30) == "default"
+        assert [e["mode"] for e in env.events("set_mode")] == ["default"]  # only at creation
+    finally:
+        await b.close()
+
+
+async def test_owner_group_mode_never_for_a_dm_or_without_the_flag(env):
+    b = env.backend()
+    await b.start()
+    try:
+        # owner_turn is the gateway's decision; without it a group turn asks
+        assert await asyncio.wait_for(b.prompt(GROUP, "mode", sender=OWNER), 30) == "default"
+        # a contact's DM keeps its own mode whatever the flag says about the turn
+        assert await asyncio.wait_for(b.prompt(CONTACT, "mode", sender=CONTACT, owner_turn=False), 30) == "default"
     finally:
         await b.close()

@@ -88,7 +88,8 @@ class AgentRouter:
                  is_allowed: IsAllowed = _always, typing: Typing | None = None,
                  progress_after: float = PROGRESS_AFTER, progress_every: float = PROGRESS_EVERY,
                  progress_max: int = PROGRESS_MAX, send_note: SendReply | None = None,
-                 owner_turn_ok: "Callable[[str, str], Awaitable[bool]] | None" = None):
+                 owner_turn_ok: "Callable[[str, str], Awaitable[bool]] | None" = None,
+                 turn_done: "Callable[[str], None] | None" = None):
         """`is_allowed(conversation, sender)` is asked before every turn and
         before every reply, so a sender (or group) revoked meanwhile neither
         reaches the agent nor hears back. `typing(conversation, on)`, if
@@ -112,6 +113,9 @@ class AgentRouter:
         # G8.5: owner_turn_ok(conversation, sender) says the sender is the owner
         # in an all-trusted group, so the turn may run in the owner's mode
         self._owner_turn_ok = owner_turn_ok
+        # turn_done(conversation) is called once a turn that started is over
+        # and its reply, if any, has been sent: per-turn state ends here
+        self._turn_done = turn_done
         self._typing = typing
         self._progress_after = progress_after
         self._progress_every = progress_every
@@ -241,6 +245,8 @@ class AgentRouter:
                 log.info("Not sending agent reply to %s: no longer trusted", conversation)
         finally:
             self._stop_notes(notes)
+            if self._turn_done is not None:
+                self._turn_done(conversation)
             if typing is not None:
                 await self._stop_typing(conversation, typing)
 

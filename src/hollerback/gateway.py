@@ -26,6 +26,7 @@ from .pairing import (
     PairingStore,
 )
 from .backends import ALLOW_UNCACHED
+from .profiles import TrustProfiles
 from .agent_router import PROGRESS_AFTER, PROGRESS_EVERY, PROGRESS_MAX, AgentRouter
 from .backends import AgentBackend
 from .channel_typing import GROUP_PREFIX, ChannelTyping
@@ -48,7 +49,8 @@ GUEST_DM_MESSAGE = "I only talk with you in the groups we share. Mention me ther
 GUEST_DM_REPLY_INTERVAL = 600.0  # seconds between two such replies to one guest
 
 STATUS_COMMAND = "status"  # the owner's DM, trimmed and lower-cased: the gateway's own report (G8.6)
-EXPLAIN_COMMAND = "explain"  # G8.17: the owner's DM, optionally + a conversation key: the bound trust profile
+EXPLAIN_COMMAND = "explain"  # G8.17: the owner's DM, alone or with a conversation key: the bound trust profile
+PRIVATE_REPLY_PREFIX = "Kept private (group turn): "
 
 OPEN_GROUPS_WARNING = ("dm_policy is open and groups are trusted: under open everyone counts as "
                        "trusted, so ANY member of a trusted group who addresses the gateway is heard")
@@ -103,9 +105,8 @@ class Gateway:
         group_prefix: str | None = None,
         guests=None,  # guests.GuestStore; None: no guests. Never consulted for a DM
         mcp_status_path: Path | None = None,  # where the MCP server's state is written for doctor
-        profiles_cfg: tuple[dict, dict, dict] | None = None,  # G8.8: (catalog, profiles, bindings)
+        profiles=None,  # profiles.TrustProfiles; None: no trust profiles (G8.8)
     ):
-        self._profiles_cfg = profiles_cfg  # G8.8: (catalog, profiles, bindings) or None
         if mcp_enabled and not mcp_agents:
             raise ValueError(
                 "MCP is enabled but mcp.agents is empty, so the MCP server would run without "
@@ -126,10 +127,12 @@ class Gateway:
         self._requests = GuestRequests() if guests is not None and self._owner else None
         # per-group intake queues (see _handle_group), dropped when idle
         self._group_locks: dict[str, asyncio.Lock] = {}
-        # G8.8: (mcp_catalog, profiles, profile_bindings) from agent config;
-        # set from profiles_cfg at the top of __init__
-        self._profile_first_use: dict[str, float] = {}  # binding key -> monotonic first use (expiry)
-        self._private_turns: set[str] = set()  # G8.17: group turns whose result stays off the group
+        self._profiles = profiles if profiles is not None else TrustProfiles(None, None, None)
+        for warning in self._profiles.warnings():
+            log.warning("%s", warning)
+        # G8.17: conversations whose running turn's reply goes to the owner's
+        # DM, not the conversation; cleared when the turn ends (_turn_done)
+        self._private_turns: set[str] = set()
         self._group_lock_users: dict[str, int] = {}
 
         pairing_store: PairingStore | None = None
@@ -165,6 +168,7 @@ class Gateway:
         self._router = AgentRouter(agent_backend, self._send_agent_reply, agent_busy,
                                    is_allowed=self._agent_sender_trusted,
                                    owner_turn_ok=self._owner_group_turn_ok,
+                                   turn_done=self._turn_done,
                                    typing=self._send_typing if agent_typing else None,
                                    progress_after=progress_after, progress_every=progress_every,
                                    progress_max=progress_max, send_note=self._send_progress_note) \
@@ -181,8 +185,8 @@ class Gateway:
             from .agent_permissions import PermissionBroker
             self._broker = PermissionBroker(owner, self._send_to_owner, timeout=permission_timeout,
                                             describe_sender=self._describe_sender,
-                                            share_private=self._profiles_cfg is not None,
-                                            on_private=lambda conv: self._private_turns.add(conv))
+                                            offers_private=self._offers_private,
+                                            on_private=self._private_turns.add)
             if hasattr(agent_backend, "set_permission_callback"):
                 agent_backend.set_permission_callback(self._ask_permission)
         if agent_backend is not None and hasattr(agent_backend, "set_profile_resolver"):
@@ -493,10 +497,11 @@ class Gateway:
                 # turn, not a verdict; built from memory only (under the lock)
                 log.info("Owner asked for status")
                 status_reply = self._status_report()
-            elif trusted and self._is_explain(aci, text):
-                # G8.17: the owner asking what a conversation's trust profile can do
+            elif trusted and (explain := self._explain_request(aci, text)) is not None:
+                # G8.17: the owner asking what a conversation's trust profile
+                # can do: answered by the gateway like status
                 log.info("Owner asked for explain")
-                status_reply = self._explain_report(text.strip().split(None, 1)[1] if " " in text.strip() else None)
+                status_reply = self._profiles.explain(explain or None)
             elif not trusted:
                 try:
                     code = await asyncio.to_thread(self._pairing.request_code, aci, number)
@@ -754,71 +759,76 @@ class Gateway:
         return self._requests.describe(r, ans.tools)
 
     async def _profile_surface(self, conversation: str, sender: str | None) -> str | None:
-        """The sender's surface for profile overlap: "dm" for a contact's DM,
-        "group" for the owner/a contact in a group, "guest" for a guest."""
-        if conversation.startswith(GROUP_PREFIX):
-            role = await self._group_role(conversation[len(GROUP_PREFIX):], sender or "",
-                                          self._agent_numbers.get(sender or ""))
-            return {"owner": "group", "contact": "group", "guest": "guest"}.get(role or "")
-        return "dm"
+        """The surface the sender is on, for a profile's `surfaces`: "dm" in a
+        contact's DM; in a group, "group" for the owner or a contact and
+        "guest" for a guest. None when the sender isn't heard there now."""
+        if not conversation.startswith(GROUP_PREFIX):
+            return "dm"
+        if not sender:
+            return None
+        role = await self._group_role(conversation[len(GROUP_PREFIX):], sender,
+                                      self._agent_numbers.get(sender))
+        return {"owner": "group", "contact": "group", "guest": "guest"}.get(role or "")
 
-    async def _profile_for(self, conversation: str, sender: str | None = None) -> dict | None:
-        """G8.8: the trust profile bound to this conversation, intersected with
-        the sender's surface, resolved to catalog server configs. None: no
-        binding, or the sender's surface is not in the profile (fail closed)."""
-        if self._profiles_cfg is None or self._is_owner_conversation(conversation):
+    async def _profile_for(self, conversation: str, sender: str | None = None):
+        """G8.8: the trust profile this turn gets (a profiles.SessionProfile),
+        or None: no binding, the owner's own DM, the sender's surface not
+        covered, the binding expired, or anything that can't be resolved."""
+        if not self._profiles or self._is_owner_conversation(conversation):
             return None
-        catalog, profiles, bindings = self._profiles_cfg
-        name = bindings.get(conversation)
-        prof = profiles.get(name) if name else None
-        if prof is None:
+        try:
+            surface = await self._profile_surface(conversation, sender)
+            return await asyncio.to_thread(self._profiles.resolve, conversation, surface)
+        except Exception as e:  # fail closed: a turn without the profile's servers
+            log.error("Could not resolve the trust profile for %s: %s", conversation[:16], e)
             return None
-        expires = prof.get("expires_after")
-        if isinstance(expires, (int, float)) and not isinstance(expires, bool) and expires > 0:
-            first = self._profile_first_use.setdefault(conversation, time.monotonic())
-            if time.monotonic() - first > expires:
-                log.info("Profile %s for %s expired; no tools", name, conversation)
-                return None
-        surface = await self._profile_surface(conversation, sender)
-        if surface is None or surface not in prof["surfaces"]:
-            return None
-        return {"servers": {s: catalog[s] for s in prof["servers"] if s in catalog},
-                "tools": dict(prof["tools"])}
+
+    def _offers_private(self, conversation: str) -> bool:
+        """G8.17: a tool request from this conversation may be answered
+        `yes <code> private`: only a group with a trust profile bound to it."""
+        return conversation.startswith(GROUP_PREFIX) and self._profiles.bound(conversation) is not None
+
+    def _turn_done(self, conversation: str) -> None:
+        # a private answer covers the turn it was given in, reply or no reply
+        self._private_turns.discard(conversation)
 
     def _is_owner_conversation(self, conversation: str) -> bool:
         return self._owner is not None and conversation.strip().lower() == self._owner
 
     async def _owner_group_turn_ok(self, conversation: str, sender: str) -> bool:
-        """G8.5: True when this is the owner's turn in a group whose current
-        members are only the owner and contacts trusted on their own (no
-        guests, no strangers) — such a turn may run in owner_permission_mode.
-        Fails closed: no group prefix, not the owner, unknown membership, or
-        any untrusted member all mean False."""
+        """G8.5: True when this is the owner's turn in a group where everyone
+        else is a contact in their own right, so the turn may run in
+        owner_permission_mode. Every other current member (but the gateway)
+        must be a standing contact by Signal account: a pairing approval, or
+        the account holding an access.allowed_users number
+        (TrustPolicy.is_contact). dm_policy open makes nobody one, and a guest
+        or a stranger never is. Fails closed: not a group, not the owner,
+        membership unknown or empty, the gateway's own account unknown, or a
+        failed lookup all mean False."""
         if not conversation.startswith(GROUP_PREFIX) or not self._owner:
             return False
         if sender.strip().lower() != self._owner:
             return False
         access = self._guest_access()
-        if access is None:
-            return False
-        group_id = conversation[len(GROUP_PREFIX):]
-        try:
-            members = await access.member_acis(group_id)
-        except Exception as e:
-            log.error("Group membership lookup failed, owner group turn refused: %s", e)
-            return False
-        if not members:
-            return False
         own = (self._signal.own_aci or "").lower() if self._signal is not None else ""
+        if access is None or not own:
+            return False
+        try:
+            members = await access.member_acis(conversation[len(GROUP_PREFIX):])
+        except Exception as e:
+            log.error("Group membership lookup failed, the owner's group turn will ask: %s", e)
+            return False
+        if not members or self._owner not in members:
+            return False
         for aci in members:
-            if aci == self._owner or (own and aci == own):
-                continue  # the owner or the gateway's own account
+            if aci in (self._owner, own):
+                continue
             try:
-                trusted = await asyncio.to_thread(self._trust.is_trusted, aci, None)
+                contact = await asyncio.to_thread(self._trust.is_contact, aci)
             except (PairingFileError, OSError) as e:
-                log.error("Trust check failed for group member %s: %s", aci, e)
+                log.error("Trust check failed for a group member, the owner's group turn will ask: %s", e)
                 return False
-            if not trusted:
+            if not contact:
                 return False
         return True
 
@@ -923,10 +933,10 @@ class Gateway:
 
     async def _send_agent_reply(self, conversation: str, text: str) -> None:
         if conversation in self._private_turns:
-            # G8.17: the owner chose "private" for this group turn's tool use:
-            # the result goes to the owner's DM, not the group
+            # G8.17: the owner answered a tool request of this turn with
+            # "private": its reply goes to the owner's DM, not the group
             self._private_turns.discard(conversation)
-            await self._send_to_owner("Kept private (group turn): " + text)
+            await self._send_to_owner(PRIVATE_REPLY_PREFIX + text)
             return
         if conversation.startswith(GROUP_PREFIX):
             await self._signal.send_group(conversation[len(GROUP_PREFIX):], text)
@@ -951,39 +961,21 @@ class Gateway:
         return bool(self._owner and aci.lower() == self._owner
                     and text.strip().lower() == STATUS_COMMAND)
 
-    def _is_explain(self, aci: str, text: str) -> bool:
-        """G8.17: the owner's own DM starting with `explain` (optionally naming
-        a conversation key)."""
-        if not (self._owner and aci.lower() == self._owner):
-            return False
-        parts = text.strip().lower().split(None, 1)
-        return bool(parts and parts[0] == EXPLAIN_COMMAND)
-
-    def _explain_report(self, key: str | None) -> str:
-        """What a conversation's bound trust profile can do. No message text,
-        no credentials: server names, tool rules, surfaces, expiry."""
-        if self._profiles_cfg is None:
-            return "No trust profiles configured (agent.mcp_catalog / agent.profiles)."
-        catalog, profiles, bindings = self._profiles_cfg
-        if key is None:
-            if not bindings:
-                return "No profile bindings (agent.profile_bindings)."
-            lines = ["Profile bindings:"]
-            for conv, name in sorted(bindings.items()):
-                lines.append(f"- {conv}: {name}")
-            return "\n".join(lines)
-        name = bindings.get(key) or bindings.get(key.strip().lower())
-        prof = profiles.get(name) if name else None
-        if prof is None:
-            return f"No profile bound to {key}."
-        lines = [f"Profile {name} for {key}:",
-                 f"servers: {', '.join(prof['servers']) or 'none'}"]
-        lines.append("surfaces: " + ", ".join(prof["surfaces"]))
-        tools = prof.get("tools") or {}
-        lines.append("tools: " + (", ".join(f"{g}={a}" for g, a in tools.items()) or "defaults (read allow, write ask, delete/unannotated deny)"))
-        if prof.get("expires_after"):
-            lines.append(f"expires_after: {prof['expires_after']}s from first use")
-        return "\n".join(lines)
+    def _explain_request(self, aci: str, text: str) -> str | None:
+        """G8.17: None unless this is the owner's own DM asking the gateway to
+        explain trust profiles; then the conversation key asked about, or ""
+        for the list of bindings. Only `explain` alone, or `explain <key>`
+        where the key is a binding or has the shape of one (an ACI or
+        group:<id>): "explain this error" is a message for the agent. With no
+        bindings configured nothing is a request."""
+        if not self._profiles or not (self._owner and aci.lower() == self._owner):
+            return None
+        words = text.split()
+        if not words or words[0].lower() != EXPLAIN_COMMAND or len(words) > 2:
+            return None
+        if len(words) == 1:
+            return ""
+        return words[1] if self._profiles.is_key(words[1]) else None
 
     def _status_report(self) -> str:
         """The gateway's own state, for the owner's DM. Plain text, from
