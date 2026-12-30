@@ -10,7 +10,14 @@ Prerequisites: Linux/POSIX, Node 22.18+, Pi 1.11.0, a running Hollerback gateway
 export HOLLERBACK_PI_URL=http://127.0.0.1:7322
 export HOLLERBACK_PI_OWNER_ACI='<your Signal account ID as configured in Hollerback>'
 export HOLLERBACK_PI_KEY_FILE='/absolute/path/to/private/key-file'
-bash ./run-pi.sh
+bash ./run-pi.sh```
+
+Or install once for every Pi session: put the three variables in
+`~/.config/hollerback/pi.env` (a regular file, owned by you, mode `0600`, one
+`NAME=value` per line). The extension reads it when the environment variables
+are unset; real environment variables always win. With the extension
+auto-discovered (e.g. `~/.pi/agent/extensions/hollerback-pi`), any Pi session
+then arms on load — no per-launch exports needed.
 ```
 
 The session arms itself on load; `/hollerback auto` re-arms explicitly after `/hollerback off`. Check `/hollerback status` or the `Signal:` footer. Send a new DM from the owner's Signal account. It should appear in Pi, start a turn when idle, and produce a reply without a terminal confirmation. `/hollerback off` disarms immediately and drops unsent work; quitting/reloading, replacing the session, or changing the model also disarms. To use a different configured Pi model, set `HOLLERBACK_PI_PROVIDER` and `HOLLERBACK_PI_MODEL` before launch, then explicitly arm in the new session. The launcher disables MCP, unrelated extensions, built-in tools, and persistent session history.
