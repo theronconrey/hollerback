@@ -28,3 +28,4 @@ test('real Hollerback factory: SSE attribution, routing rejection and local conf
 test('real Hollerback hands-free: one pinned POST per verified reply, no approval or stale retries', () => run('hands-free'));
 test('default credentials reject insecure files; only one session owns a gateway/owner lock', () => run('local-config'));
 test('extension auto-arms hands-free on load in a TUI session unless HOLLERBACK_PI_DISARM=1', () => run('auto-arm'));
+test('~/.config/hollerback/pi.env arms the extension when no env vars are set', () => run('env-file'));

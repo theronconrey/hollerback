@@ -2,6 +2,7 @@ import type { ExtensionContext, ExtensionFactory } from "@earendil-works/pi-codi
 import { Type } from "typebox";
 import { constants, lstatSync, mkdirSync, rmdirSync } from "node:fs";
 import { open } from "node:fs/promises";
+import { homedir } from "node:os";
 import { join } from "node:path";
 
 const CUSTOM = "hollerback-signal";
@@ -84,14 +85,45 @@ const modelKey = (model: ExtensionContext["model"]) => model &&
   JSON.stringify([model.provider, model.id, model.api, model.baseUrl]);
 const starterContent = (dm: DM) => `Signal owner DM (${dm.id}): ${quoted(dm.text)}`;
 
+const ENV_FILE = ".config/hollerback/pi.env";
+
+// The install-wide fallback: ~/.config/hollerback/pi.env (0600, owned by the
+// user) holding HOLLERBACK_PI_URL / HOLLERBACK_PI_OWNER_ACI /
+// HOLLERBACK_PI_KEY_FILE, one per line. Real environment variables win.
+async function loadEnvFile(uid: number): Promise<Record<string, string>> {
+  const path = join(homedir(), ENV_FILE);
+  const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    const info = await file.stat();
+    if (!info.isFile() || info.uid !== uid || (info.mode & 0o077) !== 0) {
+      throw new Error("Expected a private pi.env file owned by the current user");
+    }
+    const text = await file.readFile("utf-8");
+    const out: Record<string, string> = {};
+    for (const line of text.split("\n")) {
+      const m = /^([A-Z_]+)=(.*)$/.exec(line.trim());
+      if (m) out[m[1]] = m[2];
+    }
+    return out;
+  } finally {
+    await file.close();
+  }
+}
+
 async function loadLocalConfig(): Promise<Config> {
-  const baseUrl = process.env.HOLLERBACK_PI_URL;
-  const keyFile = process.env.HOLLERBACK_PI_KEY_FILE;
-  const ownerAci = process.env.HOLLERBACK_PI_OWNER_ACI;
   const uid = process.getuid?.();
+  let fileEnv: Record<string, string> = {};
+  if (uid !== undefined && !process.env.HOLLERBACK_PI_URL && !process.env.HOLLERBACK_PI_KEY_FILE &&
+      !process.env.HOLLERBACK_PI_OWNER_ACI) {
+    try { fileEnv = await loadEnvFile(uid); }
+    catch { throw new NotConfigured(); }  // no env and no readable pi.env: stay disarmed
+  }
+  const baseUrl = process.env.HOLLERBACK_PI_URL ?? fileEnv.HOLLERBACK_PI_URL;
+  const keyFile = process.env.HOLLERBACK_PI_KEY_FILE ?? fileEnv.HOLLERBACK_PI_KEY_FILE;
+  const ownerAci = process.env.HOLLERBACK_PI_OWNER_ACI ?? fileEnv.HOLLERBACK_PI_OWNER_ACI;
   if (!baseUrl && !keyFile && !ownerAci) {
-    // Not configured for this shell: stay disarmed silently (the extension
-    // is installed globally; only sessions with the env set should arm).
+    // Not configured at all: stay disarmed silently (the extension is installed
+    // globally; only configured sessions should arm).
     throw new NotConfigured();
   }
   if (!baseUrl || !keyFile?.startsWith("/") || !ownerAci || uid === undefined) {
