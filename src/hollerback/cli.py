@@ -17,7 +17,9 @@ import click
 from rich.console import Console
 from rich.table import Table
 
-from .config import DEFAULT_CONFIG_PATH, MCP_STATUS_FILE, AgentEntry, Config, is_e164, load_config, save_config
+from .config import (DEFAULT_CONFIG_PATH, MCP_STATUS_FILE, PROFILE_FIRST_USE_FILE, AgentEntry, Config, is_e164,
+                     load_config, save_config)
+from .profiles import FirstUse, TrustProfiles
 
 console = Console()
 err_console = Console(stderr=True)
@@ -93,7 +95,8 @@ def _build_gateway(cfg: Config, acct: str, config_path: Path | None = None):
         group_prefix=cfg.access.group_prefix,
         guests=GuestStore(cfg.guests.storage),
         mcp_status_path=MCP_STATUS_FILE,
-        profiles_cfg=(cfg.agent.mcp_catalog, cfg.agent.profiles, cfg.agent.profile_bindings),
+        profiles=TrustProfiles(cfg.agent.mcp_catalog, cfg.agent.profiles, cfg.agent.profile_bindings,
+                               FirstUse(PROFILE_FIRST_USE_FILE)),
     )
 
 

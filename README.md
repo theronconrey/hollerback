@@ -283,7 +283,7 @@ The full list, with the reasons, is in [Security posture](docs/security.md).
 - **Buffer is not persisted** - a gateway restart empties it.
 - **Groups need addressing** - in a group the gateway hears only messages that @mention it, reply to it or use the prefix; it can't follow the rest of the conversation.
 - **The sandbox is Linux on x86_64 only** - it needs bubblewrap and pasta, and its seccomp filter is written for x86_64; elsewhere, or with `agent.sandbox: none`, contacts', groups' and guests' agent sessions run as your Linux user (see [Sandbox](docs/sandbox.md)).
-- **No sharing of connectors or MCP tools outside your DM** - in every release other conversations get none. [Trust profiles](docs/agent-backends.md#trust-profiles) (for example a family group that may read one calendar) are on `main` but unfinished: `allow` and `ask` rules and the defaults are not enforced.
+- **No sharing of connectors or MCP tools outside your DM** - in every release other conversations get none. [Trust profiles](docs/agent-backends.md#trust-profiles) (for example a family group that may read one calendar) are on `main` but unreviewed and untried against a real agent; every tool call still asks you, since `allow` rules are not implemented.
 - **Your turns in a group ask before every tool** - in every release a group's session runs in the prompting mode whoever is talking; work in your own DM to avoid the prompts. On `main` your own turns get your mode in a group where everyone else is trusted on their own (see "Your turns in a group" under [Agent backends](docs/agent-backends.md)).
 - **Text only** - no voice, video, reactions, attachments.
 - **signal-cli 0.14.2 quirks** - `editMessage` and `sendReadReceipt` missing from the HTTP daemon; hollerback sends read receipts with `sendReceipt` instead.
@@ -295,7 +295,7 @@ The full list, with the reasons, is in [Security posture](docs/security.md).
 Planned work, and the reasoning behind it, lives in [`docs/roadmap/`](docs/roadmap/README.md). The current milestone, M8, is about the gap between your own DM and everyone else's conversations, and about telling a working agent from a hung one:
 
 - **Done:** the typing indicator while the agent works; progress notes and a `status` reply during long turns; no MCP servers or connectors outside your DM; a directory per conversation; a stricter roadmap gate tool; a bubblewrap sandbox for every conversation except your own DM, with its own Claude API key, its own network namespace with no access to your machine's local services, and no view of your home ([decision](docs/roadmap/decisions/sandbox.md)).
-- **On `main`, waiting for review:** your own mode for your turns in groups where everyone else is trusted ([decision](docs/roadmap/decisions/owner_group_mode.md)); a first cut of trust profiles, so a conversation can be given specific MCP servers and tools with their own credentials ([decision](docs/roadmap/decisions/connectors.md)), whose allow and ask rules and defaults are not enforced yet.
+- **On `main`, waiting for review:** your own mode for your turns in groups where everyone else is trusted ([decision](docs/roadmap/decisions/owner_group_mode.md)); a first cut of trust profiles, so a conversation can be given specific MCP servers with their own credentials ([decision](docs/roadmap/decisions/connectors.md)); tools that run without asking are not implemented yet.
 
 ---
 

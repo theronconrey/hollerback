@@ -78,6 +78,18 @@ class TrustPolicy:
     def allowed_users(self) -> frozenset[str]:
         return self._allowed
 
+    def is_contact(self, aci: str) -> bool:
+        """This account is a standing contact in its own right, whatever the
+        policy says about strangers: it holds a pairing approval (pairing
+        policy), or it is the account last seen holding an
+        access.allowed_users number (see observe; unknown until that account
+        has sent a DM since the gateway started). dm_policy open makes nobody
+        a contact: there, everyone is merely let in. Used where trust has to
+        be a decision about the person (G8.5), not about the door."""
+        if aci.lower() in self._holders.values():
+            return True
+        return self.pairing is not None and self.pairing.is_approved(aci, None)
+
     def is_trusted(self, aci: str, number: str | None = None) -> bool:
         """aci is the sender's stable Signal account ID; number is whatever
         phone number the envelope carried (None if hidden). Pairing trust is

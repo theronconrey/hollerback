@@ -42,7 +42,8 @@ The prompt text picks the behaviour:
   "info-notice"    text, an info notice, more text of the same message
   "info-only"      an info notice and no text (a hook blocked the turn)
   "compact"        text, context compaction, more text (a new message)
-Sessions start in mode "auto" (FAKE_ACP_MODES=none: no modes reported)
+Sessions start in mode "auto", or FAKE_ACP_START_MODE (FAKE_ACP_MODES=none: no
+modes reported). FAKE_ACP_SETMODE_FAIL=<mode>: setting that mode fails.
   anything     reply "echo: <text>" in two chunks
   "history"    reply with how many earlier prompts this session has seen
 Every request is appended to the file named by FAKE_ACP_LOG, if set
@@ -95,6 +96,11 @@ def _mcp(kw):
     # the ACP mcpServers list, by name (None: the request had none)
     servers = kw.get("mcp_servers")
     return None if servers is None else [getattr(x, "name", None) for x in servers]
+
+
+def _start_mode():
+    # the mode every session starts (and resumes) in
+    return os.environ.get("FAKE_ACP_START_MODE", "auto")
 
 
 def _mode_names():
@@ -161,14 +167,14 @@ class FakeAgent:
             _save_state(state)
         if os.environ.get("FAKE_ACP_MODES") == "none":
             return NewSessionResponse(session_id=sid)
-        self.modes[sid] = "auto"
+        self.modes[sid] = _start_mode()
         return NewSessionResponse(session_id=sid, modes=SessionModeState(
-            current_mode_id="auto",
+            current_mode_id=_start_mode(),
             available_modes=[SessionMode(id=m, name=m) for m in _mode_names()]))
 
     def _modes(self, sid):
-        self.modes[sid] = "auto"
-        return SessionModeState(current_mode_id="auto",
+        self.modes[sid] = _start_mode()
+        return SessionModeState(current_mode_id=_start_mode(),
                                 available_modes=[SessionMode(id=m, name=m) for m in _mode_names()])
 
     async def load_session(self, cwd, session_id, **kw):
@@ -201,6 +207,9 @@ class FakeAgent:
 
     async def set_session_mode(self, session_id, mode_id, **kw):
         _log("set_mode", session=session_id, mode=mode_id)
+        if os.environ.get("FAKE_ACP_SETMODE_FAIL") == mode_id:
+            from acp import RequestError
+            raise RequestError.internal_error({"detail": "can't set that mode right now"})
         self.modes[session_id] = mode_id
         return None
 
