@@ -39,7 +39,24 @@ mcp:
   (every group), `group:<id>` (one group), `all`. `[]` is nothing.
 - **Unset means `all`** for both, so every existing key behaves exactly as
   it does today (owner decision 1). Rights only ever narrow.
-- With `access.owner` unset no DM is `owner`: every DM is `contacts`.
+- A conversation's classes are decided in one place. A group is `groups`
+  and `group:<its id>`. A DM is classed by the recipient's or sender's
+  account, compared without case: `owner` if it is `access.owner`, otherwise
+  `contacts`. With `access.owner` unset every DM is `contacts`. A DM
+  recipient given as a phone number whose account hollerback doesn't know
+  yet may be either, so it is both `owner` and `contacts`: a key needs the
+  right for both, and the answerer of either applies. A rule is never
+  skipped because a conversation couldn't be classified.
+- A key hears a conversation when any of its classes is in `hears`. A key
+  may send to it when every class that applies is in `answers` (or its
+  `group:<id>` is).
+- `list_signal_contacts` and `list_signal_groups` are the lists of valid
+  recipients, so they follow `answers`, not `hears`.
+- Names are unique, and `backend` is reserved: config loading refuses a
+  duplicate name and a key named `backend`.
+- A key with narrowed `hears` still learns how busy the gateway is: the
+  buffered message count and last event time in `get_signal_identity`, and
+  gaps in `/events` ids. Accepted, and documented in the security posture.
 - The legacy single `mcp.secret` key (migrated to an agent named `default`)
   gets the defaults.
 
@@ -66,19 +83,27 @@ answering:
   permission prompts, `status`, notes) are not key sends and are unaffected.
   Consequence, documented: with another answerer on the owner's DM, the
   channel's prompts are refused and Claude Code asks in its terminal.
+- The backend checks that it still answers a conversation before each turn
+  and before each reply, progress note and typing refresh, so a turn that was
+  running when the answerer changed says nothing more.
 - Config loading refuses an answerer that is not `backend` or the name of an
-  `mcp.agents` entry, `backend` when `agent.backend` is `none`, and an
-  answerer whose `answers` scope doesn't cover the class it is given.
-- If the answerer's key is later disabled or removed, nobody may send there
-  through a key and the backend stays out: fail closed, shown in `status`.
+  `mcp.agents` entry, `backend` when `agent.backend` is `none`, `owner` when
+  `access.owner` is unset, and an answerer whose `answers` scope doesn't
+  cover the class it is given.
+- If the answerer's key is disabled, nobody may send there through a key and
+  the backend stays out: fail closed, shown in `status`.
   `hollerback disable` avoids this by clearing the entries it held.
+- Deleting the answerer's entry by hand leaves `answering` naming nobody,
+  which is an invalid file: see "Live, fail closed".
 
 ### 3. Live, fail closed
 
 `mcp.agents` and `answering` are re-read when `config.yaml` changes, the way
 `access.trusted_groups` is, so enabling and disabling need no restart. If
-the file can't be read or is invalid, every key is refused and no answerer is
-assigned, and the last error is logged once.
+the live file can't be read or is invalid, every key is refused, the last
+valid `answering` stays in force (so the backend does not start answering
+where it had been told to stay out), and the error is logged once per change.
+At start an invalid file stops the gateway, as now.
 
 ### 4. Identity
 
@@ -97,9 +122,10 @@ well-behaved integration can stay quiet instead of being refused:
 ```
 
 `?conversation=<aci or group:<id>>` adds a `conversation` object of the same
-shape as `owner_dm`. `may_answer` is: the class is in `answers`, and the
+shape as `owner_dm`. `may_answer` is: the key may send there, and the
 conversation has no answerer or the answerer is this key. `answerer` is the
 assigned name or `null`. With `access.owner` unset `owner_dm` is `null`.
+The query is not written to the log.
 
 ### 6. The commands
 
@@ -112,7 +138,8 @@ hollerback disable <name>          # refuse the key; clear what it answered
 - Known integrations are a small table in the package:
   `pi` (hears `owner`, answers `owner`, wants to be the answerer of `owner`)
   and `claude-channel` (hears `all`, answers `all`, no answerer). Any other
-  name needs `--hears` and `--answers`.
+  new name needs `--hears` and `--answers`; an existing entry re-enabled
+  without them keeps its rights. Names match `[a-z0-9][a-z0-9-]{0,31}`.
 - `enable` creates the key if there is none, writes it to
   `~/.config/hollerback/agent-keys/<name>.key` (0600), shows the rights it is
   granting, and prints the integration's next step on the client side.
@@ -122,14 +149,23 @@ hollerback disable <name>          # refuse the key; clear what it answered
   it (`pi`): nothing is changed.
 - `disable` sets `enabled: false`, removes the `answering` entries that
   named it, and says who answers those conversations now.
+- A config still on the legacy `mcp.secret` is first written out as the
+  explicit agent `default` with the same key, so the rewrite locks nobody out.
+- `enable pi` needs `access.owner` and says so when it is unset.
 
 ### 7. The Pi extension
 
 Stays a separate, optional client in `integrations/pi`: nothing in the Python
-package imports or installs it. It asks `/whoami` before arming and arms only
-when `owner_dm.may_answer` is true; a send refused because another agent
-answers disarms it. In hands-free mode the model is given the hands-free
-prompt and tool description, not the draft-mode ones.
+package imports or installs it. It asks `/whoami` before arming and before
+each inbound turn, and goes ahead only when `owner_dm.answerer` is its own
+key's name: being allowed to send is not enough, hollerback must have made it
+the answerer (`hollerback enable pi`). Anything else, including a gateway
+without `/whoami` or one that doesn't answer, leaves it disarmed. A refused
+send disarms it. In hands-free mode the model is given the hands-free prompt
+and tool description, not the draft-mode ones.
+
+`integrations/pi/AGENTS.md` and a CI guard keep extension work and core work
+in separate pull requests. The guard is an aid, not a security boundary.
 
 ## Not in M9
 
@@ -154,5 +190,9 @@ prompt and tool description, not the draft-mode ones.
 Agents working on M9 run in workspaces where the sandbox tests can't pass (no
 `pasta`, no IPv6, node outside `/usr`). Check receipts are therefore produced
 by `gate.py check` in CI (G9.1) on the goal's branch, with the suite as
-`ci.yml` runs it, and committed from the run's output. G9.GATE re-runs
-everything, unfiltered, on the owner's machine with the live checks.
+`ci.yml` runs it, and committed from the run's output. Since every check
+receipt is then recorded by `ci`, the gate can no longer tell an implementer
+from a reviewer by name: the implementing agent is named in an
+`Implemented-by:` trailer on the goal's commits, and whoever closes the goal
+refuses a review by that name. G9.GATE re-runs everything, unfiltered, on
+the owner's machine with the live checks.
