@@ -201,6 +201,9 @@ class AgentEntry:
     name: str
     key: str
     enabled: bool = True  # false: the key is refused like an unknown one (G9.2)
+    # the conversation classes whose messages the key is shown (G9.4); None
+    # (unset): all; []: nothing
+    hears: list[str] | None = None
 
 
 @dataclass
@@ -342,6 +345,23 @@ def _warn_legacy_goosed_keys(raw: dict) -> list[str]:
 
 
 RESERVED_AGENT_NAME = "backend"  # names the agent backend in `answering` (decisions/integrations.md)
+CONVERSATION_CLASSES = ("owner", "contacts", "groups", "all")  # and group:<id>
+
+
+def _scope(entry: dict, field_name: str, agent) -> list[str] | None:
+    """A list of conversation classes (decisions/integrations.md, 1), or None
+    if the entry doesn't have the field. The message never quotes a value: a
+    key pasted on the wrong line would be in it."""
+    if field_name not in entry:
+        return None
+    scope = entry[field_name]
+    if not isinstance(scope, list) or not all(
+            isinstance(c, str) and (c in CONVERSATION_CLASSES or (c.startswith("group:") and len(c) > 6))
+            for c in scope):
+        raise ValueError(
+            f"mcp.agents {field_name} for {agent!r} must be a list of conversation classes: "
+            f"{', '.join(CONVERSATION_CLASSES)} or group:<id> ([] is nothing)")
+    return list(scope)
 
 
 def _mcp_agents(mc: dict) -> list[AgentEntry]:
@@ -350,7 +370,8 @@ def _mcp_agents(mc: dict) -> list[AgentEntry]:
     No message may contain a key."""
     agents_raw = mc.get("agents", [])
     if agents_raw:
-        agents = [AgentEntry(name=e["name"], key=e["key"], enabled=e.get("enabled", True))
+        agents = [AgentEntry(name=e["name"], key=e["key"], enabled=e.get("enabled", True),
+                             hears=_scope(e, "hears", e["name"]))
                   for e in agents_raw]
     elif mc.get("secret"):
         agents = [AgentEntry(name="default", key=mc["secret"])]
@@ -728,8 +749,10 @@ def save_config(config: Config, path: Path = DEFAULT_CONFIG_PATH) -> None:
             "enabled": config.mcp.enabled,
             "host": config.mcp.host,
             "port": config.mcp.port,
-            # enabled is written only when false, so other files stay as they were
-            "agents": [{"name": e.name, "key": e.key, **({} if e.enabled else {"enabled": False})}
+            # enabled is written only when false and hears only when set, so
+            # other files stay as they were
+            "agents": [{"name": e.name, "key": e.key, **({} if e.enabled else {"enabled": False}),
+                        **({} if e.hears is None else {"hears": list(e.hears)})}
                        for e in config.mcp.agents],
         },
         "signal": {
