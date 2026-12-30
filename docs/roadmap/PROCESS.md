@@ -84,6 +84,57 @@ draft -> todo -> in-progress -> ready -> done
 Receipts in `docs/roadmap/receipts/` don't make the tree dirty for gate
 purposes, so recording them never invalidates themselves.
 
+## Check receipts from CI
+
+Step 4 can also be run by GitHub Actions, for work done where the suite
+can't pass locally. `.github/workflows/gate-check.yml` runs on every push to
+a branch matching `m[0-9]*/g*` (never `main`) and on manual dispatch with a
+goal id.
+
+- **Which goal.** The branch is named after its goal: `m9/g9.4` is G9.4,
+  `m8/g8.16-fds` is G8.16, `m9/g9.gate` is G9.GATE. `scripts/ci_goal.py`
+  does the mapping and refuses anything else: a branch without a goal, a
+  goal that is not in `plan.toml`, a goal of another milestone than the
+  branch's. A manual dispatch gives the goal id instead (`G9.4`), which must
+  be in the plan, and checks the branch it was dispatched on.
+- **What runs.** The pushed commit, checked out with full history, with the
+  Python, uv, Node and Pi SDK setup of `ci.yml`'s two jobs, then
+  `GATE_ACTOR=ci python3 scripts/gate.py check <goal>` on a clean tree. The
+  job fails when a check fails.
+- **What comes back.** Whether the checks passed or not, the run prints the
+  goal's receipts file between the lines `-----BEGIN RECEIPTS <goal>-----`
+  and `-----END RECEIPTS <goal>-----` and uploads it as the artifact
+  `receipts-<goal>`. That is the file as it was in the pushed commit plus
+  the run's receipt as its last line. The workflow has `contents: read` only
+  and pushes nothing. If `gate.py` refused to run (a dirty tree, a plan that
+  doesn't lint), there is no new line.
+- **Into the repository.** Take the run's receipt from the log or the
+  artifact (`gh run download <run-id> -n receipts-G9.4`) and append its
+  lines, unchanged, to `docs/roadmap/receipts/<goal>.jsonl` on the goal's
+  branch. Unchanged means byte for byte: no reformatting, no reordering, no
+  edits to earlier lines. Commit it on that branch
+  (`git commit -m "G9.4: receipts"`) and push. The receipt's `sha` is the
+  commit the run checked out, so it is an ancestor of the branch, and
+  `gate.py status` counts it like one recorded locally. The push of the
+  receipts commit starts another run; its receipt is not needed.
+- **Who implemented.** Every check receipt from CI is recorded by `ci`, so
+  the gate's rule that a reviewer may not be someone who ran the goal's
+  checks no longer tells the implementer from the reviewer. Instead, the
+  implementing agent is named in a trailer on each of the goal's commits:
+
+  ```
+  G9.4: map the branch to its goal
+
+  Implemented-by: claude-impl-g9.4
+  ```
+
+  `gate.py` does not read the trailer. Whoever closes the goal does: they
+  list the names with
+  `git log --format='%(trailers:key=Implemented-by,valueonly)' <base>..HEAD`
+  and refuse a review recorded by one of them (compared as the gate compares
+  names: ignoring case and extra whitespace), before running
+  `gate.py close`.
+
 ## Findings format
 
 `--findings` takes a JSON list:

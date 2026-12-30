@@ -1,0 +1,105 @@
+name: Gate check
+
+# Runs `python3 scripts/gate.py check <goal>` for the goal a branch is named
+# after (m9/g9.4 is G9.4) and hands back the goal's receipts file: printed in
+# the log between two marker lines and uploaded as an artifact. It pushes
+# nothing; committing the receipt is described in docs/roadmap/PROCESS.md,
+# "Check receipts from CI".
+
+on:
+  push:
+    branches: ["m[0-9]*/g*"]
+  workflow_dispatch:
+    inputs:
+      goal:
+        description: "Goal id to check on the chosen branch, e.g. G9.4"
+        required: true
+        type: string
+
+permissions: { contents: read }
+
+concurrency:
+  group: "gate-check-${{ github.ref }}"
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      GATE_ACTOR: ci
+    steps:
+      # The pushed commit with its whole history: a receipt names its commit,
+      # and the gate compares commits by ancestry.
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v6
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      # Same setup as ci.yml's test and pi-integration jobs. Nothing here may
+      # leave a file git sees in the checkout (.venv is ignored, the Pi SDK is
+      # installed globally): gate.py refuses a dirty tree.
+      - uses: actions/setup-python@bb5e5575e12eb054fcabfc659449102a2e4d0c9d # v6
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@60edb5dd545a775178f52524783378180af0d1f8 # v6
+        with:
+          node-version: 22
+      - uses: astral-sh/setup-uv@7de2e473a0ea5c3b2a3b86fc1e446248e4d499fb # v6
+        with:
+          enable-cache: true
+
+      # Branch names and the dispatch input are untrusted: they reach the
+      # script through the environment, and only an id that ci_goal.py found
+      # in plan.toml goes any further.
+      - name: Find the goal
+        id: goal
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BRANCH: ${{ github.ref_name }}
+          GOAL_INPUT: ${{ inputs.goal }}
+        run: |
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            goal="$(python3 scripts/ci_goal.py --goal="$GOAL_INPUT")"
+          else
+            goal="$(python3 scripts/ci_goal.py --branch="$BRANCH")"
+          fi
+          echo "goal=$goal" >> "$GITHUB_OUTPUT"
+
+      - run: uv sync --frozen --group dev
+      - name: Install Pi SDK for runtime tests
+        run: |
+          npm install -g @earendil-works/pi-coding-agent@1.11.0 @earendil-works/pi-ai
+          echo "PI_SDK_ROOT=$(npm root -g)/@earendil-works/pi-coding-agent" >> "$GITHUB_ENV"
+
+      # Exits non-zero when a check fails or the tree is not clean, which
+      # fails the job; the two steps after it still run.
+      - name: Run the goal's checks
+        env:
+          GOAL: ${{ steps.goal.outputs.goal }}
+        run: python3 scripts/gate.py check "$GOAL"
+
+      - name: Print the receipts
+        if: ${{ !cancelled() && steps.goal.outputs.goal != '' }}
+        env:
+          GOAL: ${{ steps.goal.outputs.goal }}
+        run: |
+          file="docs/roadmap/receipts/$GOAL.jsonl"
+          echo "-----BEGIN RECEIPTS $GOAL-----"
+          if [ -f "$file" ]; then
+            cat "$file"
+          fi
+          echo "-----END RECEIPTS $GOAL-----"
+
+      - name: Upload the receipts
+        if: ${{ !cancelled() && steps.goal.outputs.goal != '' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v6
+        with:
+          name: receipts-${{ steps.goal.outputs.goal }}
+          path: docs/roadmap/receipts/${{ steps.goal.outputs.goal }}.jsonl
+          if-no-files-found: warn
