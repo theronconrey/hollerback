@@ -200,6 +200,7 @@ class DaemonConfig:
 class AgentEntry:
     name: str
     key: str
+    enabled: bool = True  # false: the key is refused like an unknown one (G9.2)
 
 
 @dataclass
@@ -340,6 +341,39 @@ def _warn_legacy_goosed_keys(raw: dict) -> list[str]:
     return found
 
 
+RESERVED_AGENT_NAME = "backend"  # names the agent backend in `answering` (decisions/integrations.md)
+
+
+def _mcp_agents(mc: dict) -> list[AgentEntry]:
+    """mcp.agents (or the legacy mcp.secret as the agent `default`), validated.
+    Config loading and the live re-read (agents.AgentRegistry) both use it.
+    No message may contain a key."""
+    agents_raw = mc.get("agents", [])
+    if agents_raw:
+        agents = [AgentEntry(name=e["name"], key=e["key"], enabled=e.get("enabled", True))
+                  for e in agents_raw]
+    elif mc.get("secret"):
+        agents = [AgentEntry(name="default", key=mc["secret"])]
+    else:
+        agents = []
+    names = set()
+    for a in agents:
+        if not isinstance(a.name, str) or not a.name.strip():
+            raise ValueError(f"mcp.agents entry has no name: {a.name!r}")
+        if not isinstance(a.key, str) or len(a.key) < 16:
+            raise ValueError(
+                f"mcp.agents key for {a.name!r} must be a string of at least 16 characters "
+                "(quote it in config.yaml; hollerback setup generates one)")
+        if not isinstance(a.enabled, bool):
+            raise ValueError(f"mcp.agents enabled for {a.name!r} must be true or false")
+        if a.name == RESERVED_AGENT_NAME:
+            raise ValueError(f"mcp.agents: the name {RESERVED_AGENT_NAME!r} is reserved for the agent backend")
+        if a.name in names:
+            raise ValueError(f"mcp.agents has two entries named {a.name!r}; names must be unique")
+        names.add(a.name)
+    return agents
+
+
 def load_config(path: Path = DEFAULT_CONFIG_PATH) -> Config:
     if not path.exists():
         raise FileNotFoundError(f"Config not found: {path}")
@@ -359,20 +393,7 @@ def load_config(path: Path = DEFAULT_CONFIG_PATH) -> Config:
     sg = raw.get("signal") or {}
     ag = raw.get("agent") or {}
 
-    agents_raw = mc.get("agents", [])
-    if agents_raw:
-        agents = [AgentEntry(name=e["name"], key=e["key"]) for e in agents_raw]
-    elif mc.get("secret"):
-        agents = [AgentEntry(name="default", key=mc["secret"])]
-    else:
-        agents = []
-    for a in agents:
-        if not isinstance(a.name, str) or not a.name.strip():
-            raise ValueError(f"mcp.agents entry has no name: {a.name!r}")
-        if not isinstance(a.key, str) or len(a.key) < 16:
-            raise ValueError(
-                f"mcp.agents key for {a.name!r} must be a string of at least 16 characters "
-                "(quote it in config.yaml; hollerback setup generates one)")
+    agents = _mcp_agents(mc)
 
     config = Config(
         daemon=DaemonConfig(
@@ -707,7 +728,9 @@ def save_config(config: Config, path: Path = DEFAULT_CONFIG_PATH) -> None:
             "enabled": config.mcp.enabled,
             "host": config.mcp.host,
             "port": config.mcp.port,
-            "agents": [{"name": e.name, "key": e.key} for e in config.mcp.agents],
+            # enabled is written only when false, so other files stay as they were
+            "agents": [{"name": e.name, "key": e.key, **({} if e.enabled else {"enabled": False})}
+                       for e in config.mcp.agents],
         },
         "signal": {
             "style_prompt": config.signal.style_prompt,

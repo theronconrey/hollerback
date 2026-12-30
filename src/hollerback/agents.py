@@ -1,0 +1,81 @@
+"""The agent keys under mcp.agents, re-read live (G9.2).
+
+An MCP client is whatever holds one of these keys; switching a key off
+(`enabled: false`) or removing it is how the owner shuts a client out.
+"""
+
+import logging
+import os
+import secrets
+import threading
+from pathlib import Path
+
+from .config import AgentEntry, load_config
+
+log = logging.getLogger(__name__)
+
+
+class AgentRegistry:
+    """mcp.agents, re-read from config.yaml whenever the file changes, so a
+    key can be switched off, removed or added without a restart. If the file
+    can't be read or is invalid anywhere (whatever would stop the gateway at
+    start), no key verifies (fail closed)."""
+
+    def __init__(self, config_path: Path | None, initial: list[AgentEntry] | None = None):
+        self._path = config_path
+        self._entries = tuple(initial or ())
+        # unset: the first check re-reads the file, so an edit made between
+        # loading the config and starting the gateway is not missed
+        self._stamp = None
+        self._loaded = config_path is None
+        # verify runs in worker threads (to_thread) from several requests; one
+        # must not see the old keys while another thread is re-reading the file
+        self._lock = threading.Lock()
+
+    def _stat(self):
+        try:
+            st = os.stat(self._path)
+        except OSError:
+            return None
+        # os.replace (save) gives a new inode; mtime_ns and size catch edits in place
+        return (st.st_ino, st.st_mtime_ns, st.st_size)
+
+    def _reload(self) -> None:
+        if self._path is None:
+            return
+        stamp = self._stat()
+        if self._loaded and stamp == self._stamp:
+            return
+        # only reached when the file changed, so each problem is logged once
+        self._stamp, self._loaded = stamp, True
+        # emptied first: nothing below can leave the old keys in force
+        old, self._entries = self._entries, ()
+        try:
+            # the whole file, as at start (decisions/integrations.md, 3); its
+            # load-time warnings are logged again
+            entries = tuple(load_config(self._path).mcp.agents)
+        except Exception as e:  # anything unexpected: no key verifies (fail closed)
+            # the error's type only: its text could quote the file, keys included
+            log.warning("Cannot load %s (%s), refusing every agent key; "
+                        "`hollerback doctor` shows why", self._path, type(e).__name__)
+            return
+        if entries != old:
+            log.info("Agent keys changed: %d configured, %d enabled",
+                     len(entries), sum(1 for a in entries if a.enabled))
+        self._entries = entries
+
+    def verify(self, token: str) -> str | None:
+        """The name of the enabled agent whose key this is, else None."""
+        with self._lock:
+            self._reload()
+            entries = self._entries
+        # compare bytes: compare_digest raises TypeError on non-ASCII str
+        candidate = token.encode("utf-8", "surrogatepass")
+        name, off = None, False
+        for a in entries:  # no early exit: every key is compared, in constant time
+            if secrets.compare_digest(candidate, a.key.encode("utf-8")):
+                if a.enabled:
+                    name = name or a.name
+                else:
+                    off = True  # switched off in any entry: refused, whatever else it matches
+        return None if off else name

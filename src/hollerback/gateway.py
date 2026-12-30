@@ -106,6 +106,7 @@ class Gateway:
         guests=None,  # guests.GuestStore; None: no guests. Never consulted for a DM
         mcp_status_path: Path | None = None,  # where the MCP server's state is written for doctor
         profiles=None,  # profiles.TrustProfiles; None: no trust profiles (G8.8)
+        agent_registry=None,  # agents.AgentRegistry (keys re-read live); None: mcp_agents as given
     ):
         if mcp_enabled and not mcp_agents:
             raise ValueError(
@@ -159,6 +160,7 @@ class Gateway:
         self._mcp_host = mcp_host
         self._mcp_port = mcp_port
         self._mcp_agents = mcp_agents or []
+        self._agent_registry = agent_registry
         self._mcp_style_prompt = mcp_style_prompt
         self._signal_cli_host = signal_cli_host
         self._signal_cli_port = signal_cli_port
@@ -393,6 +395,7 @@ class Gateway:
             groups=self._groups,
             guest_access=self._guest_access(),
             channel_typing=self._channel_typing,
+            registry=self._agent_registry,
         )
         config = uvicorn.Config(
             self._watch_lifespan(mcp.streamable_http_app()),
