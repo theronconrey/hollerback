@@ -26,11 +26,18 @@ class AgentRegistry:
     start), no key verifies (fail closed).
 
     `answering` (G9.6) is re-read with them. An unreadable or invalid file
-    leaves the last valid one in force: what it kept quiet stays quiet."""
+    leaves the last valid one in force: what it kept quiet stays quiet.
+
+    `owner` is access.owner as the running gateway classes conversations
+    with (the one loaded at start; None: unset). A live file whose
+    access.owner is another one (compared without case; set against unset
+    too) is treated as an invalid file until the gateway is restarted: its
+    answering was validated for an owner nothing here enforces it with."""
 
     def __init__(self, config_path: Path | None, initial: list[AgentEntry] | None = None,
-                 answering: Mapping[str, str] | None = None):
+                 answering: Mapping[str, str] | None = None, owner: str | None = None):
         self._path = config_path
+        self._owner = (owner or "").lower()
         self._entries = tuple(initial or ())
         self._answering: Mapping[str, str] = MappingProxyType(dict(answering or {}))
         # unset: the first check re-reads the file, so an edit made between
@@ -65,11 +72,17 @@ class AgentRegistry:
             # load-time warnings are logged again
             config = load_config(self._path)
             entries, answering = tuple(config.mcp.agents), dict(config.answering)
+            owner_changed = (config.access.owner or "").lower() != self._owner
         except Exception as e:  # anything unexpected: no key verifies (fail closed)
             # the error's type only: its text could quote the file, keys included.
             # _answering is not touched: the last valid one stays in force
             log.warning("Cannot load %s (%s), refusing every agent key; "
                         "`hollerback doctor` shows why", self._path, type(e).__name__)
+            return
+        if owner_changed:
+            # as an invalid file: no key, the last valid answering. No values
+            log.warning("access.owner in %s is not the one this gateway started with, refusing every "
+                        "agent key until it is restarted (or the setting is put back)", self._path)
             return
         if entries != old:
             log.info("Agent keys changed: %d configured, %d enabled",

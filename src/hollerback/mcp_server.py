@@ -116,7 +116,6 @@ log = logging.getLogger(__name__)
 NOT_ANSWERED = "This key may not send to that conversation."
 
 
-
 def not_the_answerer(names) -> str:
     """G9.6: the answer to a key whose `answers` covers a conversation that
     `answering` gave to someone else. It names who answers there (mcp.agents

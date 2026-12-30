@@ -65,7 +65,7 @@ def test_answering_config_parses_and_is_saved(tmp_path):
                       {"all": "pi", "group:" + GID: "c", "groups": "b", "contacts": "pi"},
                       {"all": "b"}, {"group:" + GID: "pi"}):
         assert load_config(write(path, answering)).answering == answering
-        assert AgentRegistry(path, []).answering() == answering  # held by the registry
+        assert AgentRegistry(path, [], owner=OWNER).answering() == answering  # held by the registry
         # a save keeps it, and a file without it gets none
         save_config(load_config(path), path)
         assert yaml.safe_load(path.read_text())["answering"] == answering
@@ -127,9 +127,10 @@ def test_answering_config_refuses(tmp_path, answering, config, error):
     # the message never has a key, nor a value that isn't a class or a name
     assert not any(k in str(e.value) for k in KEYS) and "nobody" not in str(e.value)
     assert "everyone" not in str(e.value) and "Owner" not in str(e.value)
-    # and live: an invalid file, no key
-    registry = AgentRegistry(path, [])
+    # and live: an invalid file, no key (for a gateway started with that file's owner)
+    registry = AgentRegistry(path, [], owner=config.get("owner", OWNER))
     assert [registry.entry(k) for k in KEYS] == [None, None, None]
+    assert registry.answering() == {}
 
 
 def test_answering_config_covering_answers(tmp_path):
@@ -206,7 +207,8 @@ def test_answering_config_the_most_specific_entry_wins():
 # ── a server whose keys and answering come from a config.yaml that is re-read ─
 
 class Rig:
-    def __init__(self, tmp_path, answering=None, typing=None, **config):
+    def __init__(self, tmp_path, answering=None, typing=None, server_owner=OWNER.upper(), **config):
+        # server_owner: access.owner as the gateway loaded it at start
         self.path = write(tmp_path / "config.yaml", answering, **config)
         self.buffer = MessageBuffer()
         self.signal = MagicMock(send=AsyncMock(return_value=1), send_group=AsyncMock(return_value=1),
@@ -214,12 +216,12 @@ class Rig:
                                 status=StreamStatus())
         self.typing = typing or MagicMock(limit=120.0, start=MagicMock(return_value=True))
         trust = SimpleNamespace(policy="pairing", contacts=lambda: [dict(c) for c in CONTACTS])
-        self.registry = AgentRegistry(self.path, [])
+        self.registry = AgentRegistry(self.path, [], owner=server_owner)
         self.mcp = build_mcp_server(
             signal_account=GATEWAY, trust=trust, signal_client=self.signal, message_buffer=self.buffer,
             agents=[("pi", KEY_A), ("b", KEY_B), ("c", KEY_C)], host="127.0.0.1", port=0,
             groups=TrustedGroups(None, [GID, GID2]), channel_typing=self.typing,
-            registry=self.registry, owner=OWNER.upper())
+            registry=self.registry, owner=server_owner)
         self.http = httpx.AsyncClient(transport=httpx.ASGITransport(app=self.mcp.streamable_http_app()),
                                       base_url="http://127.0.0.1:7322")
         self.ids = {}
@@ -504,9 +506,99 @@ def test_answering_fails_closed_from_the_first_read(tmp_path):
         registry.answering()["owner"] = "b"
     write(path, {"owner": "b"})
     assert registry.answering() == {"owner": "b"} and registry.entry(KEY_A).name == "pi"
+    with pytest.raises(TypeError):  # also what a re-read made
+        registry.answering()["owner"] = "pi"
+    with pytest.raises(TypeError):
+        registry.caller(KEY_A)[1]["contacts"] = "pi"
+    assert registry.answering() == {"owner": "b"}
     # no file to re-read: as given
     assert AgentRegistry(None, [AgentEntry("pi", KEY_A)], {"owner": "pi"}).answering() == {"owner": "pi"}
     assert AgentRegistry(None, [AgentEntry("pi", KEY_A)]).answering() == {}
+
+
+OWNER2 = "99999999-9999-4999-8999-999999999999"
+
+
+@pytest.mark.parametrize("via", VIAS)
+@pytest.mark.parametrize("start,valid,live,live_answering", [
+    # unset at start, then set live with an answering that is valid for the new file
+    (None, {"contacts": "pi"}, OWNER, {"owner": "pi"}),
+    (None, {}, OWNER.upper(), {"owner": "pi", "contacts": "b"}),
+    (None, {"all": "b"}, OWNER, None),  # also with no answering at all
+    # changed to another account live
+    (OWNER, {"owner": "pi"}, OWNER2, {"owner": "pi"}),
+    (OWNER.upper(), {"owner": "pi"}, OWNER2, {"owner": "b"}),
+    (OWNER, {}, OWNER2.upper(), {}),
+    # removed live
+    (OWNER, {"owner": "pi"}, None, {"contacts": "pi"}),
+    (OWNER, {"contacts": "b"}, None, None),
+])
+async def test_answering_fails_closed_when_the_owner_changes_live(tmp_path, caplog, via, start, valid, live,
+                                                                 live_answering):
+    # conversations are classed with the access.owner the gateway started
+    # with: a file with another one is as an invalid file until a restart
+    caplog.set_level(logging.DEBUG)
+    rig = await Rig(tmp_path, valid, owner=start, server_owner=start).heard()
+    may = {k for k in (KEY_A, KEY_B) if await rig.went(via, OTHER, k)}
+    assert may and rig.registry.answering() == valid
+    log_lines(caplog)
+    rig.signal.reset_mock(), rig.typing.reset_mock()
+
+    rig.set(live_answering, owner=live)
+    assert load_config(rig.path).answering == (live_answering or {})  # a valid file in itself
+    for key in KEYS:
+        for target in (OWNER, O_NUM, OTHER, NUMBER, GID):
+            status, body = await rig.do(via, target, key)
+            assert body == {"error": "unauthorized"} and status == (None if via == "mcp" else 401)
+    assert rig.signal.mock_calls == [] and rig.typing.mock_calls == []  # nothing was sent or shown
+    assert rig.registry.answering() == valid  # the last valid one, not the file's
+    assert [rig.registry.entry(k) for k in KEYS] == [None, None, None]
+    # one warning per change: what happened and what to do, no values
+    lines = log_lines(caplog)
+    [warning] = [x for x in lines if "access.owner" in x]
+    assert "restarted" in warning and "refusing every agent key" in warning
+    assert not any(v.lower() in " ".join(lines).lower() for v in (OWNER, OWNER2))
+    assert not any(x.startswith("Answering changed") for x in lines)
+
+    # the owner it started with again: its keys and its answering
+    rig.set(valid, owner=start)
+    assert {k for k in (KEY_A, KEY_B) if await rig.went(via, OTHER, k)} == may
+    assert rig.registry.answering() == valid
+
+
+@pytest.mark.parametrize("via", VIAS)
+async def test_answering_fails_closed_not_for_the_owner_in_another_case(tmp_path, via):
+    # access.owner written in another case is the same account: nothing is refused
+    rig = await Rig(tmp_path, {"owner": "pi"}, owner=OWNER, server_owner=OWNER).heard()
+    for written, answering in ((OWNER.upper(), {"owner": "pi"}), (OWNER.capitalize(), {"owner": "b"}),
+                               (OWNER, {"owner": "pi"})):
+        rig.set(answering, owner=written)
+        mine, other = (KEY_A, KEY_B) if answering["owner"] == "pi" else (KEY_B, KEY_A)
+        assert await rig.went(via, OWNER, mine)
+        assert await rig.refused(via, OWNER, other, named(answering["owner"]))
+        assert rig.registry.answering() == answering
+    # and a gateway without an owner goes on with a file without one
+    rig = await Rig(tmp_path, {"contacts": "pi"}, owner=None, server_owner=None).heard()
+    rig.set({"contacts": "b"}, owner=None)
+    assert await rig.went(via, OTHER, KEY_B) and await rig.refused(via, OTHER, KEY_A, named("b"))
+
+
+def test_answering_fails_closed_owner_as_start_loaded_it(tmp_path):
+    # `hollerback start` tells the registry the owner it loaded
+    path = write(tmp_path / "config.yaml", {"owner": "pi"}, owner=OWNER)
+    registry = _build_gateway(load_config(path), GATEWAY, path)._agent_registry
+    assert registry.entry(KEY_A).name == "pi" and registry.answering() == {"owner": "pi"}
+    write(path, {"owner": "b"}, owner=OWNER2)
+    assert registry.entry(KEY_A) is None and registry.answering() == {"owner": "pi"}
+    write(path, {"owner": "b"}, owner=OWNER.upper())
+    assert registry.entry(KEY_A).name == "pi" and registry.answering() == {"owner": "b"}
+    # started without one
+    path = write(tmp_path / "config.yaml", {"contacts": "pi"}, owner=None)
+    registry = _build_gateway(load_config(path), GATEWAY, path)._agent_registry
+    assert registry.entry(KEY_A).name == "pi"
+    write(path, {"owner": "pi"}, owner=OWNER)
+    assert registry.entry(KEY_A) is None and registry.verify(KEY_B) is None
+    assert registry.answering() == {"contacts": "pi"}
 
 
 # ── live ─────────────────────────────────────────────────────────────────────

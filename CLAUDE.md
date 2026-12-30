@@ -94,8 +94,9 @@ loaded at start. Never log a key or a config error's text from the live read.
 G9.3 (decisions/integrations.md, 1 and 4): `_agent` in `mcp_server.py` is the
 one place a caller is identified (with `_caller`, G9.6). It returns `AgentRegistry.entry` (the
 enabled `AgentEntry`, read live) for the Bearer key of the request, or None.
-The six MCP tools ask through `_tool_agent` (no agent: `PermissionError`, a
-tool error) and /send, /typing and /events through `_refuse` (401). For a tool the request is the HTTP request that
+The four MCP tools that don't send ask through `_tool_agent` and the two
+send tools through `_tool_caller` (G9.6; no agent: `PermissionError`, a
+tool error), and /send, /typing and /events through `_refuse` (401). For a tool the request is the HTTP request that
 carried that call (`mcp.get_context().request_context.request`), not the
 SDK's `get_access_token()`, which holds the key that opened the MCP session;
 a tool called without a request (in-process) is refused, so tests call
@@ -192,6 +193,14 @@ for "may this key answer here, and if not, who does" (for G9.8's /whoami).
 and replaces it only when a load succeeds: a failed load empties the entries
 (G9.2) and leaves the last valid answering, which `answering()` reports
 (read-only mapping; `cli._build_gateway` passes what start loaded).
+The registry also takes `owner`: access.owner as the server classes with
+(start's; None unset). A live file whose access.owner differs (lower-cased
+compare; unset against set differs) is handled in `_reload` exactly as an
+invalid file (no key, last valid answering, one warning per change without
+values, saying a restart is needed): its answering was validated for an
+owner `build_mcp_server(owner=)` doesn't class with. A registry built
+without `owner` therefore refuses a file that has one. G9.7's backend gets
+this through `answering()`.
 `caller(token)` returns `entry(token)` and the answering of the same load,
 under the registry's (re-entrant) lock. In `mcp_server.py` `_identify` is
 behind `_agent` (asks `registry.entry`: tools that don't send, /events) and
