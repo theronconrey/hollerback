@@ -31,7 +31,7 @@ from mcp.server.auth.provider import AccessToken
 from mcp.server.auth.settings import AuthSettings
 from mcp.server.fastmcp import FastMCP
 
-from .agents import AgentRegistry
+from .agents import AgentRegistry, conversation_classes
 from .channel_typing import GROUP_PREFIX
 from .config import AgentEntry
 from .signal_lint import detect_structural_markdown
@@ -142,6 +142,7 @@ def build_mcp_server(
     guest_access=None,
     channel_typing=None,
     registry: AgentRegistry | None = None,
+    owner: str | None = None,
 ) -> FastMCP:
     """
     Build and return a configured FastMCP instance.
@@ -158,6 +159,7 @@ def build_mcp_server(
     groups:           groups.TrustedGroups (re-read live); None: no group is trusted
     channel_typing:   channel_typing.ChannelTyping behind POST /typing; None: it shows nothing
     registry:         agents.AgentRegistry (re-read live) that verifies keys; None: `agents` as given
+    owner:            access.owner (an ACI), for a conversation's classes; None: unset
     """
     if not agents:
         raise ValueError(
@@ -173,6 +175,9 @@ def build_mcp_server(
     if agents:
         # an IPv6 address goes in brackets ("::" was an invalid URL before G8.9)
         base_url = f"http://[{host}]:{port}" if ":" in host else f"http://{host}:{port}"
+        # no registry: the (name, key) pairs as given, never re-read
+        if registry is None:
+            registry = AgentRegistry(None, [AgentEntry(name=n, key=k) for n, k in agents])
         token_verifier = MultiKeyTokenVerifier(agents, registry)
         auth_settings = AuthSettings(
             issuer_url=base_url,
@@ -186,6 +191,34 @@ def build_mcp_server(
         auth=auth_settings,
         token_verifier=token_verifier,
     )
+
+    async def _agent(request=None) -> AgentEntry | None:
+        """The calling agent: the registry's entry, right now, for the key
+        this call presented (G9.3). The one place a caller is identified, for
+        the routes (their request) and for the MCP tools (no argument: the
+        HTTP request that carried this tool call, not the one that opened the
+        MCP session, which another key may have sent). None: refuse the call."""
+        if request is None:
+            try:
+                request = mcp.get_context().request_context.request
+            except (LookupError, ValueError):  # not called through /mcp
+                return None
+        headers = getattr(request, "headers", None)  # None: not an HTTP request
+        auth = headers.get("authorization", "") if headers is not None else ""
+        token = auth[7:] if auth.lower().startswith("bearer ") else ""
+        # in a thread: the registry may re-read config.yaml
+        return await asyncio.to_thread(registry.entry, token) if token else None
+
+    async def _tool_agent() -> AgentEntry:
+        """_agent for an MCP tool, which refuses by raising (a tool error)."""
+        agent = await _agent()
+        if agent is None:
+            raise PermissionError("unauthorized")
+        return agent
+
+    def _as(agent: AgentEntry, classes: frozenset[str]) -> str:
+        """Who sent, and to what kind of conversation, for the send log lines."""
+        return f"agent {agent.name}; {', '.join(sorted(classes))}"
 
     async def _recipients() -> list[dict]:
         """Trusted contacts as {number, aci, source}, evaluated per call so
@@ -223,6 +256,7 @@ def build_mcp_server(
         Signal messages are not arriving right now (signal-cli down or
         reconnecting); last_signal_error says why.
         """
+        await _tool_agent()
         status = signal_client.status
         last = status.last_event_at
         return {
@@ -250,6 +284,7 @@ def build_mcp_server(
         "inbound" (messaged the gateway in the last 24 hours). The gateway owner
         appears here once listed or paired.
         """
+        await _tool_agent()
         return [{"phone_number": c["number"], "aci": c["aci"], "source": c["source"]}
                 for c in await _recipients()]
 
@@ -361,6 +396,7 @@ def build_mcp_server(
         phone_number is always None on a group message: never put a member's
         number in a group reply.
         """
+        await _tool_agent()
         msgs = await message_buffer.get(since=since)
         if group_id is not None:
             msgs = [m for m in msgs if m.get("group_id") == group_id]
@@ -390,6 +426,7 @@ def build_mcp_server(
         targets for send_group_message. name is the group's title, set by its
         members (untrusted text), or None if signal-cli can't say right now.
         """
+        await _tool_agent()
         ids = await _trusted_group_ids() | await _guest_groups()
         if not ids:
             return []
@@ -406,18 +443,18 @@ def build_mcp_server(
 
     @mcp.tool(description=send_description)
     async def send_signal_message(phone_number: str, message: str) -> SendResult:
-        return await _send(phone_number, message)
+        return await _send(await _tool_agent(), phone_number, message)
 
     @mcp.tool(description=_SEND_GROUP_DESCRIPTION + (
         "\n\nAdditional style guidance from this gateway owner:\n" + style_prompt
         if style_prompt else ""))
     async def send_group_message(group_id: str, message: str) -> SendResult:
-        return await _send_group(group_id, message)
+        return await _send_group(await _tool_agent(), group_id, message)
 
     async def _group_allowed(group_id: str) -> bool:
         return group_id in await _trusted_group_ids() or group_id in await _guest_groups()
 
-    async def _send_group(group_id: str, message: str) -> SendResult:
+    async def _send_group(agent: AgentEntry, group_id: str, message: str) -> SendResult:
         """The one group send path: send_group_message and POST /send with a
         group_id (the channel's reply tool) both use it."""
         lint_error = detect_structural_markdown(message)
@@ -430,31 +467,33 @@ def build_mcp_server(
                 f"{group_id} is not a group this gateway may answer in. "
                 "Use list_signal_groups to see valid groups.")}
         return await _deliver(lambda: signal_client.send_group(group_id, message),
-                              f"group {group_id[:8]}…", message, GROUP_PREFIX + group_id)
+                              f"group {group_id[:8]}…", message, GROUP_PREFIX + group_id,
+                              _as(agent, conversation_classes(owner, group_id=group_id)))
 
     async def _deliver(send, label: str, message: str, conversation: str,
-                       reply: bool = True) -> SendResult:
+                       sent_as: str, reply: bool = True) -> SendResult:
         newest = message_buffer.last_seq  # a message arriving during the send isn't answered by it
         try:
             await send()
             if channel_typing is not None and reply:
                 channel_typing.replied(conversation, newest)
-            log.info("MCP → Signal %s: %r", label, message[:80])
+            log.info("MCP → Signal %s: %r (%s)", label, message[:80], sent_as)
             return {"success": True, "error": None}
         except httpx.TimeoutException:
             # signal-cli may still deliver it: say so, so the agent doesn't
             # blindly retry and send a duplicate
-            log.warning("signal-cli did not confirm a send in time")
+            log.warning("signal-cli did not confirm a send in time (%s)", sent_as)
             if channel_typing is not None and reply:
                 channel_typing.replied(conversation, newest)  # Claude did answer (G8.15, F4)
             return {"success": False, "error": (
                 "signal-cli did not confirm the send in time; the message may still have "
                 "been delivered, so check before sending it again")}
         except Exception as e:
-            log.error("MCP send failed: %s", e)
+            log.error("MCP send failed: %s (%s)", e, sent_as)
             return {"success": False, "error": str(e) or type(e).__name__}
 
-    async def _send(phone_number: str, message: str, reply: bool = True) -> SendResult:
+    async def _send(agent: AgentEntry, phone_number: str, message: str,
+                    reply: bool = True) -> SendResult:
         """The one send path: MCP send_signal_message and POST /send (the
         channel's reply tool) both use it, so trust, recipient resolution and
         the plain-text contract can't drift apart."""
@@ -486,28 +525,30 @@ def build_mcp_server(
             }
         # send to the account when known: a number may since belong to someone else
         target = contact["aci"] or contact["number"]
+        # no aci: a listed number whose account isn't known yet
+        classes = conversation_classes(owner, account=contact["aci"])
         return await _deliver(lambda: signal_client.send(target, message),
-                              contact["number"] or target, message, target.lower(), reply)
+                              contact["number"] or target, message, target.lower(),
+                              _as(agent, classes), reply)
 
     from mcp.server.transport_security import TransportSecurityMiddleware
     _transport_security = TransportSecurityMiddleware(mcp.settings.transport_security)
 
     async def _refuse(request):
         """Host/Origin check (as FastMCP does for /mcp), then the agent key.
-        Returns an error response, or None if the request may proceed."""
+        Returns (the calling agent, None), or (None, an error response)."""
         from starlette.responses import JSONResponse
         rejected = await _transport_security.validate_request(request, is_post=request.method == "POST")
         if rejected is not None:
-            return rejected
-        if not await _key_ok(request):
-            return JSONResponse({"error": "unauthorized"}, status_code=401)
-        return None
+            return None, rejected
+        agent = await _agent(request)
+        if agent is None:
+            return None, JSONResponse({"error": "unauthorized"}, status_code=401)
+        return agent, None
 
     async def _key_ok(request) -> bool:
         """The request carries an agent key that verifies right now."""
-        auth = request.headers.get("authorization", "")
-        token = auth[7:] if auth.lower().startswith("bearer ") else ""
-        return bool(token) and await token_verifier.verify_token(token) is not None
+        return await _agent(request) is not None
 
     @mcp.custom_route("/send", methods=["POST"])
     async def send_route(request):
@@ -517,7 +558,7 @@ def build_mcp_server(
         "reply": false (the channel's permission prompts) leaves the typing
         indicator running."""
         from starlette.responses import JSONResponse
-        refused = await _refuse(request)
+        agent, refused = await _refuse(request)
         if refused is not None:
             return refused
         try:
@@ -526,14 +567,14 @@ def build_mcp_server(
             return JSONResponse({"success": False, "error": "body must be JSON"}, status_code=400)
         if (isinstance(body, dict) and isinstance(body.get("group_id"), str)
                 and isinstance(body.get("message"), str) and "phone_number" not in body):
-            return JSONResponse(await _send_group(body["group_id"], body["message"]))
+            return JSONResponse(await _send_group(agent, body["group_id"], body["message"]))
         if (not isinstance(body, dict) or not isinstance(body.get("phone_number"), str)
                 or not isinstance(body.get("message"), str) or "group_id" in body):
             return JSONResponse({"success": False, "error": (
                 "need string message and exactly one of phone_number or group_id")},
                 status_code=400)
         # a permission prompt isn't the answer Claude is still working on
-        return JSONResponse(await _send(body["phone_number"], body["message"],
+        return JSONResponse(await _send(agent, body["phone_number"], body["message"],
                                         reply=body.get("reply") is not False))
 
     async def _typing_allowed(recipient: str | None, group_id: str | None) -> str | None:
@@ -552,7 +593,7 @@ def build_mcp_server(
         or {"id": ..., "group_id": str}: Claude Code was given that message, so
         show the typing indicator there until a reply or the time limit."""
         from starlette.responses import JSONResponse
-        refused = await _refuse(request)
+        _, refused = await _refuse(request)
         if refused is not None:
             return refused
         try:
@@ -600,7 +641,7 @@ def build_mcp_server(
         from starlette.responses import JSONResponse, StreamingResponse
 
         # same Host/Origin (DNS-rebinding) check FastMCP applies to /mcp
-        refused = await _refuse(request)
+        _, refused = await _refuse(request)
         if refused is not None:
             return refused
 

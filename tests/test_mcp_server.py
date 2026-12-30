@@ -57,6 +57,7 @@ from hollerback.mcp_server import build_mcp_server
 from hollerback.message_buffer import MessageBuffer
 from hollerback.pairing import PairingStore
 from hollerback.trust import TrustPolicy
+from test_agent_identity import call_tool  # G9.3: a tool call needs its agent's key
 
 GATEWAY = "+10000000000"
 
@@ -76,7 +77,7 @@ def _server(trust, buffer=None, signal=None):
 
 
 async def _call(mcp, name, args=None):
-    content = await mcp.call_tool(name, args or {})
+    content = await call_tool(mcp, name, args)
     if isinstance(content, tuple):  # (content, structured) on newer mcp
         content = content[0]
     items = [json.loads(c.text) for c in content]
@@ -401,7 +402,7 @@ async def test_all_tool_outputs_match_declared_schemas(tmp_path):
         (open_mcp, "get_signal_identity", {}),
     ]
     for server, name, args in [(mcp, n, a) for n, a in calls] + extra:
-        result = await server.call_tool(name, args)
+        result = await call_tool(server, name, args)
         structured = result[1] if isinstance(result, tuple) else None
         assert structured is not None, f"{name} returned no structured output"
         jsonschema.validate(structured, schemas[name])

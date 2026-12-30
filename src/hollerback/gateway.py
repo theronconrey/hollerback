@@ -396,6 +396,7 @@ class Gateway:
             guest_access=self._guest_access(),
             channel_typing=self._channel_typing,
             registry=self._agent_registry,
+            owner=self._owner,
         )
         config = uvicorn.Config(
             self._watch_lifespan(mcp.streamable_http_app()),

@@ -10,6 +10,7 @@ from hollerback.mcp_server import build_mcp_server
 from hollerback.message_buffer import MessageBuffer
 from hollerback.pairing import PairingStore
 from hollerback.trust import TrustPolicy
+from test_agent_identity import call_tool  # G9.3: a tool call needs its agent's key
 
 GATEWAY = "+10000000000"
 GID = "Z3JvdXAtaWQtZm9yLXRlc3RzLW9ubHktMDAwMDAwMDA="
@@ -39,7 +40,7 @@ def server(tmp_path, buffer=None, groups=(GID,), policy="pairing", group_store=N
 
 
 async def call(mcp, name, args=None):
-    content = await mcp.call_tool(name, args or {})
+    content = await call_tool(mcp, name, args)
     if isinstance(content, tuple):
         content = content[0]
     return [json.loads(c.text) for c in content]

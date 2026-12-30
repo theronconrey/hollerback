@@ -12,6 +12,7 @@ from hollerback.channel import Channel
 from hollerback.gateway import Gateway
 from hollerback.mcp_server import build_mcp_server
 from hollerback.signal_client import StreamStatus
+from test_agent_identity import call_tool  # G9.3: a tool call needs its agent's key
 
 KEY = "reply-agent-key-0123456789"
 ACI_OK = "11111111-1111-4111-8111-111111111111"
@@ -79,7 +80,7 @@ async def test_channel_reply_lint(gateway):
     resp = await call_reply(channel_for(gw, base), ACI_OK, text)
     assert resp["result"]["isError"] is True
     reply_error = resp["result"]["content"][0]["text"]
-    direct = await mcp.call_tool("send_signal_message", {"phone_number": ACI_OK, "message": text})
+    direct = await call_tool(mcp, "send_signal_message", {"phone_number": ACI_OK, "message": text})
     direct_error = (direct[1] if isinstance(direct, tuple) else json.loads(direct[0].text))["error"]
     assert reply_error == direct_error
     signal.send.assert_not_called()
@@ -276,7 +277,7 @@ async def test_gateway_send_timeout_says_may_have_been_delivered(tmp_path, monke
         mcp = build_mcp_server(signal_account="+10000000000", trust=TrustPolicy("open", allowed_users=["+15550001111"]),
                                signal_client=client, message_buffer=MessageBuffer(), agents=[("t", KEY)],
                                host="127.0.0.1", port=0)
-        result = await mcp.call_tool("send_signal_message", {"phone_number": "+15550001111", "message": "hi"})
+        result = await call_tool(mcp, "send_signal_message", {"phone_number": "+15550001111", "message": "hi"})
         out = result[1] if isinstance(result, tuple) else json.loads(result[0].text)
     finally:
         await client.close()
@@ -297,6 +298,6 @@ async def test_gateway_send_error_is_never_empty(tmp_path):
     mcp = build_mcp_server(signal_account="+10000000000", trust=TrustPolicy("open", allowed_users=["+15550001111"]),
                            signal_client=signal, message_buffer=MessageBuffer(), agents=[("t", KEY)],
                            host="127.0.0.1", port=0)
-    result = await mcp.call_tool("send_signal_message", {"phone_number": "+15550001111", "message": "hi"})
+    result = await call_tool(mcp, "send_signal_message", {"phone_number": "+15550001111", "message": "hi"})
     out = result[1] if isinstance(result, tuple) else json.loads(result[0].text)
     assert out["success"] is False and out["error"] == "Blank"

@@ -14,6 +14,7 @@ from hollerback.cli import cli
 from hollerback.config import Config, save_config
 from hollerback.guests import GuestFileError, GuestStore, parse_tools
 from hollerback.signal_client import IncomingMessage, SignalClient
+from test_agent_identity import call_tool  # G9.3: a tool call needs its agent's key
 
 ACCOUNT = "+10000000000"
 OWNER = "aaaaaaaa-0000-4000-8000-000000000001"
@@ -268,7 +269,7 @@ async def test_guest_not_dm_not_a_contact(tmp_path):
     mcp = build_mcp_server(signal_account=ACCOUNT, trust=trust, signal_client=AsyncMock(),
                            message_buffer=MessageBuffer(), agents=[("t", "k" * 16)],
                            host="127.0.0.1", port=7322)
-    content = await mcp.call_tool("list_signal_contacts", {})
+    content = await call_tool(mcp, "list_signal_contacts")
     content = content[0] if isinstance(content, tuple) else content
     assert all(GUEST not in c.text for c in content)
 
