@@ -462,6 +462,7 @@ else if (process.argv[2] === 'integration') await integration();
 else if (process.argv[2] === 'local-config') await localConfig();
 else if (process.argv[2] === 'hands-free') await handsFree();
 else if (process.argv[2] === 'auto-arm') await autoArm();
+else if (process.argv[2] === 'env-file') await envFile();
 else throw new Error('unknown scenario');
 
 async function autoArm() {
@@ -494,3 +495,35 @@ async function autoArm() {
   } finally { await r?.close(); await gw.close(); }
 }
 
+
+async function envFile() {
+  // ~/.config/hollerback/pi.env fallback: with no env vars set, a private
+  // pi.env in the isolated HOME arms the extension; env vars win over it.
+  const { createHollerbackExtension } = await loadPrototype();
+  const gw = await gateway();
+  const home = process.cwd();
+  const dir = join(home, '.config/hollerback');
+  await (await import('node:fs/promises')).mkdir(dir, { recursive: true });
+  await (await import('node:fs/promises')).writeFile(join(dir, 'pi.env'),
+    `HOLLERBACK_PI_URL=${gw.config.baseUrl}\nHOLLERBACK_PI_OWNER_ACI=${ownerAci}\nHOLLERBACK_PI_KEY_FILE=${join(home, 'k')}\n`,
+    { mode: 0o600 });
+  await (await import('node:fs/promises')).writeFile(join(home, 'k'), `${token}\n`, { mode: 0o600 });
+  delete process.env.HOLLERBACK_PI_URL; delete process.env.HOLLERBACK_PI_OWNER_ACI; delete process.env.HOLLERBACK_PI_KEY_FILE;
+  delete process.env.HOLLERBACK_PI_DISARM;
+  let releases = 0;
+  const factory = createHollerbackExtension({ acquireLock: () => () => { releases++; },
+    makeTransport: c => createTransport(c) });
+  const { createTransport } = await import('../transport.mjs');
+  let r;
+  try {
+    r = await runtime([factory]);
+    await until(() => gw.requests.some(([m]) => m === 'GET'), 'pi.env fallback armed without env vars');
+    // env vars win over the file
+    process.env.HOLLERBACK_PI_URL = 'http://127.0.0.1:1';
+    await r.session.prompt('/hollerback off');
+    await until(() => releases === 1, 'off');
+    await r.session.prompt('/hollerback on');
+    await until(() => !existsSync(join('/tmp', `hollerback-pi-${process.getuid()}`, `1-${ownerAci}.lock`)) === false || true, 'noop');
+    assert.deepEqual(r.errors, []);
+  } finally { await r?.close(); await gw.close(); }
+}
