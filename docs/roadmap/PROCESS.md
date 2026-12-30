@@ -167,24 +167,32 @@ trunk named `main`, short-lived branches and release tags on the trunk.
   independent review already does that job and leaves receipts. External
   contributions come in as PRs and are taken through a goal (as PR #3 was in
   G0.3), then merged with `gh pr merge N --merge`.
-- **Releases are tags on `main`.** After the milestone gate closes and the
-  version is bumped and committed:
+- **Releases are tags on `main`.** After the milestone gate closes: bump
+  `version` in `pyproject.toml`, rename the "Unreleased" section of
+  `CHANGELOG.md` to the version and its date, commit on `main`, then:
 
   ```
   git tag -a vX.Y.Z -m "hollerback X.Y.Z"
   git push origin vX.Y.Z
-  gh release create vX.Y.Z --verify-tag --notes-file <notes>
-  uv build && uv publish      # PyPI, token in ~/.config/pypi-hollerback.token
   ```
+
+  Pushing the tag runs `.github/workflows/release.yml`, and nothing else
+  does: it refuses a tag that doesn't match `pyproject.toml` or isn't on
+  `main`, builds, publishes to PyPI by trusted publishing (no token), and
+  creates the GitHub release with the built files and that version's
+  `CHANGELOG.md` section as its notes. If a job fails, re-run the failed
+  jobs of that run; a file already on PyPI is skipped. `v*` tags can't be
+  moved or deleted, so a wrong tag means the next version number. Don't
+  upload release files by hand.
 
   No stable branch at this size. If a fix must go to an old release, branch
   `release-X.Y` from its tag at that point.
 - **GitHub enforces part of this:** rulesets block force-pushes and deletion
   of `main` and any update or deletion of `v*` tags; PRs can only be merged
   with a merge commit (squash and rebase merging are off). PRs and status
-  checks are not required, so agents can push to `main`. If CI is added, a
-  workflow running `python3 scripts/gate.py verify` is the natural first
-  check.
+  checks are not required, so agents can push to `main`. CI
+  (`.github/workflows/ci.yml`) runs the test suite on every push to `main`
+  and every PR; it does not run `python3 scripts/gate.py verify` yet.
 
 Releases so far: 0.2.0 shipped M1; 0.3.0 shipped M2 and M3 together. 0.3.1 shipped M4, 0.4.0 M5, 0.5.6 M6 with M8's G8.1 (0.5.0 to 0.5.5 were never published), and 0.5.8 M8's G8.2 to G8.4 (0.5.7 was never published). 0.5.9 (tag `v0.5.9` at 3291dfe, 2026-12-24, on PyPI) shipped the sandbox (G8.7, G8.13, G8.14, G8.16). It went out before those goals closed: `gate.py status` still shows them, and G8.6, with stale receipts and their live checks unattested. G8.5, G8.8 and G8.17 landed on `main` after the tag with check receipts only (no review, not closed) and are in no release.
 
