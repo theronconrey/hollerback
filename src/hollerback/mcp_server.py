@@ -22,7 +22,7 @@ import json
 import logging
 import re
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Mapping
 from contextlib import asynccontextmanager
 from typing import TypedDict
 
@@ -31,7 +31,7 @@ from mcp.server.auth.provider import AccessToken
 from mcp.server.auth.settings import AuthSettings
 from mcp.server.fastmcp import FastMCP
 
-from .agents import AgentRegistry, agent_answers, agent_hears, conversation_classes
+from .agents import AgentRegistry, Standing, agent_answers, agent_hears, conversation_classes, standing
 from .channel_typing import GROUP_PREFIX
 from .config import AgentEntry
 from .signal_lint import detect_structural_markdown
@@ -115,6 +115,15 @@ log = logging.getLogger(__name__)
 # whoever was named: it must not say whether they exist or are trusted
 NOT_ANSWERED = "This key may not send to that conversation."
 
+
+def not_the_answerer(names) -> str:
+    """G9.6: the answer to a key whose `answers` covers a conversation that
+    `answering` gave to someone else. It names who answers there (mcp.agents
+    names, or backend) and nothing else: not the recipient, nor whether there
+    is one."""
+    return f"That conversation is answered by {' and '.join(names)}."
+
+
 EVENTS_HEARTBEAT = 15.0  # seconds between keepalives on an idle /events stream
 
 
@@ -196,12 +205,12 @@ def build_mcp_server(
         token_verifier=token_verifier,
     )
 
-    async def _agent(request=None) -> AgentEntry | None:
-        """The calling agent: the registry's entry, right now, for the key
-        this call presented (G9.3). The one place a caller is identified, for
-        the routes (their request) and for the MCP tools (no argument: the
-        HTTP request that carried this tool call, not the one that opened the
-        MCP session, which another key may have sent). None: refuse the call."""
+    async def _identify(request, ask):
+        """Ask the registry, right now, about the key this call presented.
+        The one place a caller is identified (G9.3), for the routes (their
+        request) and for the MCP tools (None: the HTTP request that carried
+        this tool call, not the one that opened the MCP session, which
+        another key may have sent). None: no key was presented."""
         if request is None:
             try:
                 request = mcp.get_context().request_context.request
@@ -211,14 +220,27 @@ def build_mcp_server(
         auth = headers.get("authorization", "") if headers is not None else ""
         token = auth[7:] if auth.lower().startswith("bearer ") else ""
         # in a thread: the registry may re-read config.yaml
-        return await asyncio.to_thread(registry.entry, token) if token else None
+        return await asyncio.to_thread(ask, token) if token else None
 
-    async def _tool_agent() -> AgentEntry:
-        """_agent for an MCP tool, which refuses by raising (a tool error)."""
-        agent = await _agent()
+    async def _agent(request=None) -> AgentEntry | None:
+        """The calling agent: the registry's entry for the call's key. None:
+        refuse the call."""
+        return await _identify(request, registry.entry)
+
+    async def _caller(request=None) -> tuple[AgentEntry | None, Mapping[str, str]]:
+        """_agent for a call that sends: the agent, and `answering` as the
+        same reading of config.yaml has it (G9.6). No agent: refuse the call."""
+        return await _identify(request, registry.caller) or (None, {})
+
+    async def _tool_caller() -> tuple[AgentEntry, Mapping[str, str]]:
+        """_caller for an MCP tool, which refuses by raising (a tool error)."""
+        agent, answering = await _caller()
         if agent is None:
             raise PermissionError("unauthorized")
-        return agent
+        return agent, answering
+
+    async def _tool_agent() -> AgentEntry:
+        return (await _tool_caller())[0]
 
     def _as(agent: AgentEntry, classes: frozenset[str]) -> str:
         """Who sent, and to what kind of conversation, for the send log lines."""
@@ -253,25 +275,33 @@ def build_mcp_server(
             return _AMBIGUOUS  # the caller must use the aci
         return (paired or matches or [None])[0]
 
-    def _answers_dm(agent: AgentEntry, contact, identifier: str) -> bool:
-        """Whether the agent may send to the DM an identifier names (G9.5);
-        contact is what _resolve made of it. A contact is classed by its
-        account. Anything else (nobody trusted, or ambiguous) is the owner's
-        DM if the identifier is access.owner and otherwise of no known
-        account, so a key that may not send there gets the same answer
-        whether or not such a person exists or is trusted."""
+    def _dm_standing(agent: AgentEntry, answering, contact, identifier: str) -> Standing:
+        """What the agent is to the DM an identifier names: whether its
+        `answers` covers it (G9.5) and who answers it (G9.6); contact is what
+        _resolve made of it. A contact is classed by its account. Anything
+        else (nobody trusted, or ambiguous) is the owner's DM if the
+        identifier is access.owner and otherwise of no known account, so a key
+        that may not send there gets the same answer whether or not such a
+        person exists or is trusted."""
         if contact is None or contact is _AMBIGUOUS:
             account = identifier if owner and identifier.lower() == owner.lower() else None
         else:
             account = contact["aci"]
-        return agent_answers(agent, owner, account=account)
+        return standing(agent, answering, owner, account=account)
 
-    async def _answers(agent: AgentEntry, recipient: str | None, group_id: str | None) -> bool:
-        """agent_answers for what a route was given: a group id, or else a
-        DM recipient (a number or an aci)."""
-        if group_id is not None:
-            return agent_answers(agent, owner, group_id=group_id)
-        return _answers_dm(agent, _resolve(await _recipients(), recipient), recipient)
+    def _refusal(st: Standing, tool: str, where: str) -> str | None:
+        """The error for a send this key may not make, logged, or None. Its
+        `answers` first (G9.5): a key that may not send to the conversation
+        is not told who answers it. Then the answerer (G9.6). Neither the
+        answer nor the log line has the recipient."""
+        if not st.in_scope:
+            log.info("MCP %s refused: agent %s may not send to that %s", tool, st.name, where)
+            return NOT_ANSWERED
+        if not st.is_answerer:
+            log.info("MCP %s refused: agent %s is not the answerer of that %s (%s)",
+                     tool, st.name, where, ", ".join(st.others))
+            return not_the_answerer(st.others)
+        return None
 
     @mcp.tool()
     async def get_signal_identity() -> Identity:
@@ -475,27 +505,28 @@ def build_mcp_server(
 
     @mcp.tool(description=send_description)
     async def send_signal_message(phone_number: str, message: str) -> SendResult:
-        return await _send(await _tool_agent(), phone_number, message)
+        return await _send(*await _tool_caller(), phone_number, message)
 
     @mcp.tool(description=_SEND_GROUP_DESCRIPTION + (
         "\n\nAdditional style guidance from this gateway owner:\n" + style_prompt
         if style_prompt else ""))
     async def send_group_message(group_id: str, message: str) -> SendResult:
-        return await _send_group(await _tool_agent(), group_id, message)
+        return await _send_group(*await _tool_caller(), group_id, message)
 
     async def _group_allowed(group_id: str) -> bool:
         return group_id in await _trusted_group_ids() or group_id in await _guest_groups()
 
-    async def _send_group(agent: AgentEntry, group_id: str, message: str) -> SendResult:
+    async def _send_group(agent: AgentEntry, answering, group_id: str, message: str) -> SendResult:
         """The one group send path: send_group_message and POST /send with a
         group_id (the channel's reply tool) both use it."""
         lint_error = detect_structural_markdown(message)
         if lint_error is not None:
             log.info("MCP send_group_message rejected: %s", lint_error)
             return {"success": False, "error": lint_error}
-        if not agent_answers(agent, owner, group_id=group_id):  # G9.5, before the group is looked up
-            log.info("MCP send_group_message refused: agent %s may not send to that group", agent.name)
-            return {"success": False, "error": NOT_ANSWERED}
+        # G9.5 and G9.6, before the group is looked up
+        refusal = _refusal(standing(agent, answering, owner, group_id=group_id), "send_group_message", "group")
+        if refusal is not None:
+            return {"success": False, "error": refusal}
         if not await _group_allowed(group_id):
             log.info("MCP send_group_message refused: not a group this gateway may answer in")
             return {"success": False, "error": (
@@ -527,7 +558,7 @@ def build_mcp_server(
             log.error("MCP send failed: %s (%s)", e, sent_as)
             return {"success": False, "error": str(e) or type(e).__name__}
 
-    async def _send(agent: AgentEntry, phone_number: str, message: str,
+    async def _send(agent: AgentEntry, answering, phone_number: str, message: str,
                     reply: bool = True) -> SendResult:
         """The one send path: MCP send_signal_message and POST /send (the
         channel's reply tool) both use it, so trust, recipient resolution and
@@ -539,10 +570,10 @@ def build_mcp_server(
 
         contacts = await _recipients()
         contact = _resolve(contacts, phone_number)
-        # G9.5, before any answer that tells who is a contact
-        if not _answers_dm(agent, contact, phone_number):
-            log.info("MCP send_signal_message refused: agent %s may not send to that DM", agent.name)
-            return {"success": False, "error": NOT_ANSWERED}
+        # G9.5 and G9.6, before any answer that tells who is a contact
+        refusal = _refusal(_dm_standing(agent, answering, contact, phone_number), "send_signal_message", "DM")
+        if refusal is not None:
+            return {"success": False, "error": refusal}
         if contact is _AMBIGUOUS:
             acis = sorted(c["aci"] for c in contacts if c["aci"] and c["number"] == phone_number)
             return {
@@ -573,17 +604,18 @@ def build_mcp_server(
     from mcp.server.transport_security import TransportSecurityMiddleware
     _transport_security = TransportSecurityMiddleware(mcp.settings.transport_security)
 
-    async def _refuse(request):
+    async def _refuse(request, sends: bool = False):
         """Host/Origin check (as FastMCP does for /mcp), then the agent key.
-        Returns (the calling agent, None), or (None, an error response)."""
+        Returns (the calling agent, None), or (None, an error response). For
+        a route that sends, the first is _caller's pair: (agent, answering)."""
         from starlette.responses import JSONResponse
         rejected = await _transport_security.validate_request(request, is_post=request.method == "POST")
         if rejected is not None:
             return None, rejected
-        agent = await _agent(request)
-        if agent is None:
+        caller = await _caller(request) if sends else (await _agent(request), None)
+        if caller[0] is None:
             return None, JSONResponse({"error": "unauthorized"}, status_code=401)
-        return agent, None
+        return (caller if sends else caller[0]), None
 
     @mcp.custom_route("/send", methods=["POST"])
     async def send_route(request):
@@ -593,7 +625,7 @@ def build_mcp_server(
         "reply": false (the channel's permission prompts) leaves the typing
         indicator running."""
         from starlette.responses import JSONResponse
-        agent, refused = await _refuse(request)
+        caller, refused = await _refuse(request, sends=True)
         if refused is not None:
             return refused
         try:
@@ -602,25 +634,33 @@ def build_mcp_server(
             return JSONResponse({"success": False, "error": "body must be JSON"}, status_code=400)
         if (isinstance(body, dict) and isinstance(body.get("group_id"), str)
                 and isinstance(body.get("message"), str) and "phone_number" not in body):
-            return JSONResponse(await _send_group(agent, body["group_id"], body["message"]))
+            return JSONResponse(await _send_group(*caller, body["group_id"], body["message"]))
         if (not isinstance(body, dict) or not isinstance(body.get("phone_number"), str)
                 or not isinstance(body.get("message"), str) or "group_id" in body):
             return JSONResponse({"success": False, "error": (
                 "need string message and exactly one of phone_number or group_id")},
                 status_code=400)
         # a permission prompt isn't the answer Claude is still working on
-        return JSONResponse(await _send(agent, body["phone_number"], body["message"],
+        return JSONResponse(await _send(*caller, body["phone_number"], body["message"],
                                         reply=body.get("reply") is not False))
 
-    async def _typing_allowed(recipient: str | None, group_id: str | None) -> str | None:
-        """The conversation to show the indicator in, or None where /send
-        would refuse to send."""
+    async def _typing_place(caller, recipient: str | None, group_id: str | None):
+        """What /typing was given, looked up once: (the caller's Standing
+        there, the conversation to show the indicator in). The conversation
+        is a function to await, called only for a caller who may send: None
+        where /send would refuse to send."""
+        agent, answering = caller
         if group_id is not None:
-            return GROUP_PREFIX + group_id if await _group_allowed(group_id) else None
+            async def group():
+                return GROUP_PREFIX + group_id if await _group_allowed(group_id) else None
+            return standing(agent, answering, owner, group_id=group_id), group
         contact = _resolve(await _recipients(), recipient)
-        if contact is None or contact is _AMBIGUOUS:
-            return None
-        return (contact["aci"] or contact["number"]).lower()
+
+        async def dm():
+            if contact is None or contact is _AMBIGUOUS:
+                return None
+            return (contact["aci"] or contact["number"]).lower()
+        return _dm_standing(agent, answering, contact, recipient), dm
 
     @mcp.custom_route("/typing", methods=["POST"])
     async def typing_route(request):
@@ -628,7 +668,7 @@ def build_mcp_server(
         or {"id": ..., "group_id": str}: Claude Code was given that message, so
         show the typing indicator there until a reply or the time limit."""
         from starlette.responses import JSONResponse
-        agent, refused = await _refuse(request)
+        caller, refused = await _refuse(request, sends=True)
         if refused is not None:
             return refused
         try:
@@ -641,16 +681,17 @@ def build_mcp_server(
                 or not isinstance(recipient if "phone_number" in body else group_id, str)):
             return JSONResponse({"success": False, "error": (
                 "need a string id and exactly one of phone_number or group_id")}, status_code=400)
-        # G9.5, before anything is said about the id or the recipient
-        if not await _answers(agent, recipient, group_id):
-            log.info("MCP typing refused: agent %s may not send to that conversation", agent.name)
-            return JSONResponse({"success": False, "error": NOT_ANSWERED}, status_code=403)
+        # G9.5 and G9.6, before anything is said about the id or the recipient
+        st, conversation_of = await _typing_place(caller, recipient, group_id)
+        refusal = _refusal(st, "typing", "conversation")
+        if refusal is not None:
+            return JSONResponse({"success": False, "error": refusal}, status_code=403)
         ev_epoch, _, ev_seq = event_id.partition("-")
         known = (ev_epoch == message_buffer.epoch and _SEQ.fullmatch(ev_seq)
                  and int(ev_seq) <= message_buffer.last_seq)
         if channel_typing is None or not known:
             return JSONResponse({"success": False, "error": None})
-        conversation = await _typing_allowed(recipient, group_id)
+        conversation = await conversation_of()
         if conversation is None:
             return JSONResponse({"success": False, "error": "not a conversation this gateway may message"})
         # G8.15 (review F1): only for a message of that conversation, and not
@@ -661,10 +702,14 @@ def build_mcp_server(
             return JSONResponse({"success": False, "error": None})
 
         async def still_allowed() -> bool:
-            # the key and its answers as config.yaml has them at each refresh
-            caller = await _agent(request)
-            return (caller is not None and await _answers(caller, recipient, group_id)
-                    and await _typing_allowed(recipient, group_id) == conversation)
+            # the key, its answers and the conversation's answerer as
+            # config.yaml has them at each refresh: an indicator a key started
+            # is not kept up once it is someone else's to answer
+            now = await _caller(request)
+            if now[0] is None:
+                return False
+            st, conversation_of = await _typing_place(now, recipient, group_id)
+            return st.may_answer and await conversation_of() == conversation
 
         return JSONResponse({"success": channel_typing.start(conversation, int(ev_seq), still_allowed),
                              "error": None})

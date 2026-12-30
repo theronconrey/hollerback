@@ -92,10 +92,11 @@ in `get_signal_identity` and the empty-keys refusal still use the entries
 loaded at start. Never log a key or a config error's text from the live read.
 
 G9.3 (decisions/integrations.md, 1 and 4): `_agent` in `mcp_server.py` is the
-one place a caller is identified. It returns `AgentRegistry.entry` (the
+one place a caller is identified (with `_caller`, G9.6). It returns `AgentRegistry.entry` (the
 enabled `AgentEntry`, read live) for the Bearer key of the request, or None.
-The six MCP tools ask through `_tool_agent` (no agent: `PermissionError`, a
-tool error) and /send, /typing and /events through `_refuse` (401). For a tool the request is the HTTP request that
+The four MCP tools that don't send ask through `_tool_agent` and the two
+send tools through `_tool_caller` (G9.6; no agent: `PermissionError`, a
+tool error), and /send, /typing and /events through `_refuse` (401). For a tool the request is the HTTP request that
 carried that call (`mcp.get_context().request_context.request`), not the
 SDK's `get_access_token()`, which holds the key that opened the MCP session;
 a tool called without a request (in-process) is refused, so tests call
@@ -147,7 +148,8 @@ account=)` is the only place sending is decided: None or `all` is
 everywhere; a group needs `groups` or its `group:<id>`; a DM needs every
 class of `conversation_classes`, so an unknown account needs `owner` and
 `contacts` (hearing takes any class, answering every). In `mcp_server.py`
-`_answers_dm(agent, contact, identifier)` classes what `_resolve` returned:
+`_dm_standing(agent, answering, contact, identifier)` (G9.6; its `in_scope`
+is `agent_answers`) classes what `_resolve` returned:
 a contact by its `aci`; nobody or `_AMBIGUOUS` as the owner's DM only if the
 identifier is `access.owner` (without case), else as an unknown account, so
 a key that can't send to every DM gets the refusal, never "not a trusted
@@ -156,10 +158,10 @@ contact" or the ambiguity error, for anyone it couldn't send to anyway.
 `_group_allowed` (both after the lint, which is about the text only), so
 the tools and /send, with or without `"reply": false`, answer
 `{"success": false, "error": NOT_ANSWERED}` (one fixed string, HTTP 200)
-and nothing reaches `_deliver`. /typing checks through `_answers` right
-after its body check, before the event id is looked at: 403 with the same
-body, also with no `channel_typing`; its `still_allowed` asks `_agent` and
-`_answers` again at every refresh. `list_signal_contacts` and
+and nothing reaches `_deliver`. /typing checks (`_typing_place`, `_refusal`)
+right after its body check, before the event id is looked at: 403 with the
+same body, also with no `channel_typing`; its `still_allowed` asks `_caller`
+and `_typing_place` again at every refresh. `list_signal_contacts` and
 `list_signal_groups` keep only entries `agent_answers` allows (a contact
 with no `aci` needs both DM classes; signal-cli isn't asked for names when
 no group is left). Refusals are logged at INFO with the agent's name and
@@ -167,6 +169,61 @@ neither the recipient nor the text. Never put the recipient in the refusal
 or its log line. Left as it was: within its `answers` a key still gets the
 recipient errors and the /typing id answer, and a key with only `owner` or
 only `contacts` learns whether a number it names is a contact of that class.
+
+G9.6 (decisions/integrations.md, 2 and 3): top-level `answering` in
+config.yaml, class -> answerer (an mcp.agents name or `backend`,
+`RESERVED_AGENT_NAME`). `_answering` in `config.py` validates it for loading
+and the live re-read (not a mapping, also an explicit null; a key that is no
+class; `owner` without access.owner; an answerer that is no entry's name nor
+`backend`; `backend` with agent.backend none; an answerer whose `answers`
+doesn't cover the class, `scope_covers`: `all` needs all or owner (if set),
+contacts and groups); an error names the class once it is known to be one
+and the answerer's name once it is an entry's, never another value. A
+disabled answerer loads. `Config.answering` is a dict, `{}` when unset;
+`save_config` writes it only when non-empty. `agents.answerers(answering,
+owner, group_id=, account=)` is the only place a conversation's answerers are
+decided: per class the most specific entry (`group:<id>`, then
+owner/contacts/groups, then `all`); a group has at most one, a DM of unknown
+account the answerer of each of its two classes; empty means nobody was
+assigned and nothing changes. `agents.standing(agent, answering, owner, ...)`
+gives a `Standing` (`in_scope` = `agent_answers`, `answerers`, `is_answerer`
+= answerers within {its name}, `may_answer` = both, `others`): the one value
+for "may this key answer here, and if not, who does" (for G9.8's /whoami).
+`AgentRegistry(path, initial, answering)` holds answering beside the entries
+and replaces it only when a load succeeds: a failed load empties the entries
+(G9.2) and leaves the last valid answering, which `answering()` reports
+(read-only mapping; `cli._build_gateway` passes what start loaded).
+The registry also takes `owner`: access.owner as the server classes with
+(start's; None unset). A live file whose access.owner differs (lower-cased
+compare; unset against set differs) is handled in `_reload` exactly as an
+invalid file (no key, last valid answering, one warning per change without
+values, saying a restart is needed): its answering was validated for an
+owner `build_mcp_server(owner=)` doesn't class with. A registry built
+without `owner` therefore refuses a file that has one. G9.7's backend gets
+this through `answering()`.
+`caller(token)` returns `entry(token)` and the answering of the same load,
+under the registry's (re-entrant) lock. In `mcp_server.py` `_identify` is
+behind `_agent` (asks `registry.entry`: tools that don't send, /events) and
+`_caller` (asks `registry.caller`: (agent, answering) for the send tools via
+`_tool_caller`, and /send and /typing via `_refuse(request, sends=True)`).
+`_refusal(standing, tool, where)` is the one refusal for sends: out of
+`answers` first (`NOT_ANSWERED`, G9.5, so such a key never learns the
+answerer), then not the answerer (`not_the_answerer(others)`: "That
+conversation is answered by X.", two names joined with "and" for an unknown
+account whose classes differ; the caller's own name is left out); in `_send`
+right after `_resolve` (DMs classed as G9.5 does, so before the "not a
+trusted contact" and ambiguity errors), in `_send_group` before
+`_group_allowed`, in /typing before the event id (403). `"reply": false`
+takes the same path. /typing resolves its recipient once (`_typing_place`
+returns the Standing and a function for the conversation); `still_allowed`
+needs `may_answer` at every refresh, and a refused /typing never reaches
+`ChannelTyping.start`, so it can't replace a running entry's check. A
+disabled answerer or `backend` is never the caller, so no key sends there.
+Refusals are logged at INFO with the agent's and the answerers' names; a
+change of answering is logged with classes and names. Not done here: the
+agent backend ignores `answering` (G9.7), and `hears`, the list tools and
+hollerback's own messages are not affected by it. Never put the recipient
+in the named refusal or its log line.
 
 ## MCP usage (HTTP/SSE transport)
 
