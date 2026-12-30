@@ -78,6 +78,8 @@ interface Turn {
   completed?: Draft;
 }
 
+class NotConfigured extends Error {}
+
 const modelKey = (model: ExtensionContext["model"]) => model &&
   JSON.stringify([model.provider, model.id, model.api, model.baseUrl]);
 const starterContent = (dm: DM) => `Signal owner DM (${dm.id}): ${quoted(dm.text)}`;
@@ -87,6 +89,11 @@ async function loadLocalConfig(): Promise<Config> {
   const keyFile = process.env.HOLLERBACK_PI_KEY_FILE;
   const ownerAci = process.env.HOLLERBACK_PI_OWNER_ACI;
   const uid = process.getuid?.();
+  if (!baseUrl && !keyFile && !ownerAci) {
+    // Not configured for this shell: stay disarmed silently (the extension
+    // is installed globally; only sessions with the env set should arm).
+    throw new NotConfigured();
+  }
   if (!baseUrl || !keyFile?.startsWith("/") || !ownerAci || uid === undefined) {
     throw new Error("Missing local gateway configuration");
   }
@@ -267,6 +274,7 @@ export function createHollerbackExtension({
       candidate.done = (async () => {
         let release: Release | undefined;
         let warnedAboutReplay = false;
+        let notConfigured = false;
         let phase = "invalid configuration or unreadable key file";
         try {
           const config = validateConfig(await loadConfig());
@@ -316,10 +324,11 @@ export function createHollerbackExtension({
               }
             },
           });
-        } catch {
+        } catch (error) {
           // Do not render SDK, filesystem or transport errors; they might contain secrets.
+          notConfigured = error instanceof NotConfigured;
         } finally {
-          if (live(candidate)) notify(ctx, `${phase}; disarmed.`, "warning");
+          if (live(candidate) && !notConfigured) notify(ctx, `${phase}; disarmed.`, "warning");
           stop(candidate, ctx);
           // A POST may already have reached the gateway. Don't hand over the lock
           // until the old listener and the (abort-aware) POST have both returned.
