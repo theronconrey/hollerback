@@ -25,6 +25,21 @@ and discovery were removed with it. `docs/acp-findings.md`,
 are historical. Old config keys `acp`, `signal.provider` and `signal.model` are
 ignored with one warning (`_warn_legacy_goosed_keys` in `config.py`).
 
+## Where documentation goes
+
+`README.md` is the overview and install guide for people: what hollerback is,
+prerequisites, install, setup, running, and short pointers. Keep reference
+detail out of it. How a feature behaves goes in its guide: `docs/trust.md`
+(pairing, groups, guests), `docs/mcp-clients.md` (MCP clients, the channel,
+tools), `docs/agent-backends.md` (agent backends, permission prompts, status,
+trust profiles), `docs/sandbox.md`, `docs/security.md`. Every change a user
+can notice gets a row in `CHANGELOG.md` (what changed, what to do), under
+"Unreleased" until it is tagged. Put new text in the section it belongs to,
+and update what it contradicts elsewhere ("What doesn't work yet" and "Where
+this is going" in the README, this file). Describe what the code does, not
+what the goal's outcome says it should do. Older goals' `docs` checks in
+`plan.toml` grep `README.md` for text that now lives in these files.
+
 ## Working over Signal
 
 When a session is driven from Signal (the owner's messages arrive through
