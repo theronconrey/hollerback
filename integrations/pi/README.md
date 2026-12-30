@@ -12,6 +12,19 @@ export HOLLERBACK_PI_OWNER_ACI='<your Signal account ID as configured in Hollerb
 export HOLLERBACK_PI_KEY_FILE='/absolute/path/to/private/key-file'
 bash ./run-pi.sh```
 
+## Install
+
+From a Hollerback checkout (or download), register the extension as a Pi
+package and set the config file once:
+
+```sh
+pi install ./integrations/pi          # from the hollerback repo root
+printf 'HOLLERBACK_PI_URL=http://127.0.0.1:7322\nHOLLERBACK_PI_OWNER_ACI=<your ACI>\nHOLLERBACK_PI_KEY_FILE=/absolute/path/to/key-file\n' \
+  > ~/.config/hollerback/pi.env && chmod 600 ~/.config/hollerback/pi.env
+```
+
+Every Pi session then arms on load (`/reload` picks up changes; `pi remove ./integrations/pi` uninstalls). For a single isolated session instead, use `bash ./run-pi.sh` with the environment variables.
+
 Or install once for every Pi session: put the three variables in
 `~/.config/hollerback/pi.env` (a regular file, owned by you, mode `0600`, one
 `NAME=value` per line). The extension reads it when the environment variables
