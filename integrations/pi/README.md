@@ -1,6 +1,6 @@
 # Hollerback channel for Pi
 
-An optional Pi 1.11.0 extension that gives one running terminal session hands-free replies to the configured Signal owner's DMs. No Hollerback gateway changes. It starts **off**.
+An optional Pi 1.11.0 extension that gives one running terminal session hands-free replies to the configured Signal owner's DMs. No Hollerback gateway changes. Loaded into a local TUI session with a real model, it arms itself hands-free on startup (set `HOLLERBACK_PI_DISARM=1` to start disarmed and arm manually with `/hollerback auto`). The release candidate is not published until a fresh hands-free owner pilot passes.
 
 ## Run
 
@@ -13,7 +13,7 @@ export HOLLERBACK_PI_KEY_FILE='/absolute/path/to/private/key-file'
 bash ./run-pi.sh
 ```
 
-In Pi, enter `/hollerback auto` to explicitly arm hands-free mode. Check `/hollerback status` or the `Signal:` footer. Send a new DM from the owner's Signal account. It should appear in Pi, start a turn when idle, and produce a reply without a terminal confirmation. `/hollerback off` disarms immediately and drops unsent work; quitting/reloading, replacing the session, or changing the model also disarms. To use a different configured Pi model, set `HOLLERBACK_PI_PROVIDER` and `HOLLERBACK_PI_MODEL` before launch, then explicitly arm in the new session. The launcher disables MCP, unrelated extensions, built-in tools, and persistent session history.
+The session arms itself on load; `/hollerback auto` re-arms explicitly after `/hollerback off`. Check `/hollerback status` or the `Signal:` footer. Send a new DM from the owner's Signal account. It should appear in Pi, start a turn when idle, and produce a reply without a terminal confirmation. `/hollerback off` disarms immediately and drops unsent work; quitting/reloading, replacing the session, or changing the model also disarms. To use a different configured Pi model, set `HOLLERBACK_PI_PROVIDER` and `HOLLERBACK_PI_MODEL` before launch, then explicitly arm in the new session. The launcher disables MCP, unrelated extensions, built-in tools, and persistent session history.
 
 ### What it can and cannot do
 
@@ -22,24 +22,12 @@ In Pi, enter `/hollerback auto` to explicitly arm hands-free mode. Check `/holle
 - Only one Pi process can arm for a given local port and owner. Do not run a Claude channel or ACP responder for the same DM while this one is armed; the extension's local lock cannot coordinate those. After a forced kill, a lock may remain in `/tmp/hollerback-pi-<uid>/<port>-<owner-aci>.lock`. Remove only that empty directory with `rmdir` after checking no owning Pi process is running. Normal `/hollerback off` releases it.
 - Accepted messages appear in Pi's transcript and are sent to the configured model. Reconnection can replay only retained events. A send timeout can mean it already reached Signal: the extension never automatically retries it. The extension is not a background service; there are no replies after Pi closes or while the extension is disarmed. Groups, typing indicators, and remote tool approvals are out of scope.
 
-## Status of this directory
-
-This directory is an **optional** integration. It is not part of Hollerback's Python
-package, is not installed by default, and is not exercised by the default test job. The
-gateway and Claude channel are unchanged; nothing here is required to run Hollerback.
-
 ## Reproduce offline checks
-
-From this directory, with the Hollerback repo root at `../..`:
 
 ```sh
 npm run check
 npm test
-../../.venv/bin/python -m pytest -q test_gateway_contract.py
+/path/to/hollerback/.venv/bin/python -m pytest -q test_gateway_contract.py
 ```
 
-The Node runtime tests use the installed Pi SDK, a fake model, a fake loopback gateway, and an isolated temporary home. Set `PI_SDK_ROOT` to the installed `@earendil-works/pi-coding-agent` package directory if needed; `tsconfig.json` paths point at a local Pi 1.11.0 install and may need adjusting. The Python test uses the real Hollerback HTTP routes and a mocked Signal client. No API credentials, live model calls, or real Signal sends are needed for the checks. See [release plan](RELEASE_PLAN.md) and [validation](VALIDATION.md).
-
-## Other files here
-
-[CONTRACT.md](CONTRACT.md) and [RELEASE_PLAN.md](RELEASE_PLAN.md) are the working notes the agents that built this integration wrote for each other. They are kept as history and are out of date in places; this README and the code are current. [VALIDATION.md](VALIDATION.md) is the test log, oldest entry first, so read it to the end before quoting a result.
+The Node runtime tests use the installed Pi SDK, a fake model, a fake loopback gateway, and an isolated temporary home. Set `PI_SDK_ROOT` to the installed `@earendil-works/pi-coding-agent` package directory if needed. The Python test uses the real Hollerback HTTP routes and a mocked Signal client. No API credentials, live model calls, or real Signal sends are needed for the checks. See [release gates](RELEASE_PLAN.md) and [validation](VALIDATION.md).

@@ -17,7 +17,7 @@ async function run(scenario) {
     await promisify(execFile)(process.execPath, [worker, scenario], {
       cwd: home, timeout: 25_000, killSignal: 'SIGKILL',
       env: { HOME: home, TMPDIR: home, PATH: '/usr/bin:/bin', PI_SDK_ROOT: sdk,
-        PI_CODING_AGENT_DIR: join(home, 'agent'), PI_OFFLINE: '1' },
+        PI_CODING_AGENT_DIR: join(home, 'agent'), PI_OFFLINE: '1', HOLLERBACK_PI_DISARM: '1' },
     });
   } finally { await rm(home, { recursive: true, force: true }); }
 }
@@ -27,3 +27,4 @@ test('Pi SDK smoke: fake model receives distinct local and custom starters', () 
 test('real Hollerback factory: SSE attribution, routing rejection and local confirmation', () => run('integration'));
 test('real Hollerback hands-free: one pinned POST per verified reply, no approval or stale retries', () => run('hands-free'));
 test('default credentials reject insecure files; only one session owns a gateway/owner lock', () => run('local-config'));
+test('extension auto-arms hands-free on load in a TUI session unless HOLLERBACK_PI_DISARM=1', () => run('auto-arm'));

@@ -438,6 +438,17 @@ export function createHollerbackExtension({
       },
     });
 
+    // Default behavior: an extension loaded into a local TUI session with a
+    // real model arms hands-free automatically, so the session itself receives
+    // and answers the owner's Signal DMs. Set HOLLERBACK_PI_DISARM=1 to start
+    // disarmed (the old behavior) and arm manually with /hollerback auto.
+    pi.on("session_start", (_event, ctx) => {
+      if (closed || process.env.HOLLERBACK_PI_DISARM === "1") return;
+      if (!ctx.hasUI || ctx.mode !== "tui") return;
+      if (!ctx.model || ctx.model.api === "pi-virtual") return;
+      if (arm) return;
+      void start(ctx, modelKey(ctx.model));
+    });
     pi.on("ui_prompt_start", () => { waitingForUI = true; });
     pi.on("ui_prompt_end", (_event, ctx) => { waitingForUI = false; schedule(ctx); });
     pi.on("session_shutdown", async (_event, ctx) => {
