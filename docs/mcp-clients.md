@@ -137,7 +137,7 @@ A conversation is the group a message was sent in, or else the direct message of
 
 A key hears a conversation when any one of its classes is listed, so `hears: [owner, "group:<id>"]` is your own DM and that one group. `hears: []` is nothing. Leaving `hears` out means `all`, so existing keys see what they always saw. Anything else (an unknown class, a value that is not a list, `hears:` with nothing after it) is refused when the config is loaded.
 
-`hears` is re-read with the keys: narrow it in `config.yaml` and the next `get_messages` call, and the next event on a stream that is already open, follow the new list. A message a key doesn't hear is never sent to it, but still takes its number in the `/events` ids, so resuming with `Last-Event-ID` replays exactly the later messages the key hears. `hears` limits messages only: `list_signal_contacts` and `list_signal_groups` still show every key the same lists, and a key may still send to any of them. What a narrowed key can still learn about the conversations it doesn't hear is in the [security posture](security.md).
+`hears` is re-read with the keys: narrow it in `config.yaml` and the next `get_messages` call, and the next event on a stream that is already open, follow the new list. A message a key doesn't hear is never sent to it, but still takes its number in the `/events` ids, so resuming with `Last-Event-ID` replays exactly the later messages the key hears. The Claude Code channel's key must hear `owner` for approvals from your phone to arrive: the channel still sends its permission prompts to your DM, but your `yes <code>` reaches it only as a message on `/events`, so without `owner` the prompt goes unanswered and Claude Code asks in its terminal. `hears` limits messages only: `list_signal_contacts` and `list_signal_groups` still show every key the same lists, and a key may still send to any of them. What a narrowed key can still learn about the conversations it doesn't hear is in the [security posture](security.md).
 
 **What multi-agent does and doesn't do today:**
 - ✅ Coexistence - multiple agents connect without stepping on each other.
@@ -145,7 +145,7 @@ A key hears a conversation when any one of its classes is listed, so `hears: [ow
 - ✅ Per-agent hearing - `hears` limits the messages a key is shown.
 - ❌ Per-agent sending - every agent sees every contact and group, and may send to them.
 - ❌ Inter-agent visibility - agents don't see each other's sends.
-- ❌ Per-agent audit - identification is captured internally but not yet in logs.
+- ✅ Per-agent audit of sends - the log line for each message a key sends (sent, not confirmed, failed) names the agent. Reads are not logged.
 
 Enough for a personal "three agents on my desktop share my Signal number" setup. Not enough for multi-tenant.
 

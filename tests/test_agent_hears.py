@@ -11,6 +11,7 @@ import yaml
 
 import hollerback.mcp_server as mcp_server
 from hollerback.agents import AgentRegistry, agent_hears
+from hollerback.channel import PERMISSION_REQUEST, Channel
 from hollerback.config import AgentEntry, load_config, save_config
 from hollerback.groups import TrustedGroups
 from hollerback.mcp_server import build_mcp_server
@@ -149,7 +150,7 @@ async def served(tmp_path, monkeypatch):
             await buffer.append(OWNER if t[0] == "o" or group == GID2 else OTHER, None, t, 1,
                                 group_id=group, group_name="G" if group else None)
 
-    yield path, mcp, buffer, f"http://127.0.0.1:{server.servers[0].sockets[0].getsockname()[1]}", say, registry
+    yield path, mcp, buffer, f"http://127.0.0.1:{server.servers[0].sockets[0].getsockname()[1]}", say, registry, signal
     server.should_exit = True
     await asyncio.wait_for(task, 5)
 
@@ -170,7 +171,7 @@ def once(registry, nth, then):
 
 @pytest.mark.parametrize("hears,expected", SCOPES)
 async def test_agent_hears_messages(served, hears, expected):
-    path, mcp, buffer, url, say, _ = served
+    path, mcp, buffer, url, say, _, _ = served
     write(path, [entry(hears), B])
     await say(*EVERYTHING)
     e = buffer.epoch
@@ -206,7 +207,7 @@ async def test_agent_hears_messages(served, hears, expected):
 
 
 async def test_agent_hears_live(served):
-    path, _, buffer, url, say, registry = served
+    path, _, buffer, url, say, registry, signal = served
     async with Stream(url, KEY_A) as a, Stream(url, KEY_B) as b:
         await say("o1")
         await a.until(lambda: len(a.messages()) == 1)
@@ -231,7 +232,7 @@ async def test_agent_hears_live(served):
 
 async def test_agent_hears_live_during_replay(served):
     # decided per replayed event, not once per connection or once per replay
-    path, _, buffer, url, say, registry = served
+    path, _, buffer, url, say, registry, signal = served
     await say("o1", "o2", "c1", "g1")
     # questions about a: 1 at connect, 2 for o1; narrowed right after that one
     once(registry, 2, lambda: write(path, [entry(["contacts"]), B]))
@@ -245,8 +246,57 @@ async def test_agent_hears_live_during_replay(served):
         assert r.status_code == 401
 
 
+@pytest.mark.parametrize("gone", [[{**A, "enabled": False}, B], [B], [entry(["everything"]), B]])
+async def test_agent_hears_live_key_gone_during_replay(served, gone):
+    # switched off, removed, or the file invalid after the first replayed message:
+    # nothing more is sent, not even `live`, and the stream ends
+    path, _, buffer, url, say, registry, signal = served
+    await say("o1", "o2", "c1", "g1")
+    once(registry, 2, lambda: write(path, gone))  # 1 at connect, 2 for o1
+    a = Stream(url, KEY_A, "?after=0")
+    a.task = asyncio.create_task(a._read())
+    await a.until(a.task.done)
+    a.task.result()
+    e = buffer.epoch
+    assert [f.split("\n")[:2] for f in a.frames] == [
+        [f"id: {e}-0", "event: ready"], [f"id: {e}-1", "event: message"]]
+    assert a.messages() == [(f"{e}-1", "o1")]
+
+
+@pytest.mark.parametrize("hears,verdicts", [(None, 1), (["owner"], 1), (["contacts", "groups"], 0)])
+async def test_agent_hears_live_channel_needs_the_owners_dm_for_approvals(served, hears, verdicts):
+    # the Claude Code channel takes the owner's `yes <code>` from /events: its
+    # prompt still goes out through /send, but a key that doesn't hear `owner`
+    # never gets the answer
+    path, _, buffer, url, say, registry, signal = served
+    write(path, [entry(hears), B])
+    await say("o1")  # under `open` this makes the owner a contact the prompt can go to
+    out = []
+    ch = Channel(trust=TrustPolicy("open"), events_url=url + "/events", key=KEY_A, write=out.append,
+                 retry_delay=0.05, owner_aci=OWNER)
+    runner = asyncio.create_task(ch.run_events())
+    try:
+        async with asyncio.timeout(10):
+            while not ch._live:
+                await asyncio.sleep(0.01)
+            await ch.handle_async({"jsonrpc": "2.0", "method": PERMISSION_REQUEST, "params": {
+                "request_id": "abcde", "tool_name": "Bash", "description": "run it"}})
+            assert signal.send.await_count == 1 and "yes abcde" in signal.send.await_args.args[1]
+            await buffer.append(OWNER, None, "yes abcde", 2)
+            await say("c after", "g1 after", "o after")  # wait for the last of these it hears
+            last = "g1 after" if verdicts == 0 else "o after"
+            while not any(o["params"].get("content") == last for o in out):
+                await asyncio.sleep(0.01)
+    finally:
+        ch.stop()
+        await asyncio.wait_for(runner, 5)
+    assert [o["params"] for o in out if o["method"].endswith("/permission")] == [
+        {"request_id": "abcde", "behavior": "allow"}] * verdicts
+    assert not any(o["params"].get("content") == "yes abcde" for o in out)
+
+
 async def test_agent_hears_event_ids(served):
-    path, _, buffer, url, say, registry = served
+    path, _, buffer, url, say, registry, signal = served
     write(path, [entry(["owner"]), B])
     await say("o1", "c1", "g1", "o2", "c2")
     e = buffer.epoch
@@ -278,7 +328,7 @@ async def test_agent_hears_event_ids_replay_moves_past_the_unheard(served):
     # a message that arrives during the replay is in the replay and in the live
     # queue. Withheld in the replay, it must not come later (after `live`, out of
     # order) once the key hears it: the cursor moved past it.
-    path, _, buffer, url, say, registry = served
+    path, _, buffer, url, say, registry, signal = served
     write(path, [entry(["owner"]), B])
     await say("o1")
     real = buffer.get_after

@@ -136,6 +136,9 @@ not sent later from the live queue. Not filtered: `list_signal_contacts`,
 `list_signal_groups`, sends and /typing (G9.5; /typing still tells any
 key whether an event id is of a conversation it names), `buffered_messages` and `last_signal_event_ms` in
 `get_signal_identity`, the `ready` id (documented in `docs/security.md`).
+The channel takes the owner's verdicts from /events (`_take_verdict`), so
+its key must hear `owner` or its permission prompts, still sent through
+/send, are never answered.
 
 ## MCP usage (HTTP/SSE transport)
 
