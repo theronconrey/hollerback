@@ -183,6 +183,63 @@ async def test_agent_registry_fails_closed(tmp_path, caplog):
         assert not await rig.accepted(KEY_A)
 
 
+TAG_KEY = "Zq7Lw2Xv9Rk4Tn8Bp3Md6Hs1"
+
+
+def test_agent_registry_fails_closed_never_logs_the_error_text(tmp_path, caplog):
+    # PyYAML quotes an unknown tag in its error, so this file's error text holds the key
+    caplog.set_level(logging.DEBUG)
+    path = write(tmp_path / "config.yaml", [A])
+    registry = AgentRegistry(path, [AgentEntry("a", KEY_A)])
+    assert registry.verify(KEY_A) == "a"
+    path.write_text(f"mcp:\n  agents:\n    - name: a\n      key: !<{TAG_KEY}> x\n")
+    with pytest.raises(Exception, match=TAG_KEY):  # the error really does carry it
+        load_config(path)
+    caplog.clear()
+    assert registry.verify(KEY_A) is None and registry.verify(TAG_KEY) is None
+    [warning] = [r for r in caplog.records if r.levelno >= logging.WARNING]
+    logged = caplog.text + "".join(r.getMessage() + repr(r.args) for r in caplog.records)
+    for i in range(len(TAG_KEY) - 7):
+        assert TAG_KEY[i:i + 8] not in logged
+
+
+def test_agent_registry_fails_closed_invalid_outside_mcp(tmp_path):
+    # the whole file must load, as at start: an error in another section refuses every key
+    path = write(tmp_path / "config.yaml", [A, B])
+    registry = AgentRegistry(path, load_config(path).mcp.agents)
+    assert registry.verify(KEY_A) == "a"
+    good = path.read_text()
+    for bad in (good.replace("access:", "access: [not, a, mapping]\nold_access:"),
+                good.replace("dm_policy: allowlist", "dm_policy: nonsense"),
+                good + "agent:\n  backend: no-such-backend\n"):
+        assert bad != good
+        path.write_text(bad)
+        assert registry.verify(KEY_A) is None and registry.verify(KEY_B) is None, bad
+        write(path, [A, B])  # fixed: the keys are back
+        assert registry.verify(KEY_A) == "a" and registry.verify(KEY_B) == "b"
+
+
+def test_agent_registry_fails_closed_file_without_keys(tmp_path):
+    path = write(tmp_path / "config.yaml", [A])
+    registry = AgentRegistry(path, [AgentEntry("a", KEY_A)])
+    for text in ("", "daemon:\n  account: '+10000000000'\n", "mcp:\n", "mcp:\n  agents: []\n"):
+        assert registry.verify(KEY_A) == "a"
+        path.write_text(text)  # valid, but no mcp section / no keys
+        assert registry.verify(KEY_A) is None, text
+        write(path, [A])
+
+
+def test_agent_registry_fails_closed_key_also_in_a_disabled_entry(tmp_path):
+    # one key under two names, one switched off: refused, in either order
+    path = tmp_path / "config.yaml"
+    twin = {"name": "twin", "key": KEY_A}
+    for agents in ([A, {**twin, **OFF}, B], [{**twin, **OFF}, A, B], [{**A, **OFF}, {**twin, **OFF}, B]):
+        registry = AgentRegistry(write(path, agents), [AgentEntry("a", KEY_A)])
+        assert registry.verify(KEY_A) is None, agents
+        assert registry.verify(KEY_B) == "b"
+    assert AgentRegistry(write(path, [A, twin, B]), []).verify(KEY_A) == "a"  # both on: the first
+
+
 def test_agent_registry_fails_closed_reload_is_atomic(tmp_path, monkeypatch):
     # a check made while another thread re-reads the file waits for it,
     # instead of verifying against the old keys
@@ -191,14 +248,13 @@ def test_agent_registry_fails_closed_reload_is_atomic(tmp_path, monkeypatch):
     assert registry.verify(KEY_A) == "a"
     write(path, [{**A, **OFF}])
     entered, release = threading.Event(), threading.Event()
-    real_open = open
 
-    def slow_open(*a, **k):
+    def slow_load(path):
         if threading.current_thread().name == "A":
             entered.set()
             release.wait(5)
-        return real_open(*a, **k)
-    monkeypatch.setattr(agents_mod, "open", slow_open, raising=False)
+        return load_config(path)
+    monkeypatch.setattr(agents_mod, "load_config", slow_load)
     results = {}
     a = threading.Thread(target=lambda: results.__setitem__("A", registry.verify(KEY_A)), name="A")
     a.start()

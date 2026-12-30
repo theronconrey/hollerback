@@ -10,9 +10,7 @@ import secrets
 import threading
 from pathlib import Path
 
-import yaml
-
-from .config import AgentEntry, _mcp_agents
+from .config import AgentEntry, load_config
 
 log = logging.getLogger(__name__)
 
@@ -20,7 +18,8 @@ log = logging.getLogger(__name__)
 class AgentRegistry:
     """mcp.agents, re-read from config.yaml whenever the file changes, so a
     key can be switched off, removed or added without a restart. If the file
-    can't be read or is invalid, no key verifies (fail closed)."""
+    can't be read or is invalid anywhere (whatever would stop the gateway at
+    start), no key verifies (fail closed)."""
 
     def __init__(self, config_path: Path | None, initial: list[AgentEntry] | None = None):
         self._path = config_path
@@ -49,21 +48,18 @@ class AgentRegistry:
             return
         # only reached when the file changed, so each problem is logged once
         self._stamp, self._loaded = stamp, True
+        # emptied first: nothing below can leave the old keys in force
+        old, self._entries = self._entries, ()
         try:
-            with open(self._path) as f:
-                raw = yaml.safe_load(f) or {}
-            if not isinstance(raw, dict):
-                raise ValueError("config.yaml must be a mapping")
-            mc = raw.get("mcp") or {}
-            if not isinstance(mc, dict):
-                raise ValueError("mcp must be a mapping")
-            entries = tuple(_mcp_agents(mc))
+            # the whole file, as at start (decisions/integrations.md, 3); its
+            # load-time warnings are logged again
+            entries = tuple(load_config(self._path).mcp.agents)
         except Exception as e:  # anything unexpected: no key verifies (fail closed)
             # the error's type only: its text could quote the file, keys included
-            log.warning("Cannot read mcp.agents from %s (%s), refusing every agent key; "
+            log.warning("Cannot load %s (%s), refusing every agent key; "
                         "`hollerback doctor` shows why", self._path, type(e).__name__)
-            entries = ()
-        if entries != self._entries:
+            return
+        if entries != old:
             log.info("Agent keys changed: %d configured, %d enabled",
                      len(entries), sum(1 for a in entries if a.enabled))
         self._entries = entries
@@ -75,8 +71,11 @@ class AgentRegistry:
             entries = self._entries
         # compare bytes: compare_digest raises TypeError on non-ASCII str
         candidate = token.encode("utf-8", "surrogatepass")
-        name = None
+        name, off = None, False
         for a in entries:  # no early exit: every key is compared, in constant time
-            if secrets.compare_digest(candidate, a.key.encode("utf-8")) and a.enabled and name is None:
-                name = a.name
-        return name
+            if secrets.compare_digest(candidate, a.key.encode("utf-8")):
+                if a.enabled:
+                    name = name or a.name
+                else:
+                    off = True  # switched off in any entry: refused, whatever else it matches
+        return None if off else name

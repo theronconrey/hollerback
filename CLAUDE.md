@@ -75,12 +75,16 @@ Auth header is `Authorization: Bearer <agent_key>` (not `X-Gateway-Key` — that
 G9.2 (`agents.py`, `docs/roadmap/decisions/integrations.md`; no review yet): an
 entry takes `enabled` (default true, must be a bool); `_mcp_agents` in
 `config.py` validates the entries for loading and for the live re-read, and
-refuses a duplicate name and the name `backend` (`RESERVED_AGENT_NAME`).
+refuses a duplicate name and the name `backend` (`RESERVED_AGENT_NAME`);
+duplicate keys are not refused at load.
 `AgentRegistry` holds the entries and re-reads config.yaml when it changes
-(the `TrustedGroups` pattern); an unreadable or invalid file means no key
-verifies, with one warning per change that carries the error's type only,
-never its text. `MultiKeyTokenVerifier` asks `AgentRegistry.verify` (every
-key compared with `compare_digest`, no early exit) for /mcp, and `_key_ok`
+(the `TrustedGroups` pattern) by running `load_config` on the whole file
+(only log lines as side effects; its warnings repeat per change): a file
+that is unreadable or invalid in any section means no key verifies, with one
+warning per change that carries the error's type only, never its text;
+entries are emptied before the read. `MultiKeyTokenVerifier` asks
+`AgentRegistry.verify` (every key compared with `compare_digest`, no early
+exit; a key matching any disabled entry is refused) for /mcp, and `_key_ok`
 does for /send, /typing and /events; an open /events stream re-checks its key
 after every wait (`EVENTS_HEARTBEAT`, 15 s, or a message) and ends if it no
 longer verifies. `save_config` writes `enabled` only when false. The `mode`
