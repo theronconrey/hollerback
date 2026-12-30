@@ -106,3 +106,16 @@ def conversation_classes(owner: str | None, *, group_id: str | None = None,
     if account is None or not account.strip():
         return frozenset({"owner", "contacts"})
     return frozenset({"owner" if account.lower() == owner.lower() else "contacts"})
+
+
+def agent_hears(agent: AgentEntry, owner: str | None, *, group_id: str | None = None,
+                account: str | None = None) -> bool:
+    """Whether this agent is shown the messages of one conversation (G9.4),
+    decided here only: any of the conversation's classes is in its hears, or
+    hears has all (unset is all). A DM whose account isn't known can't be
+    told from the owner's, so only a key that hears all hears it."""
+    if agent.hears is None or "all" in agent.hears:
+        return True
+    if group_id is None and (account is None or not account.strip()):
+        return False
+    return not conversation_classes(owner, group_id=group_id, account=account).isdisjoint(agent.hears)

@@ -99,7 +99,7 @@ mcp:
       key: <another secret>
 ```
 
-All agents see the same contact pool and the same inbound buffer. Calls are authenticated per-agent via `secrets.compare_digest`; `get_signal_identity` returns `"mode": "multi"` so clients can detect they're sharing the line.
+All agents see the same contact pool, and the same inbound buffer unless a key's `hears` narrows it (below). Calls are authenticated per-agent via `secrets.compare_digest`; `get_signal_identity` returns `"mode": "multi"` so clients can detect they're sharing the line.
 
 **Switching a key off.** Add `enabled: false` to an entry and its key is refused with HTTP 401, exactly like a key nobody was given, on `/mcp`, `/send`, `/typing` and `/events`:
 
@@ -115,12 +115,37 @@ mcp:
 
 The keys are re-read whenever `config.yaml` changes, so switching a key off or on, removing one or adding one takes effect without a restart. An open `/events` stream of a key that no longer verifies is closed within 15 seconds, and no message that arrives after the change is sent on it. The Claude Code channel then retries every 30 seconds and picks up again once its key is back. If the changed file can't be read or is invalid anywhere, in any section (whatever would stop the gateway at start), every key is refused until the file is fixed; the gateway logs one warning per change (`hollerback doctor` shows what is wrong with the file). A key written in more than one entry is refused, whether those entries are enabled or not: the gateway can't tell which agent is calling, so give each entry its own key. `get_signal_identity`'s `mode` still reflects the number of keys at start.
 
+**Limiting what a key hears.** `hears` on an entry lists the conversations whose messages that key is shown, by `get_messages` and on `/events` (so by the Claude Code channel too, if it uses that key):
+
+```yaml
+mcp:
+  agents:
+    - name: pi
+      key: <another secret>
+      hears: [owner]
+```
+
+A conversation is the group a message was sent in, or else the direct message of the account that sent it. The classes are:
+
+| Class | The conversations it covers |
+|-------|-----------------------------|
+| `owner` | The direct message of `access.owner`. With `access.owner` unset, no conversation is the owner's. |
+| `contacts` | Every other direct message. |
+| `groups` | Every group, whoever wrote in it (your own message in a group is a group message, not `owner`). |
+| `group:<id>` | One group, by its id as `hollerback groups list` and `list_signal_groups` show it (exact, case matters). |
+| `all` | Everything. |
+
+A key hears a conversation when any one of its classes is listed, so `hears: [owner, "group:<id>"]` is your own DM and that one group. `hears: []` is nothing. Leaving `hears` out means `all`, so existing keys see what they always saw. Anything else (an unknown class, a value that is not a list, `hears:` with nothing after it) is refused when the config is loaded.
+
+`hears` is re-read with the keys: narrow it in `config.yaml` and the next `get_messages` call, and the next event on a stream that is already open, follow the new list. A message a key doesn't hear is never sent to it, but still takes its number in the `/events` ids, so resuming with `Last-Event-ID` replays exactly the later messages the key hears. The Claude Code channel's key must hear `owner` for approvals from your phone to arrive: the channel still sends its permission prompts to your DM, but your `yes <code>` reaches it only as a message on `/events`, so without `owner` the prompt goes unanswered and Claude Code asks in its terminal. `hears` limits messages only: `list_signal_contacts` and `list_signal_groups` still show every key the same lists, and a key may still send to any of them. What a narrowed key can still learn about the conversations it doesn't hear is in the [security posture](security.md).
+
 **What multi-agent does and doesn't do today:**
 - ✅ Coexistence - multiple agents connect without stepping on each other.
 - ✅ Per-agent identification - the server knows which key made each call.
-- ❌ Per-agent scoping - every agent sees every contact.
+- ✅ Per-agent hearing - `hears` limits the messages a key is shown.
+- ❌ Per-agent sending - every agent sees every contact and group, and may send to them.
 - ❌ Inter-agent visibility - agents don't see each other's sends.
-- ❌ Per-agent audit - identification is captured internally but not yet in logs.
+- ✅ Per-agent audit of sends - the log line for each message a key sends (sent, not confirmed, failed) names the agent. Reads are not logged.
 
 Enough for a personal "three agents on my desktop share my Signal number" setup. Not enough for multi-tenant.
 

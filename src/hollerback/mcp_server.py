@@ -31,7 +31,7 @@ from mcp.server.auth.provider import AccessToken
 from mcp.server.auth.settings import AuthSettings
 from mcp.server.fastmcp import FastMCP
 
-from .agents import AgentRegistry, conversation_classes
+from .agents import AgentRegistry, agent_hears, conversation_classes
 from .channel_typing import GROUP_PREFIX
 from .config import AgentEntry
 from .signal_lint import detect_structural_markdown
@@ -220,6 +220,11 @@ def build_mcp_server(
         """Who sent, and to what kind of conversation, for the send log lines."""
         return f"agent {agent.name}; {', '.join(sorted(classes))}"
 
+    def _hears(agent: AgentEntry, m: dict) -> bool:
+        """Whether the agent is shown this message (G9.4). Its conversation is
+        its group if it has one, else the DM of its sender's account."""
+        return agent_hears(agent, owner, group_id=m.get("group_id"), account=m.get("aci"))
+
     async def _recipients() -> list[dict]:
         """Trusted contacts as {number, aci, source}, evaluated per call so
         pairing approvals and revokes apply live. Runs in a thread: the
@@ -396,8 +401,8 @@ def build_mcp_server(
         phone_number is always None on a group message: never put a member's
         number in a group reply.
         """
-        await _tool_agent()
-        msgs = await message_buffer.get(since=since)
+        agent = await _tool_agent()
+        msgs = [m for m in await message_buffer.get(since=since) if _hears(agent, m)]
         if group_id is not None:
             msgs = [m for m in msgs if m.get("group_id") == group_id]
         if phone_number is not None:
@@ -545,10 +550,6 @@ def build_mcp_server(
         if agent is None:
             return None, JSONResponse({"error": "unauthorized"}, status_code=401)
         return agent, None
-
-    async def _key_ok(request) -> bool:
-        """The request carries an agent key that verifies right now."""
-        return await _agent(request) is not None
 
     @mcp.custom_route("/send", methods=["POST"])
     async def send_route(request):
@@ -701,7 +702,15 @@ def build_mcp_server(
                     for m in backlog:
                         role = role_of(m)
                         if role is not None:
-                            yield event(m, role)
+                            # G9.4: asked per event, so hears (and the key) as
+                            # config.yaml has them when this one is sent
+                            agent = await _agent(request)
+                            if agent is None:
+                                return
+                            if _hears(agent, m):
+                                yield event(m, role)
+                        # also past what was withheld: the live loop below
+                        # must not send it later, after newer messages
                         last = max(last, m["seq"])
                 yield "event: live\ndata: {}\n\n"
                 while True:
@@ -717,7 +726,8 @@ def build_mcp_server(
                         m = None
                     # G9.2: a key disabled or removed since gets nothing more,
                     # and its stream ends within one heartbeat
-                    if not await _key_ok(request):
+                    agent = await _agent(request)
+                    if agent is None:
                         return
                     if m is None:
                         yield ": keepalive\n\n"
@@ -725,6 +735,10 @@ def build_mcp_server(
                     if m["seq"] <= last:
                         continue  # already sent during replay
                     last = m["seq"]
+                    # G9.4: by the entry just read, so narrowing hears stops
+                    # the next event; the ids still move past what isn't heard
+                    if not _hears(agent, m):
+                        continue
                     role = (await _classifier([m]))(m)
                     if role is None:
                         continue  # no longer trusted

@@ -84,8 +84,8 @@ that is unreadable or invalid in any section means no key verifies, with one
 warning per change that carries the error's type only, never its text;
 entries are emptied before the read. `MultiKeyTokenVerifier` asks
 `AgentRegistry.verify` (every key compared with `compare_digest`, no early
-exit; a key matching any disabled entry is refused) for /mcp, and `_key_ok`
-does for /send, /typing and /events; an open /events stream re-checks its key
+exit; a key matching any disabled entry is refused) for /mcp, and `_agent`
+(G9.3) does for /send, /typing and /events; an open /events stream re-checks its key
 after every wait (`EVENTS_HEARTBEAT`, 15 s, or a message) and ends if it no
 longer verifies. `save_config` writes `enabled` only when false. The `mode`
 in `get_signal_identity` and the empty-keys refusal still use the entries
@@ -95,8 +95,7 @@ G9.3 (decisions/integrations.md, 1 and 4): `_agent` in `mcp_server.py` is the
 one place a caller is identified. It returns `AgentRegistry.entry` (the
 enabled `AgentEntry`, read live) for the Bearer key of the request, or None.
 The six MCP tools ask through `_tool_agent` (no agent: `PermissionError`, a
-tool error) and /send, /typing and /events through `_refuse` (401);
-`_key_ok` is `_agent` too. For a tool the request is the HTTP request that
+tool error) and /send, /typing and /events through `_refuse` (401). For a tool the request is the HTTP request that
 carried that call (`mcp.get_context().request_context.request`), not the
 SDK's `get_access_token()`, which holds the key that opened the MCP session;
 a tool called without a request (in-process) is refused, so tests call
@@ -112,6 +111,34 @@ sorted, a group's id in full. `build_mcp_server` takes `owner`. A blank
 account counts as unknown. A key written in more than one entry, enabled or
 not, verifies for nobody (`_find` behind `verify` and `entry`; still not
 refused at load).
+
+G9.4 (decisions/integrations.md, 1): an entry takes `hears`, a list of
+conversation classes (`owner`, `contacts`, `groups`, `group:<id>`, `all`;
+`[]` nothing). `AgentEntry.hears` is None when the entry has no such field,
+which means all; `_scope` in `config.py` validates it for loading and the
+live re-read (a non-list, an explicit null, an unknown class or an empty
+group id is refused; the error names the entry and the field, never a
+value); `save_config` writes it only when set. `agents.agent_hears(agent,
+owner, group_id=, account=)` is the only place hearing is decided: None or
+`all` hears everything, otherwise any of `conversation_classes` in the list;
+a DM with no account is heard only through all (G9.3 classes it `owner` and
+`contacts`; hearing takes the reading that hides). `_hears(agent, m)` in
+`mcp_server.py` applies it to a buffer entry: its group if it has one, else
+the DM of its `aci`. `get_messages` filters with the calling agent before
+its other filters and `_visible`. /events asks `_agent(request)` again for
+every replayed message that passed the trust re-check and after every wait
+in the live loop (this replaced `_key_ok`, which is gone), so `hears` and
+the key are the registry's at the moment each event is sent; a key that
+stops verifying during a replay ends the stream there. `last` moves past
+unheard messages exactly as past untrusted ones, in the replay and live, so
+ids are the buffer's seqs with gaps and a message withheld in the replay is
+not sent later from the live queue. Not filtered: `list_signal_contacts`,
+`list_signal_groups`, sends and /typing (G9.5; /typing still tells any
+key whether an event id is of a conversation it names), `buffered_messages` and `last_signal_event_ms` in
+`get_signal_identity`, the `ready` id (documented in `docs/security.md`).
+The channel takes the owner's verdicts from /events (`_take_verdict`), so
+its key must hear `owner` or its permission prompts, still sent through
+/send, are never answered.
 
 ## MCP usage (HTTP/SSE transport)
 
