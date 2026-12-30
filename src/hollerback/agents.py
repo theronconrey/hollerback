@@ -1,4 +1,5 @@
-"""The agent keys under mcp.agents, re-read live (G9.2).
+"""The agent keys under mcp.agents, re-read live (G9.2), and with them
+`answering`: who the one answerer of a conversation is (G9.6).
 
 An MCP client is whatever holds one of these keys; switching a key off
 (`enabled: false`) or removing it is how the owner shuts a client out.
@@ -8,7 +9,10 @@ import logging
 import os
 import secrets
 import threading
+from collections.abc import Mapping
+from dataclasses import dataclass
 from pathlib import Path
+from types import MappingProxyType
 
 from .config import AgentEntry, load_config
 
@@ -19,18 +23,24 @@ class AgentRegistry:
     """mcp.agents, re-read from config.yaml whenever the file changes, so a
     key can be switched off, removed or added without a restart. If the file
     can't be read or is invalid anywhere (whatever would stop the gateway at
-    start), no key verifies (fail closed)."""
+    start), no key verifies (fail closed).
 
-    def __init__(self, config_path: Path | None, initial: list[AgentEntry] | None = None):
+    `answering` (G9.6) is re-read with them. An unreadable or invalid file
+    leaves the last valid one in force: what it kept quiet stays quiet."""
+
+    def __init__(self, config_path: Path | None, initial: list[AgentEntry] | None = None,
+                 answering: Mapping[str, str] | None = None):
         self._path = config_path
         self._entries = tuple(initial or ())
+        self._answering: Mapping[str, str] = MappingProxyType(dict(answering or {}))
         # unset: the first check re-reads the file, so an edit made between
         # loading the config and starting the gateway is not missed
         self._stamp = None
         self._loaded = config_path is None
         # verify runs in worker threads (to_thread) from several requests; one
         # must not see the old keys while another thread is re-reading the file
-        self._lock = threading.Lock()
+        # (re-entrant: caller holds it around entry)
+        self._lock = threading.RLock()
 
     def _stat(self):
         try:
@@ -53,21 +63,45 @@ class AgentRegistry:
         try:
             # the whole file, as at start (decisions/integrations.md, 3); its
             # load-time warnings are logged again
-            entries = tuple(load_config(self._path).mcp.agents)
+            config = load_config(self._path)
+            entries, answering = tuple(config.mcp.agents), dict(config.answering)
         except Exception as e:  # anything unexpected: no key verifies (fail closed)
-            # the error's type only: its text could quote the file, keys included
+            # the error's type only: its text could quote the file, keys included.
+            # _answering is not touched: the last valid one stays in force
             log.warning("Cannot load %s (%s), refusing every agent key; "
                         "`hollerback doctor` shows why", self._path, type(e).__name__)
             return
         if entries != old:
             log.info("Agent keys changed: %d configured, %d enabled",
                      len(entries), sum(1 for a in entries if a.enabled))
-        self._entries = entries
+        if answering != self._answering:
+            # classes and names only (a name is an mcp.agents name or backend)
+            log.info("Answering changed: %s", ", ".join(
+                f"{c}: {answering[c]}" for c in sorted(answering)) or "no conversation has an answerer")
+        self._entries, self._answering = entries, MappingProxyType(answering)
 
-    def _find(self, token: str) -> AgentEntry | None:
+    def _read(self) -> tuple[tuple[AgentEntry, ...], Mapping[str, str]]:
+        """The entries and answering of one reading of the file."""
         with self._lock:
             self._reload()
-            entries = self._entries
+            return self._entries, self._answering
+
+    def answering(self) -> Mapping[str, str]:
+        """Conversation class -> answerer, as config.yaml has it now, or as
+        the last valid file had it while this one can't be loaded (G9.6)."""
+        return self._read()[1]
+
+    def caller(self, token: str) -> tuple[AgentEntry | None, Mapping[str, str]]:
+        """entry(token), and the answering of that same reading of the file,
+        so a send is judged by one config.yaml, never half of two."""
+        with self._lock:  # held across both: no other thread re-reads between them
+            return self.entry(token), self._answering
+
+    def _find(self, token: str) -> AgentEntry | None:
+        return self._match(self._read()[0], token)
+
+    @staticmethod
+    def _match(entries, token: str) -> AgentEntry | None:
         # compare bytes: compare_digest raises TypeError on non-ASCII str
         candidate = token.encode("utf-8", "surrogatepass")
         found, matches = None, 0
@@ -133,3 +167,52 @@ def agent_answers(agent: AgentEntry, owner: str | None, *, group_id: str | None 
     classes = conversation_classes(owner, group_id=group_id, account=account)
     one_group = {c for c in classes if c.startswith("group:")}
     return not one_group.isdisjoint(agent.answers) or classes - one_group <= set(agent.answers)
+
+
+def answerers(answering: Mapping[str, str], owner: str | None, *, group_id: str | None = None,
+              account: str | None = None) -> frozenset[str]:
+    """Who answers one conversation (G9.6; decisions/integrations.md, 2),
+    decided here only: for each of its classes the most specific entry of
+    `answering` (group:<id>, then owner / contacts / groups, then all). Empty:
+    nobody was assigned, so it is as it was without `answering`. A group has
+    at most one. A DM whose account isn't known may be the owner's or a
+    contact's, so it has the answerer of each: two names when they differ.
+    A name is an mcp.agents name or `backend`."""
+    classes = conversation_classes(owner, group_id=group_id, account=account)
+    one_group = next((c for c in classes if c.startswith("group:")), None)
+    if one_group is not None:
+        found = answering.get(one_group) or answering.get("groups") or answering.get("all")
+        return frozenset({found} if found else ())
+    return frozenset(a for a in (answering.get(c) or answering.get("all") for c in classes) if a)
+
+
+@dataclass(frozen=True)
+class Standing:
+    """What one key is to one conversation: sending needs both."""
+    name: str                  # the key's mcp.agents name
+    in_scope: bool             # its `answers` covers the conversation (G9.5)
+    answerers: frozenset[str]  # who was assigned to answer it; empty: nobody (G9.6)
+
+    @property
+    def is_answerer(self) -> bool:
+        """Nobody was assigned, or this key and no one else. Never true of a
+        conversation given to the backend or to a key that is switched off:
+        neither can be the caller."""
+        return self.answerers <= {self.name}
+
+    @property
+    def may_answer(self) -> bool:
+        return self.in_scope and self.is_answerer
+
+    @property
+    def others(self) -> tuple[str, ...]:
+        """The assigned answerers that aren't this key, sorted."""
+        return tuple(sorted(self.answerers - {self.name}))
+
+
+def standing(agent: AgentEntry, answering: Mapping[str, str], owner: str | None, *,
+             group_id: str | None = None, account: str | None = None) -> Standing:
+    """May this key send to that conversation, and if not, who answers it:
+    agent_answers and answerers, of one conversation, in one value."""
+    return Standing(agent.name, agent_answers(agent, owner, group_id=group_id, account=account),
+                    answerers(answering, owner, group_id=group_id, account=account))

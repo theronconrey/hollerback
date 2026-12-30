@@ -329,6 +329,9 @@ class Config:
     signal: SignalConfig = field(default_factory=SignalConfig)
     agent: AgentConfig = field(default_factory=AgentConfig)
     home_conversation: str | None = None
+    # G9.6: conversation class -> its one answerer (an mcp.agents name, or
+    # "backend"); a class without an entry has none
+    answering: dict[str, str] = field(default_factory=dict)
 
 
 def _warn_legacy_goosed_keys(raw: dict) -> list[str]:
@@ -350,6 +353,10 @@ RESERVED_AGENT_NAME = "backend"  # names the agent backend in `answering` (decis
 CONVERSATION_CLASSES = ("owner", "contacts", "groups", "all")  # and group:<id>
 
 
+def _is_class(c) -> bool:
+    return isinstance(c, str) and (c in CONVERSATION_CLASSES or (c.startswith("group:") and len(c) > 6))
+
+
 def _scope(entry: dict, field_name: str, agent) -> list[str] | None:
     """A list of conversation classes (decisions/integrations.md, 1), or None
     if the entry doesn't have the field. The message never quotes a value: a
@@ -357,9 +364,7 @@ def _scope(entry: dict, field_name: str, agent) -> list[str] | None:
     if field_name not in entry:
         return None
     scope = entry[field_name]
-    if not isinstance(scope, list) or not all(
-            isinstance(c, str) and (c in CONVERSATION_CLASSES or (c.startswith("group:") and len(c) > 6))
-            for c in scope):
+    if not isinstance(scope, list) or not all(_is_class(c) for c in scope):
         raise ValueError(
             f"mcp.agents {field_name} for {agent!r} must be a list of conversation classes: "
             f"{', '.join(CONVERSATION_CLASSES)} or group:<id> ([] is nothing)")
@@ -396,6 +401,54 @@ def _mcp_agents(mc: dict) -> list[AgentEntry]:
             raise ValueError(f"mcp.agents has two entries named {a.name!r}; names must be unique")
         names.add(a.name)
     return agents
+
+
+def scope_covers(scope: list[str] | None, cls: str, owner: str | None) -> bool:
+    """Whether a key with this `answers` may send to every conversation of
+    one class (unset is all). `all` is every DM and every group; without
+    access.owner no DM is the owner's."""
+    if scope is None or "all" in scope:
+        return True
+    if cls == "all":
+        return {"contacts", "groups"} <= set(scope) and ("owner" in scope or not owner)
+    if cls.startswith("group:"):
+        return cls in scope or "groups" in scope
+    return cls in scope
+
+
+def _answering(raw: dict, agents: list[AgentEntry], backend: str, owner: str | None) -> dict[str, str]:
+    """The top-level `answering` mapping (decisions/integrations.md, 2),
+    validated; config loading and the live re-read both come through here.
+    A message names the class (once it is known to be one) and the field,
+    never a value: a key pasted on the wrong line would be in it."""
+    if "answering" not in raw:
+        return {}
+    value = raw["answering"]
+    if not isinstance(value, dict):
+        raise ValueError(
+            "answering must be a mapping of conversation class to answerer "
+            "(an mcp.agents name, or backend); remove it if nothing is assigned")
+    by_name = {a.name: a for a in agents}
+    out = {}
+    for cls, answerer in value.items():
+        if not _is_class(cls):
+            raise ValueError(
+                "answering has a key that is not a conversation class: "
+                f"{', '.join(CONVERSATION_CLASSES)} or group:<id>")
+        if cls == "owner" and not owner:
+            raise ValueError("answering has an entry for owner, but access.owner is not set")
+        if not isinstance(answerer, str) or (answerer != RESERVED_AGENT_NAME and answerer not in by_name):
+            raise ValueError(
+                f"answering for {cls!r} must be {RESERVED_AGENT_NAME} or the name of an mcp.agents entry")
+        if answerer == RESERVED_AGENT_NAME:
+            if backend == "none":
+                raise ValueError(
+                    f"answering for {cls!r} is {RESERVED_AGENT_NAME}, but agent.backend is none")
+        elif not scope_covers(by_name[answerer].answers, cls, owner):
+            raise ValueError(
+                f"answering for {cls!r} names {answerer!r}, whose answers in mcp.agents doesn't cover {cls!r}")
+        out[cls] = answerer
+    return out
 
 
 def load_config(path: Path = DEFAULT_CONFIG_PATH) -> Config:
@@ -454,6 +507,7 @@ def load_config(path: Path = DEFAULT_CONFIG_PATH) -> Config:
         agent=_agent(ag),
         home_conversation=raw.get("home_conversation"),
     )
+    config.answering = _answering(raw, agents, config.agent.backend, config.access.owner)
     if config.agent.owner_permission_mode is not None and config.access.owner is None:
         logging.getLogger(__name__).warning(
             "agent.owner_permission_mode is set but access.owner is not, so it is unused: "
@@ -790,6 +844,8 @@ def save_config(config: Config, path: Path = DEFAULT_CONFIG_PATH) -> None:
             "shared_inherit_env": config.agent.shared_inherit_env,
         },
         "home_conversation": config.home_conversation,
+        # written only when set, so other files stay as they were
+        **({"answering": dict(config.answering)} if config.answering else {}),
     }
     fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".config_")
     try:

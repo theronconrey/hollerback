@@ -99,7 +99,7 @@ mcp:
       key: <another secret>
 ```
 
-All agents see the same contact pool and the same inbound buffer, unless a key's `answers` or `hears` narrows them (below). Calls are authenticated per-agent via `secrets.compare_digest`; `get_signal_identity` returns `"mode": "multi"` so clients can detect they're sharing the line.
+All agents see the same contact pool and the same inbound buffer, unless a key's `answers` or `hears` narrows them (below), and any of them may answer a conversation unless `answering` gives it to one (below). Calls are authenticated per-agent via `secrets.compare_digest`; `get_signal_identity` returns `"mode": "multi"` so clients can detect they're sharing the line.
 
 **Switching a key off.** Add `enabled: false` to an entry and its key is refused with HTTP 401, exactly like a key nobody was given, on `/mcp`, `/send`, `/typing` and `/events`:
 
@@ -156,11 +156,42 @@ A key may send to a group when `groups` or that `group:<id>` is listed. It may s
 
 `list_signal_contacts` and `list_signal_groups` are the lists of valid recipients, so they show a key only the contacts and groups it may send to. `answers: []` is nowhere. Leaving `answers` out means `all`, so existing keys send and list as they always did. It is validated like `hears`, and re-read with the keys: the next send follows the new list, and a typing indicator already showing stops at its next refresh (within 10 seconds) once the key may no longer send there. `answers` doesn't limit what a key hears, and `hears` doesn't limit where it sends. The Claude Code channel's key needs `owner` in `answers` for its permission prompts to reach your DM.
 
+**One answerer per conversation.** `hears` and `answers` say what each key may do; they don't stop two keys answering the same message. The top-level `answering` section of `config.yaml` gives the conversations of a class to one answerer, the name of an `mcp.agents` entry:
+
+```yaml
+mcp:
+  agents:
+    - name: pi
+      key: <a secret>
+      hears: [owner]
+      answers: [owner]
+    - name: claude-channel
+      key: <another secret>
+
+answering:
+  owner: pi
+```
+
+The classes are those of `hears`. The most specific entry wins: a `group:<id>` entry, then `owner`, `contacts` or `groups`, then `all`. A conversation that no entry covers has no single answerer and behaves as it did without `answering`: every key whose `answers` covers it may send there.
+
+In a conversation that has an answerer, every send from any other key is refused before anything is handed to signal-cli: `send_signal_message`, `send_group_message`, `POST /send` (also with `"reply": false`) and `POST /typing`. The answer is `success: false` with the error `That conversation is answered by pi.` (`/typing`: HTTP 403 with the same body): the answerer's name and nothing about the recipient. It is the same whether or not the recipient exists or is trusted, so with an answerer on a class of direct messages the other keys get it there in place of the "not a trusted contact" error. A key whose `answers` doesn't cover the conversation gets `This key may not send to that conversation.` as before, and is not told who answers it. Each refusal is logged at INFO with both names, never the recipient or the message.
+
+With `access.owner` set, a number in `access.allowed_users` that hasn't sent a direct message since the gateway started may be yours or a contact's, and so may any recipient the gateway doesn't know as a contact, unless it is the `access.owner` account itself. Such a conversation has the answerer of `owner` and the answerer of `contacts`, where they are set, and a key may send there only if it is the answerer of each that is. With `answering: {owner: pi}`, the key `claude-channel` above is refused when it names your number before you have written, and sends to a contact whose account is known.
+
+An answerer can also be `backend`, the [agent backend](agent-backends.md): no key may send to those conversations. That is all `backend` does at the moment. The agent backend itself doesn't read `answering` yet: where it is configured it still answers every conversation, including one given to a key. If the answerer's key is switched off (`enabled: false`), nobody may send there through a key until you change `answering` or switch the key on again. hollerback's own messages (pairing codes, the agent backend's permission prompts and notes, `status`) are not sends from a key and are not affected. `answering` limits sending only: what a key hears, and the contacts and groups it is listed, are unchanged.
+
+Config loading refuses an answerer that is neither `backend` nor the name of an `mcp.agents` entry, `backend` when `agent.backend` is `none`, a class that doesn't exist, `owner` when `access.owner` is unset, an answerer whose `answers` doesn't cover its class (`all` needs `all`, or `owner`, `contacts` and `groups`; one group needs `groups` or that `group:<id>`), and an `answering:` that is not a mapping. So removing an entry from `mcp.agents` while `answering` still names it makes the file invalid.
+
+`answering` is re-read with the keys: change it in `config.yaml` and the next send follows it, and a typing indicator a key started stops at its next refresh (within 10 seconds) once the conversation is someone else's to answer. While the changed file can't be read or is invalid, every key is refused, as above, and the last valid `answering` is kept; the gateway logs each change of it with the classes and names.
+
+The Claude Code channel sends its permission prompts through `/send`, so they follow this rule too: if your DM (`owner`) has an answerer, it must be the channel's key for approvals from your phone to work. With another answerer there the prompt is refused, nothing reaches your phone, and Claude Code asks in its terminal only. The channel's `reply` tool and its typing indicator are refused in the same way wherever its key is not the answerer.
+
 **What multi-agent does and doesn't do today:**
 - ✅ Coexistence - multiple agents connect without stepping on each other.
 - ✅ Per-agent identification - the server knows which key made each call.
 - ✅ Per-agent hearing - `hears` limits the messages a key is shown.
 - ✅ Per-agent sending - `answers` limits where a key may send, and the contacts and groups it is listed.
+- ✅ One answerer among keys - `answering` lets only one key send to a conversation. The agent backend doesn't follow it yet.
 - ❌ Inter-agent visibility - agents don't see each other's sends.
 - ✅ Per-agent audit of sends - the log line for each message a key sends (sent, not confirmed, failed) names the agent. Reads are not logged.
 
