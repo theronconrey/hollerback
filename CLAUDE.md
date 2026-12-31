@@ -19,6 +19,11 @@ short-lived worktree branch merged back with `--no-ff`. Never squash, rebase
 pushed work or force-push: receipts depend on commit ancestry. Releases are
 tags on `main`. See "Branches and releases" in PROCESS.md.
 
+The Pi extension in `integrations/pi` is a separate optional client, not part
+of the gateway. Before working there read `integrations/pi/AGENTS.md`.
+Extension work and core work go in separate pull requests; CI checks it
+(`scripts/pr_scope.py`, the `pr-scope` job in `ci.yml`).
+
 goosed's REST API was removed in Goose 1.42, and hollerback's goosed client
 and discovery were removed with it. `docs/acp-findings.md`,
 `docs/desktop-integration.md` and `docs/UPSTREAM_ASKS.md` describe that era and
