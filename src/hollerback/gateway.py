@@ -343,7 +343,7 @@ class Gateway:
             return
         server, watch = self._mcp_server, self._mcp_lifespan
         if server is not None and not server.started:
-            # uvicorn returns normally when the app's lifespan start fails
+            # the app's lifespan start failed: uvicorn returned or exited (_serve_contained)
             # (FastMCP starts its streamable-HTTP session manager there)
             if watch is not None and watch.exc is not None:
                 self._mcp_failed(watch.exc)
@@ -425,7 +425,7 @@ class Gateway:
             raise OSError(e.errno, f"cannot listen on {self._mcp_host}:{self._mcp_port}: "
                                    f"{_bind_reason(e)}") from e
         try:
-            serving = asyncio.create_task(server.serve(sockets=[sock]))
+            serving = asyncio.create_task(_serve_contained(server, sock))
             while not server.started and not serving.done():
                 await asyncio.sleep(0.05)
             if server.started:
@@ -1270,7 +1270,7 @@ async def _await_quietly(task: asyncio.Task) -> None:
 
 class _LifespanWatch:
     """Wraps the MCP ASGI app to keep why its lifespan start failed: uvicorn
-    only logs it and returns from serve() normally."""
+    only logs it, and returns from serve() or exits."""
 
     def __init__(self, app):
         self.app = app
@@ -1307,6 +1307,17 @@ def _short_reason(e: BaseException) -> str:
     """One line for logs, doctor and status: the exception type and message."""
     text = " ".join(str(e).split())
     return f"{type(e).__name__}: {text[:200]}" if text else type(e).__name__
+
+
+async def _serve_contained(server, sock) -> None:
+    """server.serve(), but a sys.exit in it only ends the server. Newer
+    uvicorn exits when the app's lifespan start fails (older ones returned),
+    and a SystemExit in a task goes past whoever awaits it and stops the event
+    loop, the gateway with it. _run_mcp reports why the server isn't running."""
+    try:
+        await server.serve(sockets=[sock])
+    except SystemExit as e:
+        log.debug("uvicorn exited with status %s", e.code)
 
 
 def _mcp_server_class():

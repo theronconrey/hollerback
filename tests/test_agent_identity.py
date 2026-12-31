@@ -101,13 +101,22 @@ async def rpc(http, key, method, params=None, session=None, rid=1):
 
 async def test_agent_identity_every_tool_and_route(tmp_path):
     async with with_owner(tmp_path) as rig:
-        session, _ = await rpc(rig.http, KEY_A, "initialize", {
-            "protocolVersion": "2024-11-05", "capabilities": {},
-            "clientInfo": {"name": "t", "version": "1.0"}})
-        await rpc(rig.http, KEY_A, "notifications/initialized", session=session, rid=None)
+        async def open_session(key):
+            session, _ = await rpc(rig.http, key, "initialize", {
+                "protocolVersion": "2024-11-05", "capabilities": {},
+                "clientInfo": {"name": "t", "version": "1.0"}})
+            await rpc(rig.http, key, "notifications/initialized", session=session, rid=None)
+            return session
+        session_a = session_b = await open_session(KEY_A)
+        r = await rig.http.post("/mcp", json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"}, headers={
+            "Authorization": f"Bearer {KEY_B}", "Accept": "application/json, text/event-stream",
+            "mcp-session-id": session_a})
+        if r.status_code == 404:  # newer mcp (1.30): a session is only for the key that opened it
+            session_b = await open_session(KEY_B)
         seen = spy(rig.gw._agent_registry)
-        # b second, on the session a opened: the key of the call, not of the session
-        for key, name in ((KEY_A, "a"), (KEY_B, "b"), (KEY_A, "a")):
+        # b second, on the session a opened where the SDK allows that: the key
+        # of the call, not of the session
+        for key, name, session in ((KEY_A, "a", session_a), (KEY_B, "b", session_b), (KEY_A, "a", session_a)):
             h = {"Authorization": f"Bearer {key}"}
             for tool, args in TOOLS:
                 del seen[:]

@@ -41,6 +41,7 @@ These changes are on `main` after 0.5.9 and in no release yet. Their goals (G8.5
 | `hollerback start --detach` restarts a gateway that is already running, so running it after an upgrade puts the new version in place. Without a systemd user session, or when `systemctl` fails, it says what to do instead of printing a traceback. | After an upgrade, run `hollerback start --detach`. It cuts off an agent turn that is running. |
 | `hollerback doctor` checks Java against the installed signal-cli: signal-cli 0.14 and later need Java 25, older ones 21. It also reads the Java version correctly when `JAVA_TOOL_OPTIONS` is set. Its hints, and setup's, say where to get signal-cli and Java 25, and suggest `signal-cli@` only when that unit is installed. | If the Java row fails now, install Java 25 or later. |
 | `hollerback --version` prints the version, like `hollerback version`. | Nothing. |
+| With the newest uvicorn (which a new install from PyPI gets), an MCP server that failed to start could take the whole gateway down. It is now reported in the log, `hollerback doctor` and `status`, and the gateway keeps running, as with any other MCP start-up failure. | Nothing. |
 
 ## 0.5.9 - 2026-12-24
 

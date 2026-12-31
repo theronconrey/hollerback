@@ -272,6 +272,38 @@ def test_first_run_detach_cannot_write_the_unit(home, tmp_path):
     assert r.returncode == 1 and "Cannot write" in r.stderr and len(r.stderr.splitlines()) == 2
 
 
+# ── the MCP server can't start ───────────────────────────────────────────────
+
+@pytest.mark.parametrize("started", [False, True])
+async def test_first_run_mcp_exit_does_not_end_the_gateway(tmp_path, fake_signal, monkeypatch, started):
+    """uvicorn 0.58 calls sys.exit where 0.44 returned; whichever is installed,
+    a server that exits only ends itself."""
+    import hollerback.gateway as gateway_mod
+
+    class Server:
+        def __init__(self, config):
+            self.started = self.should_exit = False
+
+        async def serve(self, sockets=None):
+            self.started = started
+            await asyncio.sleep(0.1)
+            sys.exit(3)
+
+    from hollerback.config import AgentEntry
+    monkeypatch.setattr(gateway_mod, "_mcp_server_class", lambda: Server)
+    gw = build_gateway(tmp_path, mcp_enabled=True, mcp_port=free_port(),
+                       mcp_agents=[AgentEntry(name="t", key="k" * 32)], mcp_status_path=tmp_path / "mcp.json")
+    stop = asyncio.Event()
+    run = asyncio.create_task(gw.run(stop))
+    await until(lambda: gw.mcp_error is not None)
+    assert ("stopped on its own" if started else "failed to start") in gw.mcp_error
+    assert json.loads((tmp_path / "mcp.json").read_text())["state"] == "failed"
+    await asyncio.sleep(0.05)
+    assert not run.done()
+    stop.set()
+    await asyncio.wait_for(run, 10)
+
+
 # ── doctor ───────────────────────────────────────────────────────────────────
 
 def doctor(tmp_path, monkeypatch, home_conversation=None):
@@ -341,3 +373,17 @@ def test_first_run_doctor_home_conversation(home, tmp_path, monkeypatch):
     assert doctor(tmp_path, monkeypatch)["home_conversation"][0] is True
     ok, detail = doctor(tmp_path, monkeypatch, home_conversation=ME)["home_conversation in allowed_users"]
     assert ok is False and ME in detail
+
+
+# ── CI ───────────────────────────────────────────────────────────────────────
+
+def test_first_run_ci_tests_the_newest_dependencies():
+    jobs = yaml.safe_load((ROOT / ".github" / "workflows" / "ci.yml").read_text())["jobs"]
+    locked, newest = jobs["test"], jobs["newest-deps"]
+    assert newest["permissions"] == {"contents": "read"}
+
+    def runs(job):
+        return "\n".join(s["run"] for s in job["steps"] if "run" in s)
+    assert "--upgrade" in runs(newest) and "--frozen" not in runs(newest)
+    assert re.search(r'-k "(.*)"', runs(newest)).group(1) == re.search(r'-k "(.*)"', runs(locked)).group(1)
+    assert {s["uses"] for s in newest["steps"] if "uses" in s} <= {s["uses"] for s in locked["steps"] if "uses" in s}
