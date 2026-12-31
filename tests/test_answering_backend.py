@@ -9,6 +9,7 @@ backend behind the real AgentRouter and a mock signal-cli.
 import asyncio
 import logging
 import os
+import time
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -26,7 +27,7 @@ from hollerback.profiles import TrustProfiles
 from hollerback.signal_client import IncomingMessage
 from hollerback.signal_lint import detect_structural_markdown
 from test_agent_answers import C_NUM, GID2, O_NUM
-from test_agent_backend import FakeBackend, until
+from test_agent_backend import FakeBackend
 from test_agent_identity import GID, OTHER, OWNER
 from test_agent_registry import GATEWAY, KEY_A, KEY_B, KEY_C
 from test_answering import B, C, PI, SENT, Rig, named
@@ -36,6 +37,15 @@ KEYS = (KEY_A, KEY_B, KEY_C)
 PI_OFF = {**PI, "enabled": False}
 GROUP, GROUP2 = GROUP_PREFIX + GID, GROUP_PREFIX + GID2
 T = 0.03  # typing and progress interval
+WAIT = 20.0  # how long an awaited event may take on a loaded machine before the test fails
+
+
+async def until(cond, timeout=WAIT):
+    """Wait for something that must happen; failing (TimeoutError) if it doesn't."""
+    async def wait():
+        while not cond():
+            await asyncio.sleep(0.005)
+    await asyncio.wait_for(wait(), timeout)
 
 
 @pytest.fixture(autouse=True)
@@ -109,6 +119,10 @@ class World:
         return ([(c.args[0], c.args[1]) for c in self.signal.send.call_args_list]
                 + [(GROUP_PREFIX + c.args[0], c.args[1]) for c in self.signal.send_group.call_args_list])
 
+    def to_owner(self):
+        """What was sent to the owner's DM, in order."""
+        return [c.args[1] for c in self.signal.send.call_args_list if c.args[0] == OWNER]
+
     def replies(self, conv):
         return [t for c, t in self.sent() if c == conv and t.startswith(("echo: ", "allowed="))]
 
@@ -134,23 +148,41 @@ class World:
     def turns(self, conv=None):
         return [t for c, t in self.fake.prompts if conv is None or c == conv]
 
+    def idle(self, conv) -> bool:
+        """Nothing is left to happen in this conversation: its worker has
+        ended, which it does only after the last queued message was decided,
+        its reply (if any) sent and its typing indicator cleared. (Not
+        `router.status()`: that shows neither a message whose re-check is
+        still running nor a turn's wrap-up.)"""
+        c = self.gw._router._conversations.get(conv)
+        return c is None or c.worker is None or c.worker.done()
+
+    def typing_over(self, conv) -> bool:
+        """The turn's typing refresh task has ended: no refresh can follow."""
+        return not any(t.get_name() == f"agent-typing-{conv}" and not t.done() for t in asyncio.all_tasks())
+
     async def answered(self, who, text, group=None) -> bool:
         """Hear one message: it is buffered and receipted either way; whether
-        the backend got a turn for it and its reply went out."""
+        the backend got a turn for it and its reply went out. Decided by what
+        happened, never by a time limit: the gateway hands the router a turn
+        (or doesn't) before `_handle` returns, and then the conversation's
+        worker is waited for."""
         conv = GROUP_PREFIX + group if group else who
-        before = self.submitted.count(conv)
+        before, stops = self.submitted.count(conv), self.typing(conv).count("stop")
         ts = await self.hear(who, text, group)
         assert (conv, text) in await self.buffered() and ts in self.receipts()
-        try:
-            # (a group's turn is given the message behind group_prompt's line)
-            await until(lambda: any(r.endswith(text) for r in self.replies(conv)), timeout=0.3)
-        except asyncio.TimeoutError:
-            assert not any(text in t for t in self.turns())  # no turn at all, anywhere
-            assert self.submitted.count(conv) == before  # and none submitted
+        if self.submitted.count(conv) == before:  # no turn was submitted
+            assert self.idle(conv)
+            assert not any(text in t for t in self.turns())  # so none ran, anywhere
             assert not any(text in t for _, t in self.sent())
+            assert self.typing(conv).count("stop") == stops
             return False
-        assert [t for t in self.turns(conv) if text in t] and "stop" in self.typing(conv)
         assert self.submitted.count(conv) == before + 1
+        await until(lambda: self.idle(conv))  # the turn is over, wrap-up included
+        # (a group's turn is given the message behind group_prompt's line)
+        assert [r for r in self.replies(conv) if r.endswith(text)], "a turn was submitted but not answered"
+        assert [t for t in self.turns(conv) if text in t]
+        assert self.typing(conv).count("stop") == stops + 1 and self.typing(conv)[-1] == "stop"
         return True
 
     async def close(self):
@@ -293,7 +325,7 @@ async def test_answering_backend_leaves_verdicts_status_and_explain_to_the_gatew
     await w.hear(OTHER, "do the thing")
     await until(lambda: w.gw._broker._open_codes())
     code = w.gw._broker._open_codes()[0]
-    assert any(c == OWNER and code in t for c, t in w.sent())
+    await until(lambda: any(code in t for t in w.to_owner()))  # (a request is open before its prompt is out)
     # the owner's answer is a verdict: not buffered, no turn of its own
     await w.hear(OWNER, f"yes {code}")
     await until(lambda: w.replies(OTHER))
@@ -301,17 +333,18 @@ async def test_answering_backend_leaves_verdicts_status_and_explain_to_the_gatew
     assert w.gw._broker._open_codes() == []
     # status and explain are the gateway's own
     await w.hear(OWNER, "status")
-    await until(lambda: any(t.startswith("hollerback ") for _, t in w.sent()))
-    before = len(w.sent())
+    await until(lambda: any(t.startswith("hollerback ") for t in w.to_owner()))
+    before = len(w.to_owner())
     await w.hear(OWNER, "explain")
-    await until(lambda: len(w.sent()) == before + 1)
-    assert w.sent()[-1][0] == OWNER and "plain" in w.sent()[-1][1]
+    await until(lambda: len(w.to_owner()) == before + 1)
+    assert "plain" in w.to_owner()[-1]
     assert await w.buffered() == [(OTHER, "do the thing")]
     assert w.turns() == ["[Signal message from a contact (bbbbbbbb), not the gateway owner.]\ndo the thing"]
     # and anything else the owner says is heard by the keys, not the backend
-    await w.hear(OWNER, "plain chat")
-    await asyncio.sleep(0.1)
-    assert (OWNER, "plain chat") in await w.buffered() and len(w.turns()) == 1
+    await until(lambda: w.idle(OTHER))
+    w.submitted.clear()
+    await w.hear(OWNER, "plain chat")  # (a turn would have been submitted before this returns)
+    assert (OWNER, "plain chat") in await w.buffered() and w.submitted == [] and len(w.turns()) == 1
 
 
 async def test_answering_backend_without_a_registry_is_as_before(tmp_path):
@@ -377,8 +410,8 @@ async def test_answering_backend_a_queued_message_gets_no_turn(world):
     assert w.gw._router.status()[0].queued == 1
     w.set({"contacts": "pi"})
     w.fake.release(OTHER, "first")
-    await until(lambda: w.fake.finished and not w.gw._router.status())
-    await asyncio.sleep(0.1)
+    await until(lambda: w.idle(OTHER))  # both messages were decided and the wrap-up is done
+    assert w.fake.finished == [(OTHER, "first")]
     assert len(w.turns()) == 1 and w.sent() == []  # no second turn, no reply to the first
     assert w.typing(OTHER).count("stop") == 1 and w.typing(OTHER)[-1] == "stop"
 
@@ -406,18 +439,26 @@ async def test_answering_midturn_says_nothing_more(world, caplog, conv, who, gro
     await until(lambda: w.typing(conv).count("start") >= 3 and len(w.notes(conv)) >= 2)
     assert w.replies(conv) == [] and "stop" not in w.typing(conv)
     w.set(**change)  # config.yaml, while the turn runs
-    # typing is stopped, once, at the next refresh
-    await until(lambda: "stop" in w.typing(conv))
-    await asyncio.sleep(2 * T)  # (a note or refresh already past its check may still land)
-    typing, notes = w.typing(conv), w.notes(conv)
-    await asyncio.sleep(8 * T)  # many intervals: no typing refresh, no note
-    assert w.typing(conv) == typing and typing.count("stop") == 1 and typing[-1] == "stop"
-    assert w.notes(conv) == notes
+    def refused():  # notes the router was about to send and didn't, one log line each
+        return sum(1 for r in caplog.records if r.name == "hollerback.agent_router"
+                   and r.getMessage().startswith(f"Progress note for {conv} not sent"))
+
+    # typing is stopped, once, at the next refresh, and its refresh task ends:
+    # no refresh can follow, however long the turn runs
+    await until(lambda: "stop" in w.typing(conv) and w.typing_over(conv))
+    # the notes come one after another from one task: once one was refused,
+    # any that had passed its check before the change has been sent
+    await until(lambda: refused() >= 1)
+    typing, notes, n = w.typing(conv), w.notes(conv), refused()
+    assert typing.count("stop") == 1 and typing[-1] == "stop"
+    # five more times a note was due, and each time none was sent (awaited, not
+    # slept for: on a slow machine this waits longer, it never passes early)
+    await until(lambda: refused() >= n + 5)
+    assert w.notes(conv) == notes and w.typing(conv) == typing
     assert w.turns(conv) and not w.fake.finished  # the turn itself is still running
     # it ends: its reply is not sent, and typing is not touched again
     w.fake.release(conv, w.turns(conv)[0])  # (a group's turn has group_prompt's line first)
-    await until(lambda: w.fake.finished and not w.gw._router.status())
-    await asyncio.sleep(4 * T)
+    await until(lambda: w.fake.finished and w.idle(conv))  # the worker ends after the turn's wrap-up
     assert w.replies(conv) == [] and w.notes(conv) == notes and w.typing(conv) == typing
     assert not any("echo" in t for _, t in w.sent())
     assert any("stays out" in x for x in lines(caplog))
@@ -446,12 +487,17 @@ async def test_answering_midturn_waiting_note_is_not_sent(world):
     w.set({"contacts": "pi"})
     fake.gate.set()
     await until(lambda: w.gw._broker._open_codes())  # the owner is still asked
-    await asyncio.sleep(0.1)
+    # the waiting note's own task was started for this turn, and has ended
+    waiting = w.gw._router._conversations[OTHER].notes.waiting
+    assert waiting is not None
+    await until(waiting.done)
+    assert not waiting.cancelled() and waiting.exception() is None
     assert [t for c, t in w.sent() if c == OTHER] == []  # but the contact is told nothing
     code = w.gw._broker._open_codes()[0]
     await w.hear(OWNER, f"no {code}")
-    await until(lambda: not w.gw._router.status())
+    await until(lambda: w.fake.prompts and w.idle(OTHER))
     assert [t for c, t in w.sent() if c == OTHER] == []
+    assert w.typing(OTHER).count("stop") == 1
 
 
 async def test_answering_midturn_given_to_the_backend_or_an_invalid_file_changes_nothing(world):
@@ -464,9 +510,9 @@ async def test_answering_midturn_given_to_the_backend_or_an_invalid_file_changes
         await until(lambda: w.typing(OWNER).count("start") >= typing + 3 and len(w.notes(OWNER)) >= notes + 2)
         assert "stop" not in w.typing(OWNER)
         w.fake.release(OWNER, "a long job")
-        await until(lambda: w.replies(OWNER))
+        await until(lambda: w.replies(OWNER) and w.idle(OWNER))
         assert w.replies(OWNER) == ["echo: a long job"]
-        await until(lambda: w.typing(OWNER)[-1] == "stop")
+        assert w.typing(OWNER)[-1] == "stop" and w.typing(OWNER).count("stop") == 1
         await w.close()
 
 
@@ -479,7 +525,7 @@ async def test_answering_midturn_given_back_before_the_reply_is_answered(world):
     await until(lambda: "stop" in w.typing(OWNER))
     w.set({"owner": "backend"})
     w.fake.release(OWNER, "a long job")
-    await until(lambda: w.replies(OWNER))
+    await until(lambda: w.replies(OWNER) and w.idle(OWNER))  # idle: the turn's wrap-up is done too
     assert w.replies(OWNER) == ["echo: a long job"] and w.typing(OWNER).count("stop") == 1
 
 
@@ -513,12 +559,15 @@ async def test_answering_channel_typing_stops_at_the_next_refresh(tmp_path, how)
         assert await rig.do("/typing", OWNER, KEY_A) == (200, SENT)
         await until(lambda: shown.count((OWNER, True)) >= 3)  # refreshed while pi may answer
         assert (OWNER, False) not in shown
+        entry = typing._active[OWNER]
         rig.set(**change)
-        # cleared at the next refresh: not at the 120 s limit, not by a reply
-        await until(lambda: (OWNER, False) in shown and OWNER not in typing._active, timeout=1.0)
-        n = len(shown)
-        await asyncio.sleep(8 * T)
-        assert len(shown) == n and shown[-1] == (OWNER, False) and shown.count((OWNER, False)) == 1
+        # cleared at the next refresh (not at the 120 s limit, which no wait here
+        # reaches, and not by a reply), and its refresh task has ended with the
+        # clear sent: nothing can follow
+        await until(lambda: (OWNER, False) in shown and OWNER not in typing._active
+                    and entry.task.done() and not typing._ending)
+        assert time.monotonic() < entry.deadline - 60  # well before the limit
+        assert shown[-1] == (OWNER, False) and shown.count((OWNER, False)) == 1
         assert rig.signal.send.mock_calls == []
     finally:
         await typing.close()
@@ -554,11 +603,13 @@ async def test_answering_channel_typing_goes_on_while_the_key_may_answer(tmp_pat
 # ── status ───────────────────────────────────────────────────────────────────
 
 async def status(w) -> str:
-    before = len(w.sent())
+    # the owner's DM only: a turn's reply elsewhere may go out at any moment
+    before = len(w.to_owner())
     await w.hear(OWNER, "status")
-    await until(lambda: len(w.sent()) > before)
-    conv, text = w.sent()[-1]
-    assert conv == OWNER and text.startswith("hollerback ")
+    await until(lambda: len(w.to_owner()) > before)
+    new = w.to_owner()[before:]
+    assert len(new) == 1 and new[0].startswith("hollerback ")
+    text = new[0]
     assert not any(k in text for k in KEYS) and "555" not in text  # no key, no phone number
     assert detect_structural_markdown(text) is None
     return text
