@@ -205,3 +205,19 @@ class GroupMembers:
         if snap is None:
             return None
         return snap.get(group_id, frozenset())
+
+    async def current(self, group_id: str) -> frozenset[str] | None:
+        """This group's member ACIs (lower case) as signal-cli has them now,
+        never from the cache, for a decision that must not miss someone who
+        just joined (G10.2). None when that isn't fully known: the lookup
+        failed, this account isn't in the group, or it has a member without a
+        usable account id."""
+        try:
+            groups = await self._signal.list_groups(timeout=self._timeout)
+            group = next((g for g in groups if g["id"] == group_id and g.get("is_member", True)), None)
+            if group is None or group.get("unidentified"):
+                return None
+            return frozenset(m["aci"] for m in group.get("members") or ())
+        except Exception as e:
+            log.warning("Cannot list group members from signal-cli, the owner's group turn will ask: %s", e)
+            return None

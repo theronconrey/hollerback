@@ -65,12 +65,12 @@ def dm(aci, text, ts):
     return IncomingMessage(sender_aci=aci, sender_number=None, text=text, timestamp=ts)
 
 
-def build(tmp_path, backend, tools="edit", trusted=()):
+def build(tmp_path, backend, tools="edit", trusted=(), **gateway):
     store = GuestStore(tmp_path / "guests.json")
     store.add(GUEST, None, tools)
     g = Gateway(signal_account=ACCOUNT, pairing_path=tmp_path / "pairing.json", dm_policy="pairing",
                 owner=OWNER, agent_backend=backend, trusted_groups=TrustedGroups(None, list(trusted)),
-                guests=store, permission_timeout=30)
+                guests=store, permission_timeout=30, **gateway)
     for aci in (OWNER, CONTACT):
         g._pairing.approve(g._pairing.request_code(aci, None))
     g._signal = signal_mock()
@@ -378,7 +378,7 @@ def _group_mock(members):
 
 async def test_owner_group_mode_turn_ok_only_when_all_members_trusted(tmp_path):
     def gw_with(members):
-        g, _ = build(tmp_path, None, trusted=[GID])
+        g, _ = build(tmp_path, None, trusted=[GID], owner_mode_in_groups=True)
         g._signal = _group_mock(members)
         return g
     # owner + paired contact + the account itself: the owner's turn qualifies
@@ -402,7 +402,7 @@ def _owner_group_gateway(tmp_path, members, policy="pairing", allowed_users=None
     store = GuestStore(tmp_path / "guests.json")
     store.add(GUEST, None, "read")
     g = Gateway(signal_account=ACCOUNT, pairing_path=tmp_path / "pairing.json", dm_policy=policy,
-                allowed_users=allowed_users, owner=OWNER, agent_backend=None,
+                allowed_users=allowed_users, owner=OWNER, agent_backend=None, owner_mode_in_groups=True,
                 trusted_groups=TrustedGroups(None, [GID]), guests=store)
     g._signal = _group_mock(members)
     g._signal.own_aci = own_aci

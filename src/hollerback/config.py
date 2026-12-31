@@ -283,6 +283,9 @@ class AgentConfig:
     # None: the backend's own prompting mode (default / approve)
     permission_mode: str | None = None
     owner_permission_mode: str | None = None
+    # the owner's turns in a group of their own contacts run in
+    # owner_permission_mode too (G8.5; opt-in since G10.2)
+    owner_mode_in_groups: bool = False
     # a permission_mode for others that never asks is refused unless this is set
     unprompted_others: bool = False
     permission_timeout: float = 300.0
@@ -512,6 +515,12 @@ def load_config(path: Path = DEFAULT_CONFIG_PATH) -> Config:
         logging.getLogger(__name__).warning(
             "agent.owner_permission_mode is set but access.owner is not, so it is unused: "
             "every conversation gets agent.permission_mode")
+    elif (config.agent.owner_mode_in_groups and config.agent.owner_permission_mode in UNPROMPTED_MODES
+          and config.agent.owner_permission_mode != "agent"):  # "agent" is never switched to
+        logging.getLogger(__name__).warning(
+            "agent.owner_mode_in_groups is true: your own turns in groups where everyone else is a contact "
+            "of yours may run tools without asking you (agent.owner_permission_mode %r), with everything "
+            "said in the group's session in context", config.agent.owner_permission_mode)
     return config
 
 
@@ -600,6 +609,9 @@ def _agent(ag: dict) -> AgentConfig:
     unprompted = ag.get("unprompted_others", False)
     if not isinstance(unprompted, bool):
         raise ValueError(f"agent.unprompted_others must be true or false, got {unprompted!r}")
+    in_groups = ag.get("owner_mode_in_groups", False)
+    if not isinstance(in_groups, bool):
+        raise ValueError(f"agent.owner_mode_in_groups must be true or false, got {in_groups!r}")
     if mode in UNPROMPTED_MODES and not unprompted:
         raise ValueError(
             f"agent.permission_mode {mode!r} does not ask before every tool use, and it covers every "
@@ -648,6 +660,7 @@ def _agent(ag: dict) -> AgentConfig:
     return AgentConfig(backend=backend, busy=busy, typing=typing, **progress, command=command, cwd=cwd, inherit_env=inherit,
                        mcp_catalog=mcp_catalog, profiles=profiles, profile_bindings=profile_bindings,
                        permission_mode=mode, owner_permission_mode=owner_mode,
+                       owner_mode_in_groups=in_groups,
                        unprompted_others=unprompted, permission_timeout=float(timeout),
                        shared_cwd=Path(os.path.expanduser(shared_cwd)) if shared_cwd
                        else _STATE / "agent-shared",
@@ -689,7 +702,8 @@ def _profiles(ag: dict) -> tuple[dict[str, dict], dict[str, dict], dict[str, str
     validated; see profiles.py for what they do. A profile names only catalog
     servers, surfaces dm/group/guest (all three when unset, never an empty
     list) and allow/ask/deny per tool glob; a binding's key is a contact's ACI
-    or group:<id> and names a known profile."""
+    or group:<id> and names a known profile. Errors name the place, never the
+    value found there: a server written inline would bring its credential."""
     catalog = ag.get("mcp_catalog") or {}
     if not isinstance(catalog, dict):
         raise ValueError("agent.mcp_catalog must be a mapping of server name to its config")
@@ -705,19 +719,19 @@ def _profiles(ag: dict) -> tuple[dict[str, dict], dict[str, dict], dict[str, str
         where = f"agent.profiles.{name}"
         servers = prof.get("servers") or []
         if not isinstance(servers, list) or not all(isinstance(s, str) and s in catalog for s in servers):
-            raise ValueError(f"{where}.servers must list names from agent.mcp_catalog, got {servers!r}")
+            raise ValueError(f"{where}.servers must list names from agent.mcp_catalog "
+                             "(a server's own settings go there, not here)")
         surfaces = prof.get("surfaces")
         if surfaces is None:
             surfaces = list(PROFILE_SURFACES)
         if not isinstance(surfaces, list) or not surfaces or not all(s in PROFILE_SURFACES for s in surfaces):
-            raise ValueError(f"{where}.surfaces must list one or more of {', '.join(PROFILE_SURFACES)}, "
-                             f"got {surfaces!r}")
+            raise ValueError(f"{where}.surfaces must list one or more of {', '.join(PROFILE_SURFACES)}")
         tools = prof.get("tools") or {}
         if not isinstance(tools, dict):
             raise ValueError(f"{where}.tools must be a mapping of tool glob to allow, ask or deny")
         for glob, action in tools.items():
             if not isinstance(glob, str) or not glob or action not in PROFILE_ACTIONS:
-                raise ValueError(f"{where}.tools.{glob!r} must be allow, ask or deny, got {action!r}")
+                raise ValueError(f"{where}.tools.{glob!r} must be allow, ask or deny")
         expires = prof.get("expires_after")
         if expires is not None and (isinstance(expires, bool) or not isinstance(expires, (int, float))
                                     or expires <= 0):
@@ -731,8 +745,8 @@ def _profiles(ag: dict) -> tuple[dict[str, dict], dict[str, dict], dict[str, str
     for key, prof in bindings_raw.items():
         if not isinstance(key, str) or not looks_like_key(key.strip()):
             raise ValueError(f"agent.profile_bindings key {key!r} must be a contact's ACI or group:<group id>")
-        if prof not in profiles:
-            raise ValueError(f"agent.profile_bindings.{key!r} must name a profile from agent.profiles, got {prof!r}")
+        if not isinstance(prof, str) or prof not in profiles:
+            raise ValueError(f"agent.profile_bindings.{key!r} must name a profile from agent.profiles")
         key = conversation_key(key)
         if key in bindings:
             raise ValueError(f"agent.profile_bindings has {key!r} more than once")
@@ -828,6 +842,8 @@ def save_config(config: Config, path: Path = DEFAULT_CONFIG_PATH) -> None:
             "inherit_env": config.agent.inherit_env,
             "permission_mode": config.agent.permission_mode,
             "owner_permission_mode": config.agent.owner_permission_mode,
+            # written only when on, so other files stay as they were
+            **({"owner_mode_in_groups": True} if config.agent.owner_mode_in_groups else {}),
             "unprompted_others": config.agent.unprompted_others,
             "permission_timeout": config.agent.permission_timeout,
             "shared_cwd": str(config.agent.shared_cwd),

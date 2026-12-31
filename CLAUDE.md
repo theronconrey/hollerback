@@ -610,31 +610,48 @@ reply, and `clear_all` runs when the last `/events` stream closes.
   kind only (`_label`: your DM / contact <ACI prefix> / group "<scrubbed
   name>"); no message text, tool input or phone numbers. Anyone else, or a
   group, saying `status` is ordinary chat.
-- Owner's turns in a group (G8.5, on main after 0.5.9, no review yet;
-  `docs/roadmap/decisions/owner_group_mode.md`): `AgentRouter` asks
+- Owner's turns in a group (G8.5, opt-in since G10.2;
+  `docs/roadmap/decisions/owner_group_mode.md`): only with
+  `agent.owner_mode_in_groups` (bool, default false; `load_config` warns when
+  on with a mode that doesn't ask). `AgentRouter` asks
   `owner_turn_ok(conversation, sender)` (`Gateway._owner_group_turn_ok`)
-  before each turn and passes `owner_turn` to `backend.prompt`. True only for
+  before each turn and passes `owner_turn` to `backend.prompt`. The setting is
+  checked first (off: no lookup). True only for
   a `group:<id>` turn sent by `access.owner` when the owner is in the member
-  list (`GuestAccess.member_acis`, the 15 s `GroupMembers` cache), the
+  list (`GuestAccess.member_acis` -> `GroupMembers.current`: one uncached
+  `listGroups` per such turn, None when it fails or when the group has
+  `unidentified` members in `SignalClient.list_groups`; guests' checks keep
+  the 15 s cache and ignore `unidentified`), the
   gateway's own ACI is known, and every other member passes
-  `TrustPolicy.is_contact(aci)`: a pairing approval, or the account in
+  `Gateway._all_standing`, i.e. `TrustPolicy.is_contact(aci)`: a pairing approval, or the account in
   `_holders` for an `allowed_users` number (learned from DMs, lost at
   restart). Never `is_trusted`: under `open` that is everyone. Anything
-  unknown means False. In the backend, `_enter_owner_mode` sets
+  unknown means False. The backend then refuses it in a turn with a trust
+  profile, and unless `_senders_ok`: every account whose turns this group
+  session has taken passes `_all_standing` too (`set_sender_check`, kept by
+  `SandboxedBackend` for the backend it makes in `start()`; none set: refuse).
+  `_note_sender` records the sender before each group turn, in `_senders` and
+  in `SessionStore` (`senders` beside `agents` in the sessions file, each
+  record naming its session, begun only by `set(fresh=True)` for a new
+  session), whatever the setting says; a record that can't be written fails
+  the turn; a missing or malformed one (0.5.9's sessions) is "not known",
+  stays so and refuses, never a fresh session. `_enter_owner_mode` sets
   `owner_permission_mode` for the turn (not when it equals the conversation's
   mode, either is `agent`, or the agent doesn't offer it:
   `_available_modes`), and `_leave_owner_mode` ALWAYS calls
-  `set_session_mode` back; if that isn't confirmed (error or cancellation)
+  `set_session_mode` back; if that isn't confirmed (error, cancellation or
+  `MODE_RESET_TIMEOUT`, 10 s; the reply is still returned)
   the session goes to `_abandoned` and is never reused. Don't decide from
   the mode the agent reported at creation: claude-agent-acp starts in
   `default`.
-- Trust profiles (G8.8, G8.17, on main after 0.5.9, no review yet, never run
+- Trust profiles (G8.8, G8.17, G10.2; experimental, never run
   against a real claude-agent-acp; `profiles.py`,
   `docs/roadmap/decisions/connectors.md`): `agent.mcp_catalog`,
   `agent.profiles` and `agent.profile_bindings`, validated by `_profiles` in
-  `config.py` (errors never echo a catalog value). `TrustProfiles.resolve`
+  `config.py` (errors name the place, never a value found there). `TrustProfiles.resolve`
   gives a turn's `SessionProfile` (servers, deny globs) or None: unbound,
-  surface (`Gateway._profile_surface` from `_group_role`) not listed,
+  surface (`Gateway._profile_surface` from `_group_role`; `group` needs the
+  owner or `TrustPolicy.is_contact`, never just dm_policy open) not listed,
   expired, or anything unresolvable. `Gateway._profile_for` is the backend's
   resolver; `SandboxedBackend` keeps it for the shared backend it makes in
   `start()`. `AcpStdioBackend.prompt` holds the turn's profile in
@@ -646,7 +663,8 @@ reply, and `clear_all` runs when the last `/events` stream closes.
   turn never runs with a contact's servers). Nothing runs unasked: `allow`
   only produces a start-up warning, and the read/write/delete defaults don't
   exist. Expiry: `FirstUse` file (`PROFILE_FIRST_USE_FILE`, 0600, wall
-  clock), unreadable = no profile. Never log or print a catalog config.
+  clock; read and written under a lock and flock), unreadable or an entry
+  that is malformed, non-finite or in the future = no profile. Never log or print a catalog config.
 - `explain` (G8.17): `Gateway._explain_request`, right after `_is_status` in
   `_handle`: only with bindings configured, only the owner's DM, only
   `explain` alone or `explain <key>` where the key is a binding or shaped

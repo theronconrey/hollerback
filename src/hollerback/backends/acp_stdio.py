@@ -74,6 +74,8 @@ SHARED_TOOLS = ("Read", "Glob", "Grep", "Write", "Edit", "NotebookEdit", "Bash",
                 "WebFetch", "WebSearch", "TaskCreate", "TaskGet", "TaskList", "TaskUpdate")
 ALL_MCP_TOOLS = "mcp__*"
 ProfileResolver = Callable[[str, "str | None"], Awaitable["SessionProfile | None"]]
+# G10.2: whether every one of these accounts qualifies now for the owner's mode
+SenderCheck = Callable[["frozenset[str]"], Awaitable[bool]]
 SHARED_DISALLOWED_TOOLS = ("Agent", "Task", "SendMessage", "TaskOutput", "TaskStop", "Monitor",
                            "Workflow", "CronCreate", "CronDelete", "CronList", "ScheduleWakeup",
                            "RemoteTrigger", "EnterWorktree", "ExitWorktree",
@@ -111,6 +113,7 @@ CONVERSATION_DIR_PREFIX = "conv-"
 # loaded, while the flag settings (hooks, env, permissions) still apply.
 NON_OWNER_SETTING_SOURCES: tuple[str, ...] = ()
 REOPEN_TIMEOUT = 60.0  # seconds for session/list pages and session/resume or load
+MODE_RESET_TIMEOUT = 10.0  # seconds the agent has to take a session out of the owner's mode
 REOPEN_ATTEMPTS = 3  # transient reopen failures in a row before a new session is used
 MAX_LIST_PAGES = 50
 _NOT_FOUND = -32002  # ACP resource_not_found
@@ -252,6 +255,10 @@ class AcpStdioBackend:
         self._profile_resolver: ProfileResolver | None = None
         self._turn_profile: dict[str, SessionProfile] = {}
         self._opened_with: dict[str, str] = {}
+        # G10.2: session id -> the accounts whose turns that group session has
+        # taken (lower case, "" for a turn without a sender); no entry: not known
+        self._senders: dict[str, set[str]] = {}
+        self._sender_check: SenderCheck | None = None
         self._command = [str(Path(command[0]).expanduser()), *command[1:]]
         self._cwd = str(Path(cwd).expanduser()) if cwd else str(Path.home())
         self._env = dict(env) if env is not None else \
@@ -354,6 +361,11 @@ class AcpStdioBackend:
         """G8.8: resolver(conversation, sender) gives the trust profile a turn
         gets (a profiles.SessionProfile), or None for none."""
         self._profile_resolver = resolver
+
+    def set_sender_check(self, check: SenderCheck | None) -> None:
+        """G10.2: asked before a group's session is put in the owner's mode,
+        with every account it has taken turns from. None: never."""
+        self._sender_check = check
 
     async def _resolve_profile(self, conversation: str, sender: str | None) -> SessionProfile | None:
         """The trust profile for this turn. The owner's DM never has one, and
@@ -675,6 +687,7 @@ class AcpStdioBackend:
         self._wanted_mode.clear()
         self._available_modes.clear()
         self._opened_with.clear()
+        self._senders.clear()
         log.info("ACP agent started: %s (protocol %s)", self._label(), init.protocol_version)
 
     async def _wait_exit(self, proc, exited: asyncio.Event) -> None:
@@ -750,7 +763,10 @@ class AcpStdioBackend:
                     resp = await conn.new_session(cwd=cwd, mcp_servers=[], **self._session_meta(conversation))
                     await self._set_mode(conn, resp, conversation)
                     sid = resp.session_id
-                    await self._remember(conversation, sid)
+                    group = conversation.startswith("group:")
+                    if group:
+                        self._senders[sid] = set()  # no turn yet
+                    await self._remember(conversation, sid, fresh=group)
             except CONNECTION_ERRORS as e:
                 exited.set()  # this connection's agent; the next turn starts a new one
                 raise AgentExited("the connection to the agent closed") from e
@@ -779,10 +795,17 @@ class AcpStdioBackend:
                 # cancelled while the session was being opened: don't start the turn
                 self._cancel_before_start.discard(conversation)
                 return None
+            self._cancel_requested.discard(sid)  # an earlier turn's
+            await self._note_sender(conversation, sid, sender)
             # G8.5: the owner's turn in a group of their own contacts runs in
-            # the owner's mode, for this turn only
-            owner_mode = owner_turn and await self._enter_owner_mode(conn, sid, conversation)
+            # the owner's mode, for this turn only. Never with a trust profile,
+            # whose tools always ask, nor in a session that someone who doesn't
+            # qualify has written in (G10.2)
+            owner_mode = (owner_turn and profile is None and await self._senders_ok(conversation, sid)
+                          and await self._enter_owner_mode(conn, sid, conversation))
             try:
+                if sid in self._cancel_requested:
+                    return None  # cancelled during the steps above
                 return await self._turn(conn, exited, conversation, sid, text)
             finally:
                 if owner_mode:
@@ -867,12 +890,52 @@ class AcpStdioBackend:
 
     # ── persistence (G3.5) ───────────────────────────────────────────────────
 
-    async def _remember(self, conversation: str, sid: str) -> None:
+    async def _remember(self, conversation: str, sid: str, fresh: bool = False) -> None:
         if self._store is not None:
             try:
-                await asyncio.to_thread(self._store.set, self._key_for(conversation), conversation, sid)
+                await asyncio.to_thread(self._store.set, self._key_for(conversation), conversation, sid, fresh)
             except OSError as e:
                 log.warning("Could not save the agent session for %s: %s", conversation, e)
+
+    async def _note_sender(self, conversation: str, sid: str, sender: str | None) -> None:
+        """G10.2: before a group's turn, record whose it is, on disk too: what
+        they write stays in the session's context, also after they left the
+        group and after a restart. If that can't be written the turn fails:
+        the record would otherwise lack someone and still look complete."""
+        if not conversation.startswith("group:"):
+            return
+        account = (sender or "").strip().lower()
+        known = self._senders.get(sid)
+        if known is not None and account in known:
+            return
+        if self._store is not None:
+            try:
+                await asyncio.to_thread(self._store.add_sender, self._key_for(conversation), conversation,
+                                        sid, account)
+            except OSError as e:
+                raise RuntimeError(f"could not record whose turn this is in the session file ({e})") from e
+        if known is not None:
+            known.add(account)
+
+    async def _senders_ok(self, conversation: str, sid: str) -> bool:
+        """G10.2: everyone whose turns this session has taken qualifies now.
+        False when that isn't known: a session stored before 0.6.0, a damaged
+        record, or no one to ask."""
+        known = self._senders.get(sid)
+        if known is None:
+            log.info("The owner's turn in %s asks as usual: it isn't known who has written in its session",
+                     conversation[:16])
+            return False
+        try:
+            ok = self._sender_check is not None and await self._sender_check(frozenset(known))
+        except Exception as e:
+            log.error("Could not check who has written in the session of %s (%s): the owner's turn asks",
+                      conversation[:16], e)
+            return False
+        if not ok:
+            log.info("The owner's turn in %s asks as usual: its session has taken a turn from someone "
+                     "who is not a contact now", conversation[:16])
+        return ok
 
     async def _forget(self, conversation: str, sid: str) -> None:
         if self._store is not None:
@@ -962,8 +1025,22 @@ class AcpStdioBackend:
             return None
         self._reopen_failures.pop(conversation, None)
         await self._remember(conversation, stored)  # refresh: recently used stays longest
+        await self._recall_senders(conversation, stored)
         log.info("Resumed agent session %s for %s", stored, conversation)
         return stored
+
+    async def _recall_senders(self, conversation: str, sid: str) -> None:
+        """Who the stored session has taken turns from, for a reopened one."""
+        self._senders.pop(sid, None)
+        if not conversation.startswith("group:"):
+            return
+        try:
+            known = await asyncio.to_thread(self._store.senders, self._key_for(conversation), conversation, sid)
+        except OSError as e:
+            log.warning("Could not read who has written in session %s: %s", sid, e)
+            return
+        if known is not None:
+            self._senders[sid] = set(known)
 
     async def _reopen_failed(self, conversation: str, stored: str, error: Exception) -> str | None:
         n = self._reopen_failures.get(conversation, 0) + 1
@@ -1001,16 +1078,19 @@ class AcpStdioBackend:
         """Put the session back in its conversation's mode after the owner's
         turn, always by asking the agent (what we last knew of its mode may be
         stale). If that can't be confirmed, for any reason including this task
-        being cancelled, the session is never used again: the next turn gets a
-        new one, which starts in the asking mode."""
+        being cancelled or no answer within MODE_RESET_TIMEOUT, the session is
+        never used again: the next turn gets a new one, which starts in the
+        asking mode. The turn's reply is not lost: only a cancellation is
+        raised from here."""
         own_mode = self._mode_for(conversation)
         self._wanted_mode[sid] = own_mode
         restored = False
         try:
-            await conn.set_session_mode(session_id=sid, mode_id=own_mode)
+            await asyncio.wait_for(conn.set_session_mode(session_id=sid, mode_id=own_mode), MODE_RESET_TIMEOUT)
             restored = True
         except Exception as e:
-            log.error("Could not put session %s back in mode %r after the owner's turn (%s)", sid, own_mode, e)
+            log.error("Could not put session %s back in mode %r after the owner's turn (%s)", sid, own_mode,
+                      str(e) or type(e).__name__)
         finally:
             if not restored:
                 # no awaits here: this must also hold while being cancelled

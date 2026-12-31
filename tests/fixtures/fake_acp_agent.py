@@ -44,6 +44,7 @@ The prompt text picks the behaviour:
   "compact"        text, context compaction, more text (a new message)
 Sessions start in mode "auto", or FAKE_ACP_START_MODE (FAKE_ACP_MODES=none: no
 modes reported). FAKE_ACP_SETMODE_FAIL=<mode>: setting that mode fails.
+FAKE_ACP_SETMODE_HANG=<mode>: setting that mode is never answered.
   anything     reply "echo: <text>" in two chunks
   "history"    reply with how many earlier prompts this session has seen
 Every request is appended to the file named by FAKE_ACP_LOG, if set
@@ -210,6 +211,8 @@ class FakeAgent:
         if os.environ.get("FAKE_ACP_SETMODE_FAIL") == mode_id:
             from acp import RequestError
             raise RequestError.internal_error({"detail": "can't set that mode right now"})
+        if os.environ.get("FAKE_ACP_SETMODE_HANG") == mode_id:
+            await asyncio.Event().wait()
         self.modes[session_id] = mode_id
         return None
 

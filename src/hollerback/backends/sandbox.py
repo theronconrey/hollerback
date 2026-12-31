@@ -1168,6 +1168,7 @@ class SandboxedBackend:
         self._shared = None
         self._ask = None
         self._profile_resolver = None
+        self._sender_check = None
         self._owner_started = False
 
     @property
@@ -1219,6 +1220,12 @@ class SandboxedBackend:
         if self._shared is not None and hasattr(self._shared, "set_profile_resolver"):
             self._shared.set_profile_resolver(resolver)
 
+    def set_sender_check(self, check) -> None:
+        # G10.2: only the shared backend has groups; kept for it like the resolver
+        self._sender_check = check
+        if self._shared is not None and hasattr(self._shared, "set_sender_check"):
+            self._shared.set_sender_check(check)
+
     async def start(self) -> None:
         has_owner = getattr(self._owner_backend, "_owner", None) is not None
         if has_owner or self._make_shared is None:
@@ -1258,6 +1265,8 @@ class SandboxedBackend:
             shared.set_permission_callback(self._ask)
         if self._profile_resolver is not None and hasattr(shared, "set_profile_resolver"):
             shared.set_profile_resolver(self._profile_resolver)
+        if self._sender_check is not None and hasattr(shared, "set_sender_check"):
+            shared.set_sender_check(self._sender_check)
         try:
             await shared.start()
         except BaseException:
