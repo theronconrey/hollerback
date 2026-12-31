@@ -34,4 +34,6 @@ test('whoami-unavailable: stays disarmed on 401, 404, 5xx, timeout, redirect and
 test('whoami-changed-before-turn: a DM after the answerer changed starts no model turn and disarms', () => run('whoami-changed-before-turn'));
 test('whoami-in-flight: a check overtaken by off or local work starts no turn on its answer', () => run('whoami-in-flight'));
 test('refused-send-disarms: a refused reply disarms and is not retried; other failures do not disarm', () => run('refused-send-disarms'));
+test('auto-prompt-wording: in auto mode the prompt, reply tool and its result say the text will be sent, also after switching modes', () => run('auto-prompt-wording'));
+test('draft-prompt-wording: in draft mode the prompt, reply tool and its result say nothing is sent, also after switching modes', () => run('draft-prompt-wording'));
 test('~/.config/hollerback/pi.env arms the extension when no env vars are set', () => run('env-file'));
