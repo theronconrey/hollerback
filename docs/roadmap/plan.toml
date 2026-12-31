@@ -70,7 +70,7 @@ status = "parked"
 id = "M8"
 title = "Progress on Signal and hardening"
 # Parked by the owner's decision of 2026-12-31 (rolling M9): release a baseline
-# (0.6.0) from main, then stop. No milestone comes after M9 for now. What M8
+# (0.6.0) from main, then stop. M10 is that release and nothing more. What M8
 # still owes (`gate.py status --milestone M8`: live checks of the sandbox,
 # progress notes and trust profiles, and reviews) is listed in the release
 # notes as not tested live, and is the place to pick up again.
@@ -80,6 +80,11 @@ status = "parked"
 id = "M9"
 title = "Integrations: who hears, who answers"
 status = "done"
+
+[[milestone]]
+id = "M10"
+title = "Release baseline 0.6.0, for people other than the owner"
+status = "active"
 
 # ============================================================== M0
 
@@ -2875,6 +2880,119 @@ paths = ["src/hollerback", "tests", "integrations/pi", "README.md", "CHANGELOG.m
   id = "roll"
   kind = "manual"
   desc = "the owner has decided what comes next: the next milestone is detailed and active, or the plan records that none is"
+
+# ============================================================== M10
+# The owner, 2026-12-31: one release as a baseline that people who asked can
+# use, CI and PyPI in order, documentation up to date; not everything tested
+# out. Two reviews before it (a security review of G8.5, G8.8 and G8.17, and a
+# stranger's install from the README) gave the goals below.
+
+[[goal]]
+id = "G10.1"
+milestone = "M10"
+title = "First-run code fixes"
+outcome = "Setup asks for the gateway's own number and accepts only E.164; the home conversation is empty by default. `hollerback start --detach` writes an absolute path to the command that was run, carries --config, --account and --log-level, restarts a running unit and explains a missing user bus. An MCP start-up failure under the newest uvicorn no longer ends the gateway. No log line holds message text, and phone numbers are masked. Doctor asks for the Java that the installed signal-cli needs and gives hints that work. `hollerback --version` works. CI also runs the suite with the newest allowed dependencies."
+depends = ["G9.GATE"]
+paths = ["src/hollerback", "tests", "CHANGELOG.md", "CLAUDE.md", ".github/workflows/ci.yml"]
+
+  [[goal.check]]
+  id = "first-run"
+  desc = "test *first_run*: each point of the outcome, and no message text or phone number in any captured log line"
+  run = "uv run pytest -q -k first_run"
+
+  [[goal.check]]
+  id = "ci"
+  desc = "ci.yml has the newest-deps job"
+  run = "grep -q 'newest-deps' .github/workflows/ci.yml"
+
+  [[goal.check]]
+  id = "tests"
+  desc = "the suite passes as ci.yml runs it"
+  run = 'uv run pytest -q -k "not (test_sandbox_real or real_bwrap or sandbox_net_real or test_sandbox_filter_proof or test_sandbox_net_tamper or test_sandbox_vsock or userns)"'
+
+[[goal]]
+id = "G10.2"
+milestone = "M10"
+title = "Group owner mode is opt-in, and trust profiles fail closed"
+outcome = "From the security review of 2026-12-31. The owner's permission mode for the owner's group turns (G8.5) needs `agent.owner_mode_in_groups: true`; it is off by default, so an upgrade changes nothing, and it is warned about at start when on with a mode that doesn't ask. With it on: never in a turn that has a trust profile; never when a member can't be identified; membership looked up fresh; never in a session that has taken a turn from someone who doesn't qualify now or whose history isn't known. Setting the mode back has a timeout. Trust profiles: the `group` surface needs a contact in their own right; a malformed, non-finite or future first-use entry means no profile, and two first uses at once both keep their record; a config error never shows a server's value. Tests hold the wiring from the router to the sandboxed backend, and that an owner's group turn never reaches the unsandboxed agent."
+depends = ["G10.1"]
+paths = ["src/hollerback", "tests", "CHANGELOG.md", "CLAUDE.md", "docs/agent-backends.md", "docs/security.md", "docs/roadmap/decisions/owner_group_mode.md"]
+
+  [[goal.check]]
+  id = "opt-in"
+  desc = "test *owner_group_opt_in*: off by default and with every condition of the outcome refused; the wiring; never the unsandboxed agent"
+  run = "uv run pytest -q -k owner_group_opt_in"
+
+  [[goal.check]]
+  id = "profiles"
+  desc = "test *profile_fails_closed*: surfaces, first-use entries, concurrent first uses, the config error"
+  run = "uv run pytest -q -k profile_fails_closed"
+
+  [[goal.check]]
+  id = "docs"
+  desc = "the guide, security.md and the CHANGELOG name the setting"
+  run = "grep -q 'owner_mode_in_groups' docs/agent-backends.md && grep -q 'owner_mode_in_groups' docs/security.md && grep -q 'owner_mode_in_groups' CHANGELOG.md"
+
+  [[goal.check]]
+  id = "tests"
+  desc = "the suite passes as ci.yml runs it"
+  run = 'uv run pytest -q -k "not (test_sandbox_real or real_bwrap or sandbox_net_real or test_sandbox_filter_proof or test_sandbox_net_tamper or test_sandbox_vsock or userns)"'
+
+[[goal]]
+id = "G10.3"
+milestone = "M10"
+title = "A stranger can install it from the README, and the documents match 0.6.0"
+outcome = "README.md takes a new user from nothing to a working, owner-approved gateway with a client connected, with correct requirements and the warnings they need first; its links work on PyPI. Every guide, the changelog and CLAUDE.md describe 0.6.0: nothing says 'on main' or 'unreleased' about what ships, and what is experimental or not tested live says so. SECURITY.md says how to report a problem. The package's metadata is complete and the source archive holds only what belongs in it. The version is 0.6.0."
+depends = ["G10.2"]
+paths = ["README.md", "SECURITY.md", "CHANGELOG.md", "CLAUDE.md", "docs/*.md", "pyproject.toml", "uv.lock", "systemd", "integrations/pi/README.md", "src/hollerback", "tests"]
+
+  [[goal.check]]
+  id = "markers"
+  desc = "no release marker is left"
+  run = "! grep -n -i 'after 0\\.5\\.9\\|Unreleased (on' README.md CHANGELOG.md docs/*.md"
+
+  [[goal.check]]
+  id = "version"
+  desc = "0.6.0 in pyproject.toml, with its changelog section"
+  run = "grep -q '^version = \"0.6.0\"' pyproject.toml && grep -q '^## 0.6.0' CHANGELOG.md"
+
+  [[goal.check]]
+  id = "security"
+  desc = "SECURITY.md exists and the README names access.owner and Java 25"
+  run = "test -f SECURITY.md && grep -q 'access.owner' README.md && grep -q '25' README.md"
+
+  [[goal.check]]
+  id = "build"
+  desc = "the package builds"
+  run = "uv build -q -o $(mktemp -d)"
+
+  [[goal.check]]
+  id = "tests"
+  desc = "the suite passes as ci.yml runs it"
+  run = 'uv run pytest -q -k "not (test_sandbox_real or real_bwrap or sandbox_net_real or test_sandbox_filter_proof or test_sandbox_net_tamper or test_sandbox_vsock or userns)"'
+
+[[goal]]
+id = "G10.GATE"
+milestone = "M10"
+title = "0.6.0 is out"
+outcome = "M10's goals are closed, a reviewer installed the release candidate as a stranger from the README, the owner said go, and 0.6.0 is on PyPI and GitHub, built by the release workflow, and installs."
+depends = ["G10.1", "G10.2", "G10.3"]
+paths = ["src/hollerback", "pyproject.toml"]
+
+  [[goal.check]]
+  id = "closed"
+  desc = "M10's goals are closed and verify"
+  run = "python3 scripts/gate.py verify --milestone M10 --exclude G10.GATE"
+
+  [[goal.check]]
+  id = "go"
+  kind = "manual"
+  desc = "the owner said to publish 0.6.0"
+
+  [[goal.check]]
+  id = "published"
+  kind = "manual"
+  desc = "PyPI and the GitHub release have 0.6.0 from the release workflow, and a clean uv tool install of it runs"
 
 # ============================================================== backlog
 # Not scheduled. Promote into a milestone when rolling the plan.
