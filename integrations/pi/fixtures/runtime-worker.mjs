@@ -611,6 +611,7 @@ const unavailable = [
 
 // Whatever the transport does, only `true` is a yes: a check that throws never leads to a turn.
 async function brokenCheck() {
+  process.env.HOLLERBACK_PI_DISARM = '1'; // Armed by command here.
   const broken = [() => { throw new Error('check failed'); }, () => 'yes', () => undefined];
   let ask;
   const t = await rig({ ask: () => ask() });
