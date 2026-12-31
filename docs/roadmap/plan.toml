@@ -2373,8 +2373,8 @@ paths = ["docs/roadmap/decisions/integrations.md", "docs/roadmap/plan.toml"]
 
   [[goal.check]]
   id = "plan"
-  desc = "the plan lints with no draft left in M9 and holds M9's thirteen goals after this one, and its gate"
-  run = "python3 scripts/gate.py lint --no-drafts-in M9 && test \"$(grep -c '^milestone = \"M9\"' docs/roadmap/plan.toml)\" -eq 15"
+  desc = "the plan lints with no draft left in M9 and holds M9's fifteen goals after this one (G9.14 and G9.15 were added on 2026-12-31 at the owner's request), and its gate"
+  run = "python3 scripts/gate.py lint --no-drafts-in M9 && test \"$(grep -c '^milestone = \"M9\"' docs/roadmap/plan.toml)\" -eq 17"
 
 [[goal]]
 id = "G9.1"
@@ -2828,11 +2828,16 @@ paths = ["integrations/pi"]
   desc = "the extension itself is as G9.13 left it (main at d155153)"
   run = "test \"$(git hash-object integrations/pi/extension.ts integrations/pi/transport.mjs)\" = \"$(git rev-parse d155153:integrations/pi/extension.ts d155153:integrations/pi/transport.mjs)\""
 
+# Owner's decision, 2026-12-31 (gate review, F1): no full regression sweep.
+# It would mostly repeat one suite 12 times on code the owner's machine had
+# already passed in full. Instead each different check passes once on the final
+# code: the suite in the owner's receipt, the rest run by the gate's reviewer,
+# the extension's node tests by CI (the reviewer had no Pi SDK).
 [[goal]]
 id = "G9.GATE"
 milestone = "M9"
 title = "M9 exit gate"
-outcome = "All M9 goals closed, the regression sweep and the unfiltered suite pass on the owner's machine, the docs and CHANGELOG describe what the code does, the live checks pass on the owner's gateway, and the plan is rolled."
+outcome = "All M9 goals closed, each different check of theirs has passed once on the final gateway and extension code, the unfiltered suite passes on the owner's machine, the docs and CHANGELOG describe what the code does, the live checks pass on the owner's gateway, and the plan is rolled."
 depends = ["G9.1", "G9.2", "G9.3", "G9.4", "G9.5", "G9.6", "G9.7", "G9.8", "G9.9", "G9.10", "G9.11", "G9.12", "G9.13", "G9.14", "G9.15"]
 paths = ["src/hollerback", "tests", "integrations/pi", "README.md", "CHANGELOG.md", "CLAUDE.md"]
 
