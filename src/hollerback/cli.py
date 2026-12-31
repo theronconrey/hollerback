@@ -918,6 +918,69 @@ def pairing_revoke(ctx, source):
         sys.exit(1)
 
 
+# ── integrations ──────────────────────────────────────────────────────────────
+
+def _load_keys_or_exit(path: Path) -> Config:
+    """load_config for the commands that show or change the agent keys: a
+    config error is reported by its type only, its text could quote the file."""
+    try:
+        return load_config(path)
+    except FileNotFoundError:
+        click.echo(f"Config not found: {path}\nRun `hollerback setup` first.", err=True)
+    except Exception as e:
+        click.echo(f"Config error ({type(e).__name__}): {path} does not load. "
+                   "`hollerback doctor` shows why.", err=True)
+    sys.exit(1)
+
+
+@cli.command("integrations")
+@click.pass_context
+def integrations_cmd(ctx):
+    """List the agent keys (mcp.agents) and the agent backend: state, what
+    each hears, may answer and is the answerer of. Keys are never shown."""
+    from .integrations import listing
+    cfg = _load_keys_or_exit(ctx.obj["config_path"])
+    for line in listing(cfg):
+        click.echo(line)
+
+
+@cli.command("disable")
+@click.argument("name")
+@click.pass_context
+def disable_cmd(ctx, name):
+    """Switch an agent key off and clear what it was the answerer of.
+
+    NAME is an mcp.agents name from `hollerback integrations`. A running
+    gateway follows at once. config.yaml is rewritten: every value is kept,
+    comments are not."""
+    from .config import RESERVED_AGENT_NAME
+    from .integrations import ConfigEditError, disable, disabled_lines, show
+    config_path = ctx.obj["config_path"]
+    cfg = _load_keys_or_exit(config_path)
+    if name == RESERVED_AGENT_NAME:
+        click.echo("backend is the agent backend, not a key, and can't be disabled here. To switch it "
+                   "off set agent.backend to none in config.yaml (and remove the answering entries "
+                   "that name backend), then restart hollerback.", err=True)
+        sys.exit(1)
+    if name not in {a.name for a in cfg.mcp.agents}:
+        click.echo(f"No agent named {show(name)} under mcp.agents (see `hollerback integrations`). "
+                   "Nothing was changed.", err=True)
+        sys.exit(1)
+    try:
+        result = disable(config_path, name)
+    except ConfigEditError as e:
+        click.echo(f"Could not change {config_path}: {e}. Nothing was changed.", err=True)
+        sys.exit(1)
+    except Exception as e:  # the type only: the text could quote the file
+        click.echo(f"Could not change {config_path} ({type(e).__name__}). Nothing was changed.", err=True)
+        sys.exit(1)
+    for line in disabled_lines(cfg, name, result):
+        click.echo(line)
+    if result.changed:
+        click.echo(f"Rewrote {config_path}: every other value is kept, comments are not. "
+                   "A running gateway follows without a restart.")
+
+
 # ── setup ─────────────────────────────────────────────────────────────────────
 
 @cli.command()

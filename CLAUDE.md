@@ -291,6 +291,47 @@ the answer. Tests: `tests/test_whoami.py` (the gateway from
 `cli._build_gateway`, served by `_serve_mcp` on a socket; `may_answer` is
 compared with what /send does).
 
+G9.9 (decisions/integrations.md, 6): `hollerback integrations` and
+`hollerback disable <name>` (`integrations_cmd`, `disable_cmd` in `cli.py`;
+logic in `src/hollerback/integrations.py`; `hollerback enable` is G9.10 and
+not built). Both load with `_load_keys_or_exit`: a config error prints its
+type only. `integrations.listing(cfg)` gives plain lines (click.echo, no
+rich): a row per entry (name, enabled/disabled, hears, answers, `all` for
+unset and `nothing` for `[]`, the answering classes naming it:
+`answerer_of`), a `backend` row (agent.backend, its classes) and a sentence
+for the backend (its classes and wherever nobody is assigned / no class /
+no backend), plus one per answering class whose answerer is disabled.
+Read-only; the legacy `mcp.secret` shows as `default` (it is what
+`load_config` returns). `disable` refuses `backend` and a name that is no
+entry of the loaded config (exit 1, nothing written), then
+`integrations.disable`: `load_document` (yaml.safe_load, the whole
+mapping), `disable_in` (`explicit_agents` writes a legacy `mcp.secret` out
+as `{name: default, key}` and pops it, only when mcp.agents is empty, as
+`_mcp_agents` reads it; `enabled: false` on the entry; answering entries
+naming it deleted, the `answering` key too when it empties), and
+`write_document` only if something changed (an entry already disabled and
+naming nothing: success, file untouched; already disabled but still an
+answerer: cleared). `next_answerer(answering, cls)` is "who answers now"
+for a removed class, in `agents.answerers`' order (group:<id> -> groups ->
+all; owner/contacts/groups -> all; all -> None); None is worded as the
+backend answering (if one runs) and every enabled key in scope sending.
+`write_document(path, raw)` is the writer G9.10 reuses (with
+`edit_config(path, change)` and `explicit_agents`): never `save_config`,
+which drops unknown settings and writes defaults; safe_dump with
+`sort_keys=False` (order kept, comments and layout lost: said by the
+command and in docs/mcp-clients.md) to a mkstemp file in the real path's
+directory, fsync, read back and compared with the document, `load_config`
+on the temp file (a result the gateway would refuse is never put in place;
+type only in the error), chmod to the old file's mode, `os.replace` onto
+the realpath (a symlinked config stays a symlink; the project has no
+refuse-symlink rule for config.yaml), directory fsync best effort; any
+failure unlinks the temp file and leaves the old one. No lock: a hand edit
+between read and write is lost. Errors are `ConfigEditError` with fixed
+text. Nothing prints a key; names and classes go through `show`
+(unprintables as `?`). Tests: `tests/test_integrations_cli.py` (CliRunner
+on a full config with unmodelled settings; a live `AgentRegistry` follows
+the rewrite).
+
 ## MCP usage (HTTP/SSE transport)
 
 The server uses the MCP streamable-HTTP transport. Every session requires a two-step handshake before calling tools:
