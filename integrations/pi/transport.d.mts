@@ -6,6 +6,7 @@ export interface HollerbackConfig {
   ownerAci: string;
   reconnectMs?: number;
   sendTimeoutMs?: number;
+  whoamiTimeoutMs?: number;
 }
 export interface HollerbackTransport {
   follow(options: {
@@ -13,8 +14,9 @@ export interface HollerbackTransport {
     onMessage(message: HollerbackDM): void;
     onStatus(status: string): void;
   }): void | Promise<void>;
+  isAnswerer(options?: { signal?: AbortSignal }): Promise<boolean>;
   send(text: string, options?: { signal?: AbortSignal }): Promise<{
-    status: "sent" | "rejected" | "unknown";
+    status: "sent" | "refused" | "rejected" | "unknown";
     error?: string;
   }>;
 }

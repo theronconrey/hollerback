@@ -296,7 +296,14 @@ test('send maps strict gateway results without leaking diagnostics and uses one 
     [Response.json({ success: false, error: {} }), 'unknown'],
     [new Response(token), 'unknown'],
     [new Response(bytes(['{"success":true,"error":null}'], { fail: true })), 'unknown'],
-    [new Response(token, { status: 401 }), 'rejected'],
+    // Not the gateway's refusals of a key, however close: whole messages that only mention one.
+    [Response.json({ success: false, error: 'Error: This key may not send to that conversation.' }), 'unknown'],
+    [Response.json({ success: false, error: 'RPC: That conversation is answered by cursor.' }), 'unknown'],
+    [Response.json({ success: false, error: 'This key may not send to that conversation.' }), 'refused'],
+    [Response.json({ success: false, error: 'That conversation is answered by cursor.' }), 'refused'],
+    [Response.json({ success: false, error: `That conversation is answered by ${token}.` }), 'refused'],
+    [new Response(token, { status: 401 }), 'refused'],
+    [new Response(token, { status: 403 }), 'refused'],
     [new Response(token, { status: 400 }), 'rejected'],
     [new Response(token, { status: 408 }), 'unknown'],
     [new Response(token, { status: 502 }), 'unknown'],
@@ -363,7 +370,74 @@ test('send timeout or cancellation mid-POST or mid-response is unknown; never re
   }
 });
 
-test('real fetch never follows redirect for events or send, even to another loopback path', async t => {
+const yes = { name: 'kitchen', hears: ['owner'], answers: ['owner'],
+  owner_dm: { hears: true, may_answer: true, answerer: 'kitchen' } };
+
+test('isAnswerer asks /whoami once with the key; only an assigned answerer that may answer is a yes', async () => {
+  const dm = extra => ({ ...yes, owner_dm: { ...yes.owner_dm, ...extra } });
+  for (const [response, want] of [
+    [Response.json(yes), true],
+    [Response.json({ ...yes, conversation: null }), true], // Fields it doesn't know are ignored.
+    [Response.json(dm({ answerer: null })), false],
+    [Response.json(dm({ answerer: 'pi' })), false],
+    [Response.json(dm({ answerer: 'Kitchen' })), false],
+    [Response.json(dm({ may_answer: false })), false],
+    [Response.json(dm({ may_answer: 1 })), false],
+    [Response.json(dm({ hears: null })), false],
+    [Response.json({ ...yes, owner_dm: null }), false],
+    [Response.json({ ...yes, name: null, owner_dm: { ...yes.owner_dm, answerer: null } }), false],
+    [Response.json({ ...yes, hears: 'owner' }), false],
+    [Response.json([yes]), false],
+    [Response.json(yes, { status: 201 }), false],
+    [Response.json(yes, { status: 401 }), false],
+    [Response.json(yes, { status: 404 }), false],
+    [Response.json(yes, { status: 503 }), false],
+    [Response.json(yes, { status: 302, headers: { Location: '/whoami' } }), false],
+    [new Response(`${JSON.stringify(yes)}}`), false],
+    [new Response(Uint8Array.of(0xff)), false],
+    [new Response(null), false],
+    [new Response(bytes([JSON.stringify(yes)], { fail: true })), false],
+  ]) {
+    const calls = [];
+    const client = transport((url, options) => { calls.push({ url, ...options }); return response; });
+    assert.equal(await client.isAnswerer(), want);
+    assert.equal(calls.length, 1);
+    const [call] = calls;
+    assert.equal(call.url, `${origin}/whoami`);
+    assert.equal(call.method, 'GET');
+    assert.equal(call.redirect, 'manual');
+    assert.equal(call.headers.Authorization, `Bearer ${token}`);
+    assert.equal(call.body, undefined);
+  }
+});
+
+test('isAnswerer is a no on a network error, timeout, stall, oversized body or cancellation', { timeout: 2_000 }, async () => {
+  for (const mode of ['network error', 'fetch-timeout', 'body-timeout', 'caller-abort', 'advertised size', 'actual size']) {
+    const controller = new AbortController();
+    let attempts = 0, bodyCancelled = false;
+    const sized = mode === 'advertised size' || mode === 'actual size';
+    const client = transport(() => {
+      attempts++;
+      if (mode === 'network error') throw new Error(token);
+      if (mode === 'caller-abort') controller.abort(new Error(token));
+      if (mode === 'fetch-timeout' || mode === 'caller-abort') return new Promise(() => {});
+      const body = new ReadableStream({ start(stream) {
+        stream.enqueue(new TextEncoder().encode(JSON.stringify(yes))); // Complete, but never reaches EOF.
+      }, pull(stream) { if (sized) stream.enqueue(new Uint8Array(10_000).fill(32)); },
+      cancel() { bodyCancelled = true; } });
+      return new Response(body, { headers: mode === 'advertised size' ? { 'Content-Length': '999999' } : {} });
+    }, { whoamiTimeoutMs: sized ? 60_000 : 20 });
+    assert.equal(await client.isAnswerer({ signal: controller.signal }), false, mode);
+    assert.equal(attempts, 1);
+    if (sized || mode === 'body-timeout') assert.equal(bodyCancelled, true, mode);
+  }
+  const controller = new AbortController();
+  controller.abort();
+  assert.equal(await transport(assert.fail).isAnswerer({ signal: controller.signal }), false);
+  assert.throws(() => transport(() => {}, { whoamiTimeoutMs: 0 }), /Invalid whoami timeout/);
+});
+
+test('real fetch never follows redirect for events, whoami or send, even to another loopback path', async t => {
   const paths = [];
   const server = createServer((req, res) => {
     paths.push(req.url);
@@ -381,5 +455,6 @@ test('real fetch never follows redirect for events or send, even to another loop
   await client.follow({ signal: AbortSignal.timeout(1_000), onMessage: assert.fail, onStatus: s => statuses.push(s) });
   assert.deepEqual(statuses, ['redirect blocked']);
   assert.equal((await client.send('test')).status, 'unknown');
-  assert.deepEqual(paths, ['/events', '/send']);
+  assert.equal(await client.isAnswerer(), false);
+  assert.deepEqual(paths, ['/events', '/send', '/whoami']);
 });
