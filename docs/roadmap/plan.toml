@@ -2819,6 +2819,30 @@ paths = ["src/hollerback", "tests", "integrations/pi", "README.md", "CHANGELOG.m
 # Not scheduled. Promote into a milestone when rolling the plan.
 
 [[backlog]]
+title = "Private replies are never delivered (G8.17, found in the G9.7 review): Gateway._send_agent_reply calls _send_to_owner with one argument where it takes two, so a `yes <code> private` reply raises and is sent nowhere; the test hides it with a one-argument stub. When fixed, decide whether that reply reaches the owner's DM when another agent answers it"
+
+[[backlog]]
+title = "A machine-readable code on /send refusals (out of answers, not the answerer): the Pi extension tells them from other errors by their wording (G9.12)"
+
+[[backlog]]
+title = "Pi extension, from the M9 reviews: ask /whoami?conversation=<its owner ACI> so a key that hears everyone cannot answer another contact when HOLLERBACK_PI_OWNER_ACI differs from access.owner; one failed /whoami disarms until re-armed by hand; nothing automated runs the whole extension against the real gateway; the hands-free prompt does not mention a cancelled turn; RELEASE_PLAN.md is stale and linked as release gates; tsconfig.json has machine-specific paths; `activity` is never incremented"
+
+[[backlog]]
+title = "hollerback enable / disable, from the M9 reviews: a killed (not interrupted) enable can leave a temp file holding the key; disable says Nothing was changed for a non-OSError after its rename; disable does not delete key files or warn on the last enabled key; the rewritten config.yaml loses comments and is owned by whoever ran the command; files are opened with the locale's encoding, not UTF-8; an IPv6 mcp.host is printed without brackets"
+
+[[backlog]]
+title = "mcp.agents and answering, from the M9 reviews: a key written in two entries is not refused at load; agent names are not restricted (a name containing ` and ` makes the two-name refusal ambiguous); the load errors for mcp.agents are unclear; an open GET /mcp stream is not closed when its key is disabled; `hollerback channel` defaults to the first entry even if disabled; no race test for AgentRegistry.caller's lock"
+
+[[backlog]]
+title = "Agent backend and answering, from the G9.7 review: a running turn is not cancelled when the answerer changes (in an unprompted mode it keeps using tools); ChannelTyping is not built with an agent backend, so a key answering beside a backend shows no typing; status wording after a live access.owner change and for same-named groups"
+
+[[backlog]]
+title = "Docs, from the M9 reviews: docs/security.md should say /whoami lets a key confirm whether an ACI it holds is access.owner; /whoami's may_answer is per account and a send by number can still be refused; an owner-only key cannot reach an allowed_users owner until the owner has written since start; the list_signal_contacts row is qualified by answers; merge the two CHANGELOG rows on mcp.agents keys"
+
+[[backlog]]
+title = "CI and tooling, from the M9 reviews: gate-check.yml should also print receipts base64 (job logs mask secret-looking text); sandbox tests depend on the host's node path; the `# v6` action pin comments are wrong; pr_scope.py treats a path spelled -h as help in argument mode"
+
+[[backlog]]
 title = "M9: migrate to mcp v2 (MCPServer, new constructor/auth/transport APIs) and lift the mcp<2 pin (issue #7)"
 
 [[backlog]]
