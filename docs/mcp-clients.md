@@ -101,7 +101,7 @@ mcp:
 
 All agents see the same contact pool and the same inbound buffer, unless a key's `answers` or `hears` narrows them (below), and any of them may answer a conversation unless `answering` gives it to one (below). Calls are authenticated per-agent via `secrets.compare_digest`; `get_signal_identity` returns `"mode": "multi"` so clients can detect they're sharing the line.
 
-**Switching a key off.** Add `enabled: false` to an entry and its key is refused with HTTP 401, exactly like a key nobody was given, on `/mcp`, `/send`, `/typing` and `/events`:
+**Switching a key off.** Add `enabled: false` to an entry and its key is refused with HTTP 401, exactly like a key nobody was given, on `/mcp`, `/send`, `/typing`, `/events` and `/whoami`:
 
 ```yaml
 mcp:
@@ -187,6 +187,40 @@ Config loading refuses an answerer that is neither `backend` nor the name of an 
 Changing `access.owner` needs a restart. The running gateway decides which direct message is yours with the `access.owner` it started with, while a changed file's `answering` is checked against the file's own. So a `config.yaml` whose `access.owner` is set, removed or changed to another account while the gateway runs is treated like an invalid file: no key works, on `/mcp`, `/send`, `/typing` or `/events`, and the last valid `answering` is kept, until you restart the gateway (`hollerback stop`, then `hollerback start --detach`) or put the old value back. The gateway logs one warning per change saying so. Writing the same account in another case is not a change.
 
 The Claude Code channel sends its permission prompts through `/send`, so they follow this rule too: if your DM (`owner`) has an answerer, it must be the channel's key for approvals from your phone to work. With another answerer there the prompt is refused, nothing reaches your phone, and Claude Code asks in its terminal only. The channel's `reply` tool and its typing indicator are refused in the same way wherever its key is not the answerer.
+
+**Asking what a key may do.** `GET /whoami` tells the calling key its own rights, so a client can stay quiet where it would be refused instead of finding out by trying. It takes the key like every other route (`Authorization: Bearer <key>`):
+
+```bash
+curl -s -H "Authorization: Bearer $KEY" http://127.0.0.1:7322/whoami
+```
+
+```json
+{"name": "pi", "hears": ["owner"], "answers": ["owner"],
+ "owner_dm": {"hears": true, "may_answer": true, "answerer": "pi"}}
+```
+
+`name` is the `mcp.agents` entry the key belongs to. `hears` and `answers` are that entry's lists as `config.yaml` has them; an entry without the field gets `["all"]`, which is what an unset list means. `owner_dm` is about your own DM (the conversation with `access.owner`), and is `null` when `access.owner` is unset:
+
+- `hears`: whether the key is shown that conversation's messages.
+- `may_answer`: whether a send from this key there is accepted by these rules: its `answers` covers the conversation, and the conversation has no answerer or the answerer is this key. It says nothing about trust: a send to someone who isn't a contact, or to a group the gateway may not message, is still refused.
+- `answerer`: the name `answering` gives the conversation (an `mcp.agents` name, or `backend`), or `null` if it has none. A key that neither hears the conversation nor may send to it always gets `null` here, as a refused send doesn't tell it the answerer either. An answerer whose key is switched off is still named (and nobody may answer there).
+
+Add `?conversation=` with a Signal account ID (the `aci` of a contact, for their direct message) or `group:<group id>` to get a `conversation` object with the same three fields for that conversation:
+
+```bash
+curl -s -H "Authorization: Bearer $KEY" \
+  "http://127.0.0.1:7322/whoami?conversation=bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+```
+
+```json
+{"name": "pi", "hears": ["owner"], "answers": ["owner"],
+ "owner_dm": {"hears": true, "may_answer": true, "answerer": "pi"},
+ "conversation": {"hears": false, "may_answer": false, "answerer": null}}
+```
+
+Percent-encode a group id (`+` as `%2B`, `/` as `%2F`, `=` as `%3D`). The value must be given once and be an account ID (8-4-4-4-12 hex digits, in either case) or `group:` followed by an id with no white space; anything else, a phone number included, is HTTP 400. Group ids keep their case. Without a valid key the answer is HTTP 401, whatever was asked.
+
+The answer comes from the key's entry, `answering` and the kind of conversation alone (your DM, another DM, a group and its id). The gateway looks nothing up for it, so it is the same for a contact and for an account it has never seen, and for a trusted group and an unknown one: `/whoami` can't be used to find out who your contacts are. It is read from `config.yaml` as it is at that moment, like the keys; while the file is invalid every key gets 401 here too. The gateway writes nothing about these requests to its log, and keeps no request log, so the conversation asked about is not recorded.
 
 **What multi-agent does and doesn't do today:**
 - ✅ Coexistence - multiple agents connect without stepping on each other.

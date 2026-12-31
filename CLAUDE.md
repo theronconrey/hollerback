@@ -85,7 +85,7 @@ warning per change that carries the error's type only, never its text;
 entries are emptied before the read. `MultiKeyTokenVerifier` asks
 `AgentRegistry.verify` (every key compared with `compare_digest`, no early
 exit; a key matching any disabled entry is refused) for /mcp, and `_agent`
-(G9.3) does for /send, /typing and /events; an open /events stream re-checks its key
+(G9.3) does for /send, /typing, /events and /whoami (G9.8); an open /events stream re-checks its key
 after every wait (`EVENTS_HEARTBEAT`, 15 s, or a message) and ends if it no
 longer verifies. `save_config` writes `enabled` only when false. The `mode`
 in `get_signal_identity` and the empty-keys refusal still use the entries
@@ -261,6 +261,35 @@ each refresh; tests `*answering_channel_typing*` hold it with the real
 `ChannelTyping`. Tests: `tests/test_answering_backend.py` (the gateway from
 `cli._build_gateway`, a fake backend, config.yaml rewritten). Never log a
 key or a config error's text there.
+
+G9.8 (decisions/integrations.md, 5): `GET /whoami` (`whoami_route` in
+`mcp_server.py`) goes through `_refuse(request, sends=True)`: the Host/Origin
+check and 401 of /events, and `registry.caller`'s (entry, answering) of one
+live reading, in a thread; an invalid live file is 401 like everywhere. JSON
+`{name, hears, answers, owner_dm}` plus `conversation` when asked.
+`agents.scope_classes` shows an unset `hears`/`answers` as `["all"]`, a set
+one as written. `agents.rights_in(agent, answering, owner, group_id= |
+account=)` is the one place the per-conversation object is made: `hears` =
+`agent_hears`, `may_answer` = `standing().may_answer`, `answerer` = the one
+name in `Standing.answerers` or None; no rule of its own. It raises
+ValueError for a DM without an account (two classes, maybe two answerers),
+which the route never asks. `answerer` is None unless the key hears the
+conversation or its `answers` covers it (implementer's decision, the design
+doesn't say: G9.6 doesn't tell an out-of-scope key the answerer on a send; a
+key that only hears does learn it here). `owner_dm` is `rights_in` for
+`account=owner`, null with no owner. `?conversation=` (`_asked_conversation`)
+must appear once and be an ACI (`_ACI_SHAPE`, either case) or `group:` + a
+non-empty id without white space or control characters (an unencoded base64
+`+` arrives as a space and is refused); anything else, phone numbers too, is
+400 with a fixed body, after the 401. Other query parameters are ignored.
+Nothing is looked up (trust, pairing, contacts, groups, buffer, signal-cli),
+so the answer can't depend on whether a conversation exists or is trusted;
+keep it that way. The route logs nothing, and `_serve_mcp` runs uvicorn with
+`access_log=False` (it was already silent at `log_level="warning"`): no
+request line, so no query, at any level. Never log the query or put it in
+the answer. Tests: `tests/test_whoami.py` (the gateway from
+`cli._build_gateway`, served by `_serve_mcp` on a socket; `may_answer` is
+compared with what /send does).
 
 ## MCP usage (HTTP/SSE transport)
 

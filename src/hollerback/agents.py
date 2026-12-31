@@ -240,3 +240,31 @@ def standing(agent: AgentEntry, answering: Mapping[str, str], owner: str | None,
     agent_answers and answerers, of one conversation, in one value."""
     return Standing(agent.name, agent_answers(agent, owner, group_id=group_id, account=account),
                     answerers(answering, owner, group_id=group_id, account=account))
+
+
+def scope_classes(scope: list[str] | None) -> list[str]:
+    """A hears or answers as a list of classes for the key itself to read
+    (G9.8): an entry without the field has all, so that is what it is told."""
+    return ["all"] if scope is None else list(scope)
+
+
+def rights_in(agent: AgentEntry, answering: Mapping[str, str], owner: str | None, *,
+              group_id: str | None = None, account: str | None = None) -> dict:
+    """What /whoami tells a key about one conversation (G9.8;
+    decisions/integrations.md, 5): a group (group_id), or the DM of a known
+    account. `hears` is agent_hears, `may_answer` is standing().may_answer:
+    no rule of its own. Decided from the conversation's classes alone, so it
+    is the same whether or not there is such a conversation.
+
+    `answerer` is the one assigned name (an mcp.agents name or backend), but
+    only for a conversation the key hears or may send to: a key that has
+    neither is not told who answers it, as a refused send doesn't tell it
+    (G9.5 before G9.6)."""
+    if group_id is None and (account is None or not account.strip()):
+        # an unknown account has two classes and may have two answerers
+        raise ValueError("a group id or an account is needed")
+    hears = agent_hears(agent, owner, group_id=group_id, account=account)
+    st = standing(agent, answering, owner, group_id=group_id, account=account)
+    [answerer] = st.answerers or (None,)  # one class of DM, or one group: never two
+    return {"hears": hears, "may_answer": st.may_answer,
+            "answerer": answerer if hears or st.in_scope else None}
