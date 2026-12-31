@@ -1,16 +1,16 @@
 # Offline validation
 
-The first two rows and the contract test row are current as of G9.13, run with Node 22.24 and Pi 1.11.0: no real Signal traffic or live model calls. The commands print the counts. Everything else on this page is a record of the stage it was written in, with that stage's counts.
+The first two rows and the contract test row are current as of G9.15, run with Node 22.24 and Pi 1.11.0: no real Signal traffic or live model calls. The commands print the counts. Everything else on this page is a record of the stage it was written in, with that stage's counts.
 
 | Check | Result |
 |---|---|
 | `npm run check` | Syntax validation passed for the extension, transport and runtime worker. This is not a full TypeScript typecheck. |
-| `npm test` | 33 passed, none skipped: 19 transport tests and 14 real Pi SDK scenarios using a fake model. |
+| `npm test` | 37 passed, none skipped: 19 transport tests and 18 real Pi SDK scenarios using a fake model. |
 | `uv run pytest -q integrations/pi/test_gateway_contract.py` from the Hollerback root | 3 passed; real Python HTTP gateway and Node client on loopback, with Signal `send` mocked. |
 | Isolated Pi CLI `--mode rpc --no-mcp --no-extensions -e …/extension.ts`, then `get_commands` | Extension registered `/hollerback` with no configured model or gateway credential. |
 | Earlier unmodified upstream channel/MCP/SSE regression baseline | 253 passed; full upstream suite not rerun in this stage. |
 
-The real Pi tests exercised custom starter attribution, literal slash-prefixed input, busy queue order, interleaved local input, unrelated tool blocking, wrong-ID drafts, local confirmation/decline, single pinned-owner POST, local key-file checks, and lock contention/release between two Pi SDK sessions. They now also cover hands-free sending, arming on session start and staying disarmed when `/whoami` doesn't name this key the answerer, disarming on a refused send, and the wording the model is given in each mode. The lock uses atomic filesystem creation; a separate-process contention/unclean shutdown test is still a pilot gate.
+The real Pi tests exercised custom starter attribution, literal slash-prefixed input, busy queue order, interleaved local input, unrelated tool blocking, wrong-ID drafts, local confirmation/decline, single pinned-owner POST, local key-file checks, and lock contention/release between two Pi SDK sessions. They now also cover hands-free sending, arming on session start and staying disarmed when `/whoami` doesn't name this key the answerer, doing the same on Pi's `/reload`, disarming on a refused send, and the wording the model is given in each mode. The lock uses atomic filesystem creation; a separate-process contention/unclean shutdown test is still a pilot gate.
 
 Transport and harness agents reported complete. The extension worker hit its time limit after writing the implementation; the coordinator finished integration and validation. The independent transport review found silent-stream stalls and ambiguous send results; both were fixed and covered by tests. It also prompted stricter envelope validation and surfacing the limits of replay. A focused independent extension review found no blocker for local-confirmation-only mode and recommended an allowlist for status text, now applied.
 

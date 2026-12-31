@@ -36,4 +36,8 @@ test('whoami-in-flight: a check overtaken by off or local work starts no turn on
 test('refused-send-disarms: a refused reply disarms and is not retried; other failures do not disarm', () => run('refused-send-disarms'));
 test('auto-prompt-wording: in auto mode the prompt, reply tool and its result say the text will be sent, also after switching modes', () => run('auto-prompt-wording'));
 test('draft-prompt-wording: in draft mode the prompt, reply tool and its result say nothing is sent, also after switching modes', () => run('draft-prompt-wording'));
+test('reload-rearms: a reload ends the old connection, asks again and arms; the next DM gets one reply', () => run('reload-rearms'));
+test('reload-not-answerer: a reload stays disarmed with one notice, and arms once this key is the answerer', () => run('reload-not-answerer'));
+test('reload-after-off: a reload arms again after /hollerback off', () => run('reload-after-off'));
+test('reload-disarm-env: with HOLLERBACK_PI_DISARM=1 a reload neither asks nor arms', () => run('reload-disarm-env'));
 test('~/.config/hollerback/pi.env arms the extension when no env vars are set', () => run('env-file'));
