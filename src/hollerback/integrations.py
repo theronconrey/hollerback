@@ -1,22 +1,30 @@
-"""`hollerback integrations` and `hollerback disable` (G9.9;
-docs/roadmap/decisions/integrations.md, 6): what they show, and how they
-change `mcp.agents` and `answering` in config.yaml.
+"""`hollerback integrations`, `hollerback disable` (G9.9) and `hollerback
+enable` (G9.10; docs/roadmap/decisions/integrations.md, 6): what they show,
+and how they change `mcp.agents` and `answering` in config.yaml. `enable`
+also writes the entry's key to a private file beside config.yaml.
 
 config.yaml is edited as a YAML document, never through `save_config`: that
 writes only the settings hollerback models, at their loaded values. Nothing
 here prints, logs or raises with a key or with the text of a config error.
 """
 
+import copy
+import hmac
 import os
+import re
+import secrets
+import signal
 import stat
 import tempfile
+import threading
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
 import yaml
 
-from .config import RESERVED_AGENT_NAME, Config, load_config
+from .config import (CONVERSATION_CLASSES, DEFAULT_CONFIG_PATH, RESERVED_AGENT_NAME, Config, _is_class,
+                     load_config, scope_covers)
 
 LEGACY_AGENT_NAME = "default"  # what config loading calls the legacy mcp.secret
 
@@ -252,3 +260,583 @@ def disabled_lines(cfg: Config, name: str, result: Disabled) -> list[str]:
             lines.append(f"{head} Now nobody is assigned and there is no agent backend: "
                          "every enabled key whose answers covers it may send.")
     return lines
+
+
+# ── enable ───────────────────────────────────────────────────────────────────
+
+@dataclass(frozen=True)
+class Integration:
+    """What `hollerback enable <name>` grants a known integration."""
+    hears: tuple[str, ...]
+    answers: tuple[str, ...]
+    answerer: str | None = None    # the class it wants to be the answerer of
+    needs_answerer: bool = False   # it can't work without that: declined, nothing is changed
+
+
+KNOWN_INTEGRATIONS: dict[str, Integration] = {
+    "pi": Integration(hears=("owner",), answers=("owner",), answerer="owner", needs_answerer=True),
+    "claude-channel": Integration(hears=("all",), answers=("all",)),
+}
+
+NAME_SHAPE = re.compile(r"[a-z0-9][a-z0-9-]{0,31}")
+KEY_DIR_NAME = "agent-keys"  # beside config.yaml; `hollerback setup` writes default.key there
+KEY_BYTES = 32
+NOTHING = "nothing"          # the word for an empty scope on the command line, as the listing shows []
+
+
+class Refused(Exception):
+    """`hollerback enable` won't do this, and nothing was written. Whole
+    sentences for the terminal. Of config.yaml and the options they repeat at
+    most the entry's name and conversation classes that were found valid
+    (through `show`): never a key, another value or an option's raw text."""
+
+
+class KeyFileNotPlaced(Exception):
+    """config.yaml has the entry, or may have it, and `enable` could not finish.
+    The message says what is known, and what to do."""
+
+
+def check_name(name: str) -> None:
+    if name == RESERVED_AGENT_NAME:
+        raise Refused(f"{RESERVED_AGENT_NAME} is the agent backend, not a key: it has no entry under "
+                      "mcp.agents and can't be enabled here (agent.backend in config.yaml switches it).")
+    if not NAME_SHAPE.fullmatch(name):
+        raise Refused("A name here is 1 to 32 characters: lower-case letters, digits and hyphens, "
+                      "starting with a letter or a digit (it is also the key file's name).")
+
+
+def parse_scope(option: str, values: tuple[str, ...]) -> list[str] | None:
+    """--hears / --answers as a list of conversation classes: comma-separated,
+    the option may be repeated, `nothing` alone is []. None if not given.
+    The classes are the ones config loading accepts (`_is_class`)."""
+    if not values:
+        return None
+    words = [w.strip() for value in values for w in value.split(",")]
+    if words == [NOTHING]:
+        return []
+    if not all(_is_class(w) for w in words):
+        raise Refused(f"{option} takes conversation classes separated by commas: "
+                      f"{', '.join(CONVERSATION_CLASSES)} or group:<id>; or {NOTHING} alone.")
+    return list(dict.fromkeys(words))
+
+
+@dataclass
+class Plan:
+    """What `hollerback enable <name>` would do to the loaded config,
+    decided before anything is asked or written."""
+    name: str
+    exists: bool
+    was_enabled: bool
+    set_hears: list[str] | None    # to write into the entry; None leaves the field as it is
+    set_answers: list[str] | None
+    hears: list[str] | None        # the entry's rights afterwards (None: unset, all)
+    answers: list[str] | None
+    kept: bool                     # a known integration's entry keeps rights that differ from the table
+    wants: str | None              # the class to ask about: it would become its answerer
+    holds: str | None              # the wanted class, when it is its answerer already
+    needs_answerer: bool
+    current: str | None            # who answers the wanted class now (a name or backend; None: nobody assigned)
+    current_via: str | None        # the answering class that says so
+
+
+def plan_enable(cfg: Config, name: str, hears: list[str] | None, answers: list[str] | None,
+                answerer: bool | None) -> Plan:
+    check_name(name)
+    known = KNOWN_INTEGRATIONS.get(name)
+    owner = cfg.access.owner
+    shown = show(name)
+    if known and known.answerer == "owner" and not owner:
+        raise Refused(f"`hollerback enable {shown}` needs access.owner: {shown} answers your own DM, and "
+                      "access.owner (your Signal account ID) says which conversation that is. Set it in "
+                      "config.yaml, restart hollerback, and run this again.")
+    entry = next((a for a in cfg.mcp.agents if a.name == name), None)
+    if entry is None:
+        if known:
+            hears = list(known.hears) if hears is None else hears
+            answers = list(known.answers) if answers is None else answers
+        elif hears is None or answers is None:
+            raise Refused(f"{shown} is not an integration hollerback knows "
+                          f"({', '.join(KNOWN_INTEGRATIONS)}) and has no entry under mcp.agents yet: "
+                          "say what it may do with --hears and --answers (for example "
+                          "--hears owner --answers owner).")
+        set_hears, set_answers, kept = hears, answers, False
+    else:
+        set_hears, set_answers = hears, answers
+        hears = entry.hears if hears is None else hears
+        answers = entry.answers if answers is None else answers
+        kept = bool(known) and (_as_set(hears), _as_set(answers)) != (set(known.hears), set(known.answers))
+    # every class it is the answerer of must stay inside its answers, as config loading demands
+    for cls in answerer_of(cfg.answering, name):
+        if not scope_covers(answers, cls, owner):
+            raise Refused(f"{shown} is the answerer of {show(cls)}, which those answers would not cover. "
+                          f"Include it in --answers, or run `hollerback disable {shown}` first.")
+    cls = known.answerer if known else None
+    wants = holds = current = via = None
+    if cls is not None and cfg.answering.get(cls) == name:
+        holds = cls
+    elif cls is not None:
+        wants = cls
+        if not scope_covers(answers, cls, owner):
+            raise Refused(f"{shown} would be the answerer of {show(cls)}, which its answers "
+                          f"({_scope(answers)}) doesn't cover. Pass --answers with {show(cls)} in it.")
+        if cls in cfg.answering:
+            current, via = cfg.answering[cls], cls
+        else:
+            current = next_answerer(cfg.answering, cls)
+            via = next((c for c in ("groups", "all") if cfg.answering.get(c) == current), None) \
+                if current else None
+    elif answerer:
+        raise Refused(f"--answerer: {shown} is not an integration that asks to be an answerer. "
+                      "To give it conversations, add them under answering in config.yaml.")
+    return Plan(name=name, exists=entry is not None, was_enabled=entry.enabled if entry else False,
+                set_hears=set_hears, set_answers=set_answers, hears=hears, answers=answers, kept=kept,
+                wants=wants, holds=holds, needs_answerer=bool(known and known.needs_answerer),
+                current=current, current_via=via)
+
+
+def _as_set(scope) -> set[str]:
+    return {"all"} if scope is None else set(scope)
+
+
+def answered_now(cfg: Config, plan: Plan) -> str:
+    """Who answers the class `enable` asks about, for the question."""
+    cls, backend = show(plan.wants), show(cfg.agent.backend)
+    if plan.current is None:
+        if cfg.agent.backend == "none":
+            return (f"Nobody is assigned to {cls} now, and there is no agent backend: every enabled key "
+                    "whose answers covers it may send there.")
+        return (f"Nobody is assigned to {cls} now: the agent backend ({backend}) answers there, and "
+                "every enabled key whose answers covers it may send.")
+    who = f"the agent backend ({backend})" if plan.current == RESERVED_AGENT_NAME else show(plan.current)
+    via = "" if plan.current_via == plan.wants else f" (the answering entry for {show(plan.current_via)})"
+    return f"{cls} is answered by {who} now{via}."
+
+
+def key_dir(config_path: Path) -> Path:
+    """Where the key files are: `agent-keys` beside the config.yaml in use
+    (~/.config/hollerback/agent-keys for the default config)."""
+    return Path(os.path.abspath(config_path)).parent / KEY_DIR_NAME
+
+
+def key_file(config_path: Path, name: str) -> Path:
+    return key_dir(config_path) / f"{name}.key"
+
+
+def check_key_place(config_path: Path, name: str) -> None:
+    """Refuse a key directory or key file that is a symlink, not ours or of
+    the wrong kind, without touching anything. `_stage_key` checks again on
+    the directory it opened."""
+    directory = key_dir(config_path)
+    for path, is_kind, kind in ((directory, stat.S_ISDIR, "a directory"),
+                                (key_file(config_path, name), stat.S_ISREG, "a regular file")):
+        try:
+            st = os.lstat(path)
+        except FileNotFoundError:
+            return
+        except OSError as e:
+            raise Refused(f"{path} can't be examined ({type(e).__name__}).") from None
+        if stat.S_ISLNK(st.st_mode):
+            raise Refused(f"{path} is a symlink. A key is only written to {kind} of your own: "
+                          "remove the link and run this again.")
+        if not is_kind(st.st_mode):
+            raise Refused(f"{path} is not {kind}.")
+        if st.st_uid != os.geteuid():
+            raise Refused(f"{path} belongs to another user.")
+
+
+class _StagedKey:
+    """The key file, written under a temporary name in the key directory and
+    not yet in place: `commit` renames it, `finish` completes a commit that
+    was cut short, `abort` leaves the directory as it was found. Everything
+    goes through the directory's descriptor, opened without following a
+    symlink."""
+
+    def __init__(self, directory: Path, name: str, key: str):
+        self.directory, self.file, self.data = directory, f"{name}.key", key.encode()
+        self.created = self.replaced = False
+        self.old_mode: int | None = None  # the directory's, if it was changed to 0700
+        self.tmp: str | None = None       # None: the file already holds this key, 0600
+        self.fd = -1
+        try:
+            try:
+                os.mkdir(directory, 0o700)
+                self.created = True
+            except FileExistsError:
+                pass
+            self.fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+            st = os.fstat(self.fd)
+            if st.st_uid != os.geteuid():
+                raise ConfigEditError("the key directory belongs to another user")
+            if stat.S_IMODE(st.st_mode) != 0o700:
+                if not self.created:
+                    self.old_mode = stat.S_IMODE(st.st_mode)
+                os.fchmod(self.fd, 0o700)
+            data = self.data
+            if self._holds(data):
+                return
+            self.tmp = f".{self.file}.{secrets.token_hex(8)}"
+            out = os.open(self.tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+                          0o600, dir_fd=self.fd)
+            try:
+                os.fchmod(out, 0o600)  # whatever the umask
+                done = 0
+                while done < len(data):
+                    done += os.write(out, data[done:])
+                os.fsync(out)
+            finally:
+                os.close(out)
+        except BaseException as e:
+            self.abort()
+            if isinstance(e, OSError):  # the type only
+                raise ConfigEditError(f"the key file could not be written ({type(e).__name__})") from None
+            raise
+
+    def _holds(self, data: bytes) -> bool:
+        """Whether the key file is there, a regular file of ours, 0600, with
+        exactly this key. A symlink or another kind of file is refused."""
+        try:
+            st = os.stat(self.file, dir_fd=self.fd, follow_symlinks=False)
+        except FileNotFoundError:
+            return False
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid():
+            raise ConfigEditError("the key file is a symlink, not a regular file, or not yours")
+        self.replaced = True
+        if stat.S_IMODE(st.st_mode) != 0o600 or st.st_size != len(data):
+            return False
+        try:
+            f = os.open(self.file, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=self.fd)
+        except OSError:
+            return False
+        try:
+            same = hmac.compare_digest(os.read(f, len(data) + 1), data)
+        finally:
+            os.close(f)
+        if same:
+            self.replaced = False
+        return same
+
+    def commit(self) -> None:
+        if self.tmp is not None:
+            self._rename()
+        self._close()
+
+    def _rename(self) -> None:
+        os.replace(self.tmp, self.file, src_dir_fd=self.fd, dst_dir_fd=self.fd)
+        self.tmp = None
+        try:
+            os.fsync(self.fd)
+        except OSError:
+            pass
+
+    def _link(self) -> None:
+        """Without a rename; only where no key file is in the way."""
+        os.link(self.tmp, self.file, src_dir_fd=self.fd, dst_dir_fd=self.fd, follow_symlinks=False)
+
+    def _placed(self) -> bool:
+        return self.tmp is None or self._holds(self.data)
+
+    def in_place(self) -> bool:
+        try:
+            return self._placed()
+        except Exception:
+            return False
+
+    def finish(self) -> tuple[bool, BaseException | None]:
+        """Put the key file in place after all, whatever stopped `commit` or
+        kept it from starting. Returns whether it is there, and an interrupt
+        that came meanwhile, for the caller to raise. If it can't be done the
+        directory is left as `abort` leaves it: no temporary file either way."""
+        placed, interrupt = False, None
+        for put in (self._rename, self._link, lambda: None):
+            try:
+                placed = self._placed()
+                if placed:
+                    break
+                put()
+            except BaseException as e:
+                if not isinstance(e, Exception):
+                    interrupt = e
+        if placed:
+            self.created, self.old_mode = False, None  # nothing of the directory to undo
+        self.abort()
+        return placed, interrupt
+
+    def abort(self) -> None:
+        """Best effort: no temporary file, the directory's mode as found, and
+        no directory if this made it."""
+        if self.fd >= 0:
+            for undo in ((lambda: os.unlink(self.tmp, dir_fd=self.fd)) if self.tmp else None,
+                         (lambda: os.fchmod(self.fd, self.old_mode)) if self.old_mode is not None else None):
+                try:
+                    if undo:
+                        undo()
+                except OSError:
+                    pass
+            self.tmp = None
+            self._close()
+        if self.created:
+            try:
+                os.rmdir(self.directory)
+            except OSError:
+                pass
+            self.created = False
+
+    def _close(self) -> None:
+        if self.fd >= 0:
+            fd, self.fd = self.fd, -1  # first: never closed twice
+            os.close(fd)
+
+
+@dataclass
+class Enabled:
+    created: bool                # a new entry, with a new key
+    migrated: bool               # the legacy mcp.secret was written out as `default`
+    config_changed: bool
+    answerer_of: str | None      # the class it was made the answerer of
+    key_file: Path
+    key_written: bool
+    key_replaced: bool           # a key file was there, with other content or another mode
+    dir_mode_was: int | None     # the key directory's mode, if it was changed to 0700
+
+
+def enable_in(raw: dict, plan: Plan, answerer: bool) -> tuple[str, bool]:
+    """Apply the plan to the document. Returns the entry's key (never to be
+    shown) and whether the legacy mcp.secret was written out. An existing
+    entry keeps its key; only a new entry gets one."""
+    legacy = not (raw.get("mcp") or {}).get("agents") if isinstance(raw.get("mcp"), dict) else True
+    agents = explicit_agents(raw)
+    migrated = legacy and bool(agents)
+    entry = next((e for e in agents if isinstance(e, dict) and e.get("name") == plan.name), None)
+    if (entry is not None) != plan.exists:
+        raise ConfigEditError("mcp.agents changed while the command ran")
+    if entry is None:
+        key = secrets.token_urlsafe(KEY_BYTES)
+        agents.append({"name": plan.name, "key": key, "enabled": True,
+                       "hears": list(plan.set_hears), "answers": list(plan.set_answers)})
+    else:
+        key = entry.get("key")
+        if not isinstance(key, str) or not key:
+            raise ConfigEditError("the entry has no usable key")
+        if entry.get("enabled", True) is not True:
+            entry["enabled"] = True
+        if plan.set_hears is not None:
+            entry["hears"] = list(plan.set_hears)
+        if plan.set_answers is not None:
+            entry["answers"] = list(plan.set_answers)
+    if answerer and plan.wants:
+        answering = raw.get("answering")
+        if not isinstance(answering, dict):
+            answering = raw["answering"] = {}
+        answering[plan.wants] = plan.name
+    return key, migrated
+
+
+class _HeldInterrupt:
+    """Ctrl-C is noted in here, not raised, and raised on the way out, whatever
+    else happened. Only for a short section of local file work. Off the main
+    thread, where Python delivers no signal, and where SIGINT is ignored, this
+    does nothing."""
+
+    def __enter__(self) -> "_HeldInterrupt":
+        self.arrived, self.previous = False, None
+        if threading.current_thread() is threading.main_thread():
+            previous = signal.getsignal(signal.SIGINT)
+            if previous not in (None, signal.SIG_IGN):
+                signal.signal(signal.SIGINT, self._note)
+                self.previous = previous
+        return self
+
+    def _note(self, signum, frame) -> None:
+        self.arrived = True
+
+    def __exit__(self, *exc) -> None:
+        if self.previous is not None:
+            signal.signal(signal.SIGINT, self.previous)
+        if self.arrived:
+            raise KeyboardInterrupt from None
+
+
+def _config_now(path: Path, old: bytes, new: dict) -> str:
+    """What config.yaml is after `enable` was stopped: "old" (the bytes it
+    had), "new" (the changed document) or "unknown" (it can't be read, or
+    someone else changed it too)."""
+    try:
+        if path.read_bytes() == old:
+            return "old"
+        return "new" if load_document(path) == new else "unknown"
+    except Exception:
+        return "unknown"
+
+
+def enable(path: Path, plan: Plan, answerer: bool) -> Enabled:
+    """`hollerback enable <name>` on the config at `path`, all or nothing.
+
+    The key is first written under a temporary name in the key directory
+    (which shows the directory can be written), then config.yaml is replaced
+    (`write_document`, only if the document changes), then the key file is
+    renamed into place. If something fails, the config decides
+    (`_config_now`): still the old file, the temporary file is removed and the
+    directory left as found; the new document, the key file is put in place
+    after all (`_StagedKey.finish`), never the config back (that would lose
+    its comments); neither, the temporary file is removed and the message
+    says that config.yaml may have been rewritten.
+
+    Ctrl-C is held off until all that is done and then raised, with a note
+    (`add_note`) that says for the terminal what state things are in."""
+    note = ["Interrupted. Nothing was changed."]
+    try:
+        with _HeldInterrupt():
+            return _enable(path, plan, answerer, note)
+    except KeyboardInterrupt as e:
+        e.add_note(note[-1])
+        raise
+
+
+def _enable(path: Path, plan: Plan, answerer: bool, note: list[str]) -> Enabled:
+    """`enable`, appending to `note` what an interrupt should say once more
+    than "nothing was changed" is true."""
+    shown = show(plan.name)
+    enabled_note = (f"Interrupted, but {shown} is enabled: config.yaml has its entry and the key file is in "
+                    "place. Run the command again to see its rights and the next step.")
+    old = path.read_bytes()
+    raw = load_document(path)
+    before = copy.deepcopy(raw)
+    key, migrated = enable_in(raw, plan, answerer)
+    changed = raw != before
+    staged = _StagedKey(key_dir(path), plan.name, key)
+    try:
+        result = Enabled(created=not plan.exists, migrated=migrated and changed, config_changed=changed,
+                         answerer_of=plan.wants if answerer else None, key_file=key_file(path, plan.name),
+                         key_written=staged.tmp is not None, key_replaced=staged.replaced,
+                         dir_mode_was=staged.old_mode)
+        if changed:
+            write_document(path, raw)
+        staged.commit()
+    except BaseException as e:
+        # Asked of the file, not of a flag: the exception can come from inside
+        # write_document, on either side of its rename. A config that needed
+        # no change is the new one already.
+        now = _config_now(path, old, raw) if changed else "new"
+        if now == "old":
+            staged.abort()
+            raise
+        if now == "unknown":
+            there = staged.in_place()
+            staged.abort()
+            text = (f"config.yaml may have been rewritten with {shown} enabled (it can't be read back as it "
+                    f"was written), and its key file is {'' if there else 'not '}in place. Look at "
+                    "config.yaml, then run the same command again to complete it.")
+            note.append(f"Interrupted: {text}")
+            if not isinstance(e, Exception):
+                raise
+            raise KeyFileNotPlaced(f"Stopped ({type(e).__name__}): {text}") from None
+        placed, interrupt = staged.finish()
+        note.append(enabled_note if placed else
+                    f"Interrupted: config.yaml has {shown} enabled, but its key file is not in place. "
+                    "Run the command again to write it.")
+        if not isinstance(e, Exception):
+            raise
+        if interrupt is not None:
+            raise interrupt
+        if not placed:
+            if not changed:
+                raise ConfigEditError(
+                    f"the key file could not be put in place ({type(e).__name__})") from None
+            raise KeyFileNotPlaced(
+                f"config.yaml was rewritten and has {shown} enabled, but its key file could not be put in "
+                f"place ({type(e).__name__}). Run the command again to write it.") from None
+    note.append(enabled_note)
+    return result
+
+
+def enabled_lines(cfg: Config, config_path: Path, plan: Plan, result: Enabled) -> list[str]:
+    """What `hollerback enable` says: what it did, the rights the key has
+    now, the key file, and the client's next step. Never the key."""
+    shown = show(plan.name)
+    lines = []
+    if result.migrated:
+        lines.append(f"The legacy mcp.secret is now the mcp.agents entry {LEGACY_AGENT_NAME}, "
+                     "with the same key.")
+    if result.created:
+        lines.append(f"Enabled {shown}: a new mcp.agents entry with a new key.")
+    elif not plan.was_enabled:
+        lines.append(f"Enabled {shown} again: its key is the one it had.")
+    else:
+        lines.append(f"{shown} was already enabled; its key is the one it had.")
+    answering = dict(cfg.answering)
+    if result.answerer_of:
+        answering[result.answerer_of] = plan.name
+    mine = ", ".join(map(show, answerer_of(answering, plan.name))) or "nothing"
+    lines.append(f"Rights: hears {_scope(plan.hears)}; answers {_scope(plan.answers)}; answerer of {mine}.")
+    if plan.kept:
+        known = KNOWN_INTEGRATIONS[plan.name]
+        lines.append(f"These are the rights its entry has, not the usual ones for {shown} (hears "
+                     f"{_scope(known.hears)}, answers {_scope(known.answers)}): an existing entry is "
+                     "only changed by --hears and --answers.")
+    deaf = [c for c in answerer_of(answering, plan.name) if not scope_covers(plan.hears, c, cfg.access.owner)]
+    if deaf:
+        lines.append(f"Warning: {shown} is the answerer of {', '.join(map(show, deaf))} but does not hear "
+                     "all of that: it is not shown messages that only it may answer. Give it the missing "
+                     "classes with --hears.")
+    if result.answerer_of:
+        cls = show(result.answerer_of)
+        if plan.current is None:
+            was = "nobody was assigned"
+        elif plan.current == RESERVED_AGENT_NAME:
+            was = f"it was the agent backend ({show(cfg.agent.backend)})"
+        else:
+            was = f"it was {show(plan.current)}"
+        lines.append(f"{cls}: {shown} is the answerer now ({was}). Other keys' sends there are refused "
+                     "and the agent backend stays out.")
+    elif plan.holds:
+        lines.append(f"{show(plan.holds)}: {shown} already was the answerer.")
+    if result.dir_mode_was is not None:
+        lines.append(f"{result.key_file.parent} had mode {result.dir_mode_was:04o}; it is 0700 now.")
+    wrote = ("replaced with the key from config.yaml" if result.key_replaced
+             else "written" if result.key_written else "already there")
+    lines.append(f"Key file: {result.key_file} (mode 0600, {wrote}). The key is not shown; "
+                 "it is a secret, like config.yaml.")
+    if result.config_changed:
+        lines.append(f"Rewrote {config_path}: every other value is kept, comments are not. "
+                     "A running gateway follows without a restart.")
+    else:
+        lines.append(f"{config_path} needed no change.")
+    return lines + [""] + next_step(cfg, config_path, plan.name, result.key_file)
+
+
+def _base_url(cfg: Config) -> str:
+    host = "127.0.0.1" if cfg.mcp.host in ("0.0.0.0", "::") else cfg.mcp.host
+    return f"http://{host}:{cfg.mcp.port}"
+
+
+def next_step(cfg: Config, config_path: Path, name: str, key_path: Path) -> list[str]:
+    """The client's side, which hollerback can't do: where the key goes."""
+    import json
+    import shlex
+    import shutil
+    if name == "pi":
+        return [
+            "Next, in Pi: the extension (integrations/pi) takes three settings, as environment "
+            "variables or as lines of ~/.config/hollerback/pi.env (a file of yours, mode 0600):",
+            f"    HOLLERBACK_PI_URL={_base_url(cfg)}",
+            f"    HOLLERBACK_PI_OWNER_ACI={show(cfg.access.owner)}",
+            f"    HOLLERBACK_PI_KEY_FILE={key_path}",
+            "The key file's path goes there, not the key. Then start Pi, or /reload a running session.",
+        ]
+    if name == "claude-channel":
+        args = ["channel", "--agent", name]
+        if Path(os.path.abspath(config_path)) != Path(os.path.abspath(DEFAULT_CONFIG_PATH)):
+            args = ["--config", os.path.abspath(config_path), *args]
+        entry = {"mcpServers": {"hollerback-channel": {
+            "command": shutil.which("hollerback") or "hollerback", "args": args}}}
+        return [
+            "Next, in Claude Code: `hollerback channel` reads the key from config.yaml itself, by the "
+            "entry's name. In .mcp.json in your project directory:",
+            *("    " + ln for ln in json.dumps(entry, indent=2).splitlines()),
+            "Then start Claude Code there as docs/mcp-clients.md describes (Claude Code channel).",
+        ]
+    return [
+        f"Next, in the client: send the key as a Bearer token to {_base_url(cfg)}/mcp, reading it "
+        "from the key file, for example:",
+        f'    --header "Authorization: Bearer $(cat {shlex.quote(str(key_path))})"',
+    ]

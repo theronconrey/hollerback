@@ -293,8 +293,8 @@ compared with what /send does).
 
 G9.9 (decisions/integrations.md, 6): `hollerback integrations` and
 `hollerback disable <name>` (`integrations_cmd`, `disable_cmd` in `cli.py`;
-logic in `src/hollerback/integrations.py`; `hollerback enable` is G9.10 and
-not built). Both load with `_load_keys_or_exit`: a config error prints its
+logic in `src/hollerback/integrations.py`; `hollerback enable` is G9.10,
+below). Both load with `_load_keys_or_exit`: a config error prints its
 type only. `integrations.listing(cfg)` gives plain lines (click.echo, no
 rich): a row per entry (name, enabled/disabled, hears, answers, `all` for
 unset and `nothing` for `[]`, the answering classes naming it:
@@ -331,6 +331,77 @@ text. Nothing prints a key; names and classes go through `show`
 (unprintables as `?`). Tests: `tests/test_integrations_cli.py` (CliRunner
 on a full config with unmodelled settings; a live `AgentRegistry` follows
 the rewrite).
+
+G9.10 (decisions/integrations.md, 6): `hollerback enable <name>`
+(`enable_cmd` in `cli.py`, logic in `integrations.py`). Decided before
+anything is asked or written, on the loaded config: `check_name`
+(`NAME_SHAPE` `[a-z0-9][a-z0-9-]{0,31}` fullmatch, not `backend`; for every
+name, existing entries too: it is the key file's name), `parse_scope`
+(`--hears`/`--answers`: comma lists, repeatable, `nothing` alone is `[]`,
+classes checked with config's `_is_class`), `_load_keys_or_exit`,
+`plan_enable` -> `Plan`, `check_key_place`. Refusals are `Refused` (whole
+sentences; of the file and the options at most the name and valid
+conversation classes) and exit 1 with "Nothing was changed". `KNOWN_INTEGRATIONS` is the table: `pi` (hears/answers owner,
+`answerer="owner"`, `needs_answerer`) and `claude-channel` (all/all). A new
+unknown name needs both options; a new known name gets the table (options
+override); an existing entry keeps its rights, a known name too
+(implementer's decision; `Plan.kept` makes the output say so), and an option
+replaces that one field. Refused: a known integration whose answerer class
+is `owner` without access.owner (whatever the flags), rights that would not
+cover a class it is or would be the answerer of (`scope_covers`),
+`--answerer` for a name that wants none. The question: only when
+`Plan.wants` (the table's class, not already its own); `answered_now` names
+the current answerer (the class's entry, else `next_answerer`, else nobody);
+`--answerer`/`--no-answerer` (one tri-state flag) answer it; neither and
+`cli._can_ask()` (stdin a tty) false: exit 1, nothing changed, flags named;
+else `click.confirm` default no. A no where `needs_answerer` changes nothing
+(exit 0; the message says whether it stays enabled, disabled or without an
+entry), also when it is the answerer already (`Plan.holds`; with no flag
+that case asks nothing and goes on). An answerer whose `hears` doesn't cover
+a class it answers (`scope_covers`) is not refused: `enabled_lines` prints one
+`Warning:` line. `integrations.enable(path, plan,
+answerer)`: `load_document`, deepcopy, `enable_in` (after `explicit_agents`,
+so the legacy `mcp.secret` becomes `default`; a new entry is `{name, key,
+enabled: true, hears, answers}` with `secrets.token_urlsafe(32)`, as setup
+makes keys; an existing entry keeps its key and gets `enabled: true` only if
+it was off; `answering[class] = name` on a yes), then `_StagedKey` (mkdir
+0700 or open the directory O_DIRECTORY|O_NOFOLLOW, ours, fchmod 0700 if it
+isn't, remembered for undo; the key under a temporary name O_EXCL|O_NOFOLLOW
+0600 through the directory fd, fsync; skipped when the file already holds
+the key with 0600, compared with `compare_digest`), then `write_document`
+only if the document differs from the copy, then `commit` (rename within the
+fd). SIGINT is held off for all of `enable` (`_HeldInterrupt`: a handler that
+only notes it, main thread only, not where SIGINT is ignored; the previous
+handler is put back) and raised as KeyboardInterrupt when the files are
+settled, with a note (`add_note`) of the state, which `enable_cmd` prints
+before click's "Aborted!" (no note: it claims nothing). A failed stage leaves
+config.yaml alone. For any BaseException after that the config decides, asked
+of the file and not of a flag (`_config_now`; `write_document` can raise on
+either side of its rename). "old" (the original bytes): `abort` (temp file
+gone, mode back, a directory it made removed) and the exception goes on.
+"new" (the changed document; also when the config needed no change):
+`finish`, never a config written back (it would lose comments): rename
+again, else `os.link` where no key file is in the way; then an Exception is
+dropped (the result is complete). "unknown" (unreadable, or edited by hand
+too): `abort`, and `KeyFileNotPlaced` says config.yaml may have been
+rewritten and whether the key file is in place. If `finish` can't, no temp
+file is left, the directory is as found and `KeyFileNotPlaced` says
+config.yaml has the entry and a second run writes the file
+(`ConfigEditError`, "Nothing was changed", if the config needed no change).
+Never abort the staged key where the config is known to be the new one, and
+say "Nothing was changed" only where it is the old one. The key directory is `key_dir(config_path)`: `agent-keys` beside
+the config in use (where setup writes `default.key`; setup still makes the
+directory with the umask). config.yaml is the truth: a key file with other
+content or mode is replaced from the entry's key. `enabled_lines` prints
+what happened, `Rights: hears ..; answers ..; answerer of ..`, the key
+file's path and `next_step` (pi: the three `HOLLERBACK_PI_*` settings with
+access.owner and the key file's path; claude-channel: the `.mcp.json` entry
+with `channel --agent claude-channel`, which reads config.yaml, not the key
+file; otherwise the Bearer header with `$(cat <file>)`). Never print a key
+or an OSError's text there (types only). `disable` and `integrations` are
+unchanged. Tests: `*integrations_cli_enable*`, `*integrations_cli_refuses*`
+in `tests/test_integrations_cli.py` (tmp paths only; `Untouched` compares
+the config and the whole directory after a refusal).
 
 ## MCP usage (HTTP/SSE transport)
 
