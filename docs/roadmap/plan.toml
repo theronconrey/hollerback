@@ -79,7 +79,7 @@ status = "parked"
 [[milestone]]
 id = "M9"
 title = "Integrations: who hears, who answers"
-status = "active"
+status = "done"
 
 # ============================================================== M0
 
