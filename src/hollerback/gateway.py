@@ -27,6 +27,8 @@ from .pairing import (
 )
 from .backends import ALLOW_UNCACHED
 from .profiles import TrustProfiles
+from .agents import answerers
+from .config import RESERVED_AGENT_NAME
 from .agent_router import PROGRESS_AFTER, PROGRESS_EVERY, PROGRESS_MAX, AgentRouter
 from .backends import AgentBackend
 from .channel_typing import GROUP_PREFIX, ChannelTyping
@@ -500,7 +502,7 @@ class Gateway:
                 # the owner asking the gateway itself: not buffered, not a
                 # turn, not a verdict; built from memory only (under the lock)
                 log.info("Owner asked for status")
-                status_reply = self._status_report()
+                status_reply = self._status_report(await self._answering_lines())
             elif trusted and (explain := self._explain_request(aci, text)) is not None:
                 # G8.17: the owner asking what a conversation's trust profile
                 # can do: answered by the gateway like status
@@ -529,7 +531,7 @@ class Gateway:
                 await self._buffer.append(aci, number, text, msg.timestamp)
                 if self._router is not None and aci.startswith(GROUP_PREFIX):
                     log.warning("Not handing a DM to the agent: sender id looks like a group")
-                elif self._router is not None:
+                elif self._router is not None and await self._backend_answers(aci, logging.INFO):
                     # under the intake lock: turns queue in arrival order
                     self._agent_numbers[aci] = number
                     is_owner = bool(self._owner and aci.lower() == self._owner)
@@ -687,11 +689,12 @@ class Gateway:
                      msg.group_name or "(unnamed)", text[:80])
             await self._buffer.append(aci, number, text, msg.timestamp,
                                       group_id=msg.group_id, group_name=msg.group_name, role=role)
-            if self._router is not None:
+            self._group_names[msg.group_id] = msg.group_name  # for prompts and `status`
+            if self._router is not None and await self._backend_answers(GROUP_PREFIX + msg.group_id,
+                                                                        logging.INFO):
                 # each group is its own agent conversation; under the intake
                 # lock, so turns queue in arrival order
                 self._agent_numbers[aci] = number
-                self._group_names[msg.group_id] = msg.group_name
                 self._router.submit(GROUP_PREFIX + msg.group_id,
                                     group_prompt(self._who(aci, role), text), sender=aci)
         return True
@@ -837,9 +840,43 @@ class Gateway:
         return True
 
     async def _agent_sender_trusted(self, conversation: str, sender: str) -> bool:
-        # asked before each agent turn and each reply: the sender (and, in a
-        # group, the group or the guest's standing) may have changed while
-        # messages were queued or the agent was working
+        """The router's one re-check, asked before each agent turn, reply,
+        progress note and typing refresh: the sender is still trusted, and
+        (G9.7) the conversation is still the backend's to answer."""
+        return (await self._sender_trusted(conversation, sender)
+                and await self._backend_answers(conversation))
+
+    async def _backend_answers(self, conversation: str, level: int = logging.DEBUG) -> bool:
+        """G9.7 (decisions/integrations.md, 2): whether the agent backend may
+        act in this conversation: nobody was assigned to answer it, or
+        `backend` and no one else. `answering` is the registry's, as
+        config.yaml has it now (the last valid one while the file can't be
+        loaded); the answerer's key being switched off changes nothing: the
+        backend stays out. No registry: nothing is assigned. Fails closed."""
+        if self._agent_registry is None:
+            return True
+        try:
+            # stats, and may re-read, config.yaml: off the event loop
+            answering = await asyncio.to_thread(self._agent_registry.answering)
+            if not answering:
+                return True
+            if conversation.startswith(GROUP_PREFIX):
+                names = answerers(answering, self._owner, group_id=conversation[len(GROUP_PREFIX):])
+            else:
+                names = answerers(answering, self._owner, account=conversation)
+        except Exception as e:  # the type only: nothing of the file
+            log.error("Cannot tell who answers %s, the agent backend stays out: %s",
+                      self._label(conversation), type(e).__name__)
+            return False
+        if names <= {RESERVED_AGENT_NAME}:
+            return True
+        log.log(level, "Agent backend stays out of %s: answered by %s", self._label(conversation),
+                " and ".join(sorted(names - {RESERVED_AGENT_NAME})))
+        return False
+
+    async def _sender_trusted(self, conversation: str, sender: str) -> bool:
+        # the sender (and, in a group, the group or the guest's standing) may
+        # have changed while messages were queued or the agent was working
         if conversation.startswith(GROUP_PREFIX):
             role = await self._group_role(conversation[len(GROUP_PREFIX):], sender,
                                           self._agent_numbers.get(sender))
@@ -981,11 +1018,53 @@ class Gateway:
             return ""
         return words[1] if self._profiles.is_key(words[1]) else None
 
-    def _status_report(self) -> str:
+    async def _answering_lines(self) -> list[str]:
+        """G9.7: one line of `status` per `answering` entry: the class, who
+        answers it, and for a key whether it is enabled. None when nothing is
+        assigned (or there is no registry). Names and classes only: never a
+        key. The registry stats (and may re-read) config.yaml, so off the
+        event loop."""
+        if self._agent_registry is None:
+            return []
+        try:
+            answering, enabled = await asyncio.to_thread(self._agent_registry.answering_view)
+        except Exception as e:
+            log.error("Cannot read who answers what for status: %s", type(e).__name__)
+            return ["Answering: unknown (config.yaml could not be read)."]
+        from .channel import _one_line
+        lines = []
+        for cls in sorted(answering):
+            name = answering[cls]
+            if name == RESERVED_AGENT_NAME:
+                who = "the agent backend"
+            elif enabled is None:
+                who = (f"{_one_line(name, 40)} (config.yaml can't be loaded now, so no key is accepted "
+                       f"and nobody answers there)")
+            elif enabled.get(name) is True:
+                who = f"{_one_line(name, 40)} (key enabled)"
+            else:
+                who = f"{_one_line(name, 40)} (key disabled, so nobody answers there)"
+            lines.append(f"Answering {self._class_label(cls)}: {who}.")
+        return lines
+
+    def _class_label(self, cls: str) -> str:
+        """An `answering` class for status: as config.yaml names it, but one
+        group by its name as status shows groups (`_label`), or, with no name
+        seen since start, by the first 8 characters of its id."""
+        if not cls.startswith(GROUP_PREFIX):
+            return cls
+        gid = cls[len(GROUP_PREFIX):]
+        if self._group_names.get(gid):
+            return self._label(cls)
+        from .channel import _one_line
+        return f"group {_one_line(gid[:8], 8)}"
+
+    def _status_report(self, answering: list[str] | None = None) -> str:
         """The gateway's own state, for the owner's DM. Plain text, from
-        memory only. Never message text, tool titles or input, or phone
-        numbers: conversations are named by kind, ACI prefix or flattened
-        group name."""
+        memory only (but `answering`, the lines _answering_lines read for
+        it). Never message text, tool titles or input, or phone numbers:
+        conversations are named by kind, ACI prefix or flattened group
+        name."""
         import importlib.metadata
         try:
             version = importlib.metadata.version("hollerback")
@@ -1046,6 +1125,7 @@ class Gateway:
         else:
             shown = "none"
         lines.append(f"Open permission requests: {shown}.")
+        lines.extend(answering or ())
         return "\n".join(lines)
 
     def _mcp_state(self) -> str:

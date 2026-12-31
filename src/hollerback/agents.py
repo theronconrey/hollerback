@@ -44,6 +44,8 @@ class AgentRegistry:
         # loading the config and starting the gateway is not missed
         self._stamp = None
         self._loaded = config_path is None
+        # whether the entries are a valid file's (start's, until the first read)
+        self._valid = True
         # verify runs in worker threads (to_thread) from several requests; one
         # must not see the old keys while another thread is re-reading the file
         # (re-entrant: caller holds it around entry)
@@ -66,7 +68,7 @@ class AgentRegistry:
         # only reached when the file changed, so each problem is logged once
         self._stamp, self._loaded = stamp, True
         # emptied first: nothing below can leave the old keys in force
-        old, self._entries = self._entries, ()
+        old, self._entries, self._valid = self._entries, (), False
         try:
             # the whole file, as at start (decisions/integrations.md, 3); its
             # load-time warnings are logged again
@@ -91,7 +93,7 @@ class AgentRegistry:
             # classes and names only (a name is an mcp.agents name or backend)
             log.info("Answering changed: %s", ", ".join(
                 f"{c}: {answering[c]}" for c in sorted(answering)) or "no conversation has an answerer")
-        self._entries, self._answering = entries, MappingProxyType(answering)
+        self._entries, self._answering, self._valid = entries, MappingProxyType(answering), True
 
     def _read(self) -> tuple[tuple[AgentEntry, ...], Mapping[str, str]]:
         """The entries and answering of one reading of the file."""
@@ -103,6 +105,15 @@ class AgentRegistry:
         """Conversation class -> answerer, as config.yaml has it now, or as
         the last valid file had it while this one can't be loaded (G9.6)."""
         return self._read()[1]
+
+    def answering_view(self) -> tuple[Mapping[str, str], Mapping[str, bool] | None]:
+        """answering(), and of the same reading every entry's name -> enabled
+        (G9.7, for the owner's `status`): names and switches, never a key.
+        None in place of the names while the file can't be loaded: no key
+        verifies then, whatever its entry said."""
+        with self._lock:
+            entries, answering = self._read()
+            return answering, ({a.name: a.enabled for a in entries} if self._valid else None)
 
     def caller(self, token: str) -> tuple[AgentEntry | None, Mapping[str, str]]:
         """entry(token), and the answering of that same reading of the file,

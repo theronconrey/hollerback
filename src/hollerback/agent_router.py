@@ -92,7 +92,10 @@ class AgentRouter:
                  turn_done: "Callable[[str], None] | None" = None):
         """`is_allowed(conversation, sender)` is asked before every turn and
         before every reply, so a sender (or group) revoked meanwhile neither
-        reaches the agent nor hears back. `typing(conversation, on)`, if
+        reaches the agent nor hears back. It is the one question "may this
+        turn still say anything here": the gateway's also asks whether the
+        backend still answers the conversation (G9.7, `answering`), so "no
+        longer trusted" below includes "no longer the backend's to answer". `typing(conversation, on)`, if
         given, shows the typing indicator while a turn runs (from after its
         trust check, refreshed every TYPING_INTERVAL) and clears it once
         however the turn ends; its failures never affect the turn.
@@ -205,7 +208,8 @@ class AgentRouter:
         if self._closed:
             return
         if not allowed:
-            log.info("Skipping queued message for %s: no longer trusted", conversation)
+            log.info("Skipping queued message for %s: no longer trusted, or not the backend's to answer",
+                     conversation)
             return
         if c.superseded.is_set():
             return  # a newer message replaced this one before it started
@@ -242,7 +246,8 @@ class AgentRouter:
                 except Exception as e:
                     log.warning("Could not send agent reply to %s: %s", conversation, e)
             elif reply:
-                log.info("Not sending agent reply to %s: no longer trusted", conversation)
+                log.info("Not sending agent reply to %s: no longer trusted, or not the backend's to answer",
+                         conversation)
         finally:
             self._stop_notes(notes)
             if self._turn_done is not None:
