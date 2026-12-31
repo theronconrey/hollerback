@@ -2773,11 +2773,39 @@ paths = ["integrations/pi"]
   run = "! grep -q 'disarmed until /hollerback auto' integrations/pi/run-pi.sh"
 
 [[goal]]
+id = "G9.14"
+milestone = "M9"
+title = "Private replies reach the owner"
+outcome = "A turn whose permission request the owner answered with `yes <code> private` has its reply delivered to the owner's DM behind the private prefix, and nothing goes to the group. Until now Gateway._send_agent_reply called _send_to_owner with one argument where it takes two, so the reply raised and was sent nowhere, and the test hid it behind a one-argument stub (found in the G9.7 review). The reply is hollerback's own message to the owner, sent at the owner's request: it is delivered whoever answers the owner's DM under `answering`, like permission prompts. If it cannot be delivered (no owner, or the send fails) nothing is sent to the group either, the mark is cleared and the failure is logged without the text. The tests drive the real _send_to_owner against a recording Signal client, not a stub of it. No other behaviour changes."
+depends = ["G9.13"]
+paths = ["src/hollerback", "tests", "CHANGELOG.md", "CLAUDE.md", "docs/agent-backends.md"]
+
+  [[goal.check]]
+  id = "delivered"
+  desc = "test *private_reply_delivered*: after yes <code> private the reply reaches the owner's DM through the real _send_to_owner with the private prefix and the group gets nothing; the next turn's reply goes to the group again; with answering owner: pi it is still delivered to the owner"
+  run = "uv run pytest -q -k private_reply_delivered"
+
+  [[goal.check]]
+  id = "failure"
+  desc = "test *private_reply_failure*: when the send to the owner fails or there is no owner, nothing goes to the group, the mark is cleared and the log line has no reply text"
+  run = "uv run pytest -q -k private_reply_failure"
+
+  [[goal.check]]
+  id = "docs"
+  desc = "the agent backends guide says a private reply comes to the owner's DM whoever answers it; CHANGELOG has the row; CLAUDE.md records G9.14"
+  run = "grep -q 'whoever answers' docs/agent-backends.md && grep -q 'private' CHANGELOG.md && grep -q 'G9.14' CLAUDE.md"
+
+  [[goal.check]]
+  id = "tests"
+  desc = "the suite passes as ci.yml runs it (the real-sandbox tests need a developer machine; G9.GATE runs them)"
+  run = 'uv run pytest -q -k "not (test_sandbox_real or real_bwrap or sandbox_net_real or test_sandbox_filter_proof or test_sandbox_net_tamper or test_sandbox_vsock or userns)"'
+
+[[goal]]
 id = "G9.GATE"
 milestone = "M9"
 title = "M9 exit gate"
 outcome = "All M9 goals closed, the regression sweep and the unfiltered suite pass on the owner's machine, the docs and CHANGELOG describe what the code does, the live checks pass on the owner's gateway, and the plan is rolled."
-depends = ["G9.1", "G9.2", "G9.3", "G9.4", "G9.5", "G9.6", "G9.7", "G9.8", "G9.9", "G9.10", "G9.11", "G9.12", "G9.13"]
+depends = ["G9.1", "G9.2", "G9.3", "G9.4", "G9.5", "G9.6", "G9.7", "G9.8", "G9.9", "G9.10", "G9.11", "G9.12", "G9.13", "G9.14"]
 paths = ["src/hollerback", "tests", "integrations/pi", "README.md", "CHANGELOG.md", "CLAUDE.md"]
 
   [[goal.check]]
@@ -2817,9 +2845,6 @@ paths = ["src/hollerback", "tests", "integrations/pi", "README.md", "CHANGELOG.m
 
 # ============================================================== backlog
 # Not scheduled. Promote into a milestone when rolling the plan.
-
-[[backlog]]
-title = "Private replies are never delivered (G8.17, found in the G9.7 review): Gateway._send_agent_reply calls _send_to_owner with one argument where it takes two, so a `yes <code> private` reply raises and is sent nowhere; the test hides it with a one-argument stub. When fixed, decide whether that reply reaches the owner's DM when another agent answers it"
 
 [[backlog]]
 title = "A machine-readable code on /send refusals (out of answers, not the answerer): the Pi extension tells them from other errors by their wording (G9.12)"
