@@ -1,6 +1,11 @@
 # Hollerback channel for Pi
 
-An optional Pi 1.11.0 extension that gives one running terminal session hands-free replies to the configured Signal owner's DMs. It answers only when Hollerback has made its key the answerer of your DM: run `hollerback enable pi` on the gateway's machine first. Loaded into a local TUI session with a real model, it then arms itself hands-free on startup (set `HOLLERBACK_PI_DISARM=1` to start disarmed and arm manually with `/hollerback auto`). The release candidate is not published until a fresh hands-free owner pilot passes.
+An optional Pi 1.11.0 extension that gives one running terminal session hands-free replies to the configured Signal owner's DMs. It answers only when Hollerback has made its key the answerer of your DM: run `hollerback enable pi` on the gateway's machine first. Loaded into a local TUI session with a real model, it then arms itself hands-free on startup (set `HOLLERBACK_PI_DISARM=1` to start disarmed and arm manually with `/hollerback auto`).
+
+It has two modes, and the model is told which one its turn runs in:
+
+- **Hands-free** (`/hollerback auto`, and on session start): the reply is sent after the turn, without asking you.
+- **Draft** (`/hollerback on`): the model only drafts. Nothing is sent until you run `/hollerback send <draft-id>` and confirm.
 
 ## Who answers
 
@@ -23,7 +28,8 @@ Prerequisites: Linux/POSIX, Node 22.18+, Pi 1.11.0, a running Hollerback gateway
 export HOLLERBACK_PI_URL=http://127.0.0.1:7322
 export HOLLERBACK_PI_OWNER_ACI='<your Signal account ID as configured in Hollerback>'
 export HOLLERBACK_PI_KEY_FILE='/absolute/path/to/private/key-file'
-bash ./run-pi.sh```
+bash ./run-pi.sh
+```
 
 ## Install
 
@@ -44,9 +50,8 @@ Or install once for every Pi session: put the three variables in
 are unset; real environment variables always win. With the extension
 auto-discovered (e.g. `~/.pi/agent/extensions/hollerback-pi`), any Pi session
 then arms on load, under the same condition — no per-launch exports needed.
-```
 
-The session arms itself on load when Hollerback has made its key the answerer; `/hollerback auto` asks again and re-arms after `/hollerback off` or any other disarm. Check `/hollerback status` or the `Signal:` footer. Send a new DM from the owner's Signal account. It should appear in Pi, start a turn when idle, and produce a reply without a terminal confirmation. `/hollerback off` disarms immediately and drops unsent work; quitting/reloading, replacing the session, or changing the model also disarms. To use a different configured Pi model, set `HOLLERBACK_PI_PROVIDER` and `HOLLERBACK_PI_MODEL` before launch, then explicitly arm in the new session. The launcher disables MCP, unrelated extensions, built-in tools, and persistent session history.
+The session arms itself on load when Hollerback has made its key the answerer; `/hollerback auto` asks again and re-arms after `/hollerback off` or any other disarm. Check `/hollerback status` or the `Signal:` footer. Send a new DM from the owner's Signal account. It should appear in Pi, start a turn when idle, and produce a reply without a terminal confirmation (in draft mode, a draft to send or leave). `/hollerback off` disarms immediately and drops unsent work; quitting/reloading, replacing the session, or changing the model also disarms. To use a different configured Pi model, set `HOLLERBACK_PI_PROVIDER` and `HOLLERBACK_PI_MODEL` before launch; the new session arms itself in the same way. The launcher disables MCP, unrelated extensions, built-in tools, and persistent session history.
 
 ### What it can and cannot do
 
