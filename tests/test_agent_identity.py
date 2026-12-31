@@ -229,11 +229,12 @@ def mcp_lines(caplog):
     return [r.getMessage() for r in caplog.records if r.name == "hollerback.mcp_server"]
 
 
-SENDS = [  # recipient, the line as it was before G9.3, the conversation's classes
-    ({"phone_number": OWNER}, f"MCP → Signal {OWNER}: 'hello'", "owner"),
-    ({"phone_number": OTHER}, f"MCP → Signal {OTHER}: 'hello'", "contacts"),
-    ({"phone_number": NUMBER}, f"MCP → Signal {NUMBER}: 'hello'", "contacts, owner"),
-    ({"group_id": GID}, f"MCP → Signal group {GID[:8]}…: 'hello'", f"group:{GID}, groups"),
+MASKED = f"number ending {NUMBER[-2:]}"
+SENDS = [  # recipient, the line without who sent it, the conversation's classes
+    ({"phone_number": OWNER}, f"MCP → Signal {OWNER[:8]}: 5 characters", "owner"),
+    ({"phone_number": OTHER}, f"MCP → Signal {OTHER[:8]}: 5 characters", "contacts"),
+    ({"phone_number": NUMBER}, f"MCP → Signal {MASKED}: 5 characters", "contacts, owner"),
+    ({"group_id": GID}, f"MCP → Signal group {GID[:8]}…: 5 characters", f"group:{GID}, groups"),
 ]
 
 
@@ -274,10 +275,10 @@ async def test_agent_send_logged_without_an_owner(caplog):
     caplog.set_level(logging.DEBUG)
     mcp, _, buffer = server(owner=None)
     await buffer.append(OWNER, None, "hi", 1)
-    for to in (OWNER, NUMBER):
+    for to, shown in ((OWNER, OWNER[:8]), (NUMBER, MASKED)):
         caplog.clear()
         await call_tool(mcp, "send_signal_message", {"phone_number": to, "message": "hello"}, key=KEY_B)
-        assert mcp_lines(caplog) == [f"MCP → Signal {to}: 'hello' (agent b; contacts)"]
+        assert mcp_lines(caplog) == [f"MCP → Signal {shown}: 5 characters (agent b; contacts)"]
 
 
 async def test_agent_send_logged_by_the_gateway(tmp_path, caplog):
@@ -289,5 +290,5 @@ async def test_agent_send_logged_by_the_gateway(tmp_path, caplog):
             r = await rig.http.post("/send", json={"phone_number": NUMBER, "message": "hello"},
                                     headers={"Authorization": f"Bearer {key}"})
             assert r.json() == {"success": True, "error": None}
-            assert f"MCP → Signal {NUMBER}: 'hello' (agent {name}; contacts, owner)" in mcp_lines(caplog)
+            assert f"MCP → Signal {MASKED}: 5 characters (agent {name}; contacts, owner)" in mcp_lines(caplog)
             never_logs_a_key(caplog)

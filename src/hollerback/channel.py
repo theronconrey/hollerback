@@ -31,6 +31,7 @@ from typing import Callable
 import httpx
 
 from .config import is_e164
+from .logsafe import trace
 from .signal_lint import detect_structural_markdown
 from .trust import TrustPolicy
 
@@ -630,8 +631,8 @@ async def serve_stdio(channel: Channel) -> None:
                 continue
             try:
                 responses = channel.handle(msg)
-            except Exception:
-                log.exception("error handling a JSON-RPC message")
+            except Exception as e:
+                log.error("error handling a JSON-RPC message: %s", trace(e))
                 mid = msg.get("id")
                 responses = ([] if mid is None or "method" not in msg else
                              [{"jsonrpc": "2.0", "id": mid,
@@ -651,8 +652,8 @@ async def serve_stdio(channel: Channel) -> None:
 async def _answer_async(channel: Channel, msg: dict) -> None:
     try:
         responses = await channel.handle_async(msg)
-    except Exception:
-        log.exception("error handling a tool call")
+    except Exception as e:
+        log.error("error handling a tool call: %s", trace(e))
         responses = [{"jsonrpc": "2.0", "id": msg.get("id"),
                       "error": {"code": -32603, "message": "internal error"}}]
     for resp in responses:

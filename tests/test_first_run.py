@@ -14,7 +14,7 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
-from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
@@ -22,6 +22,7 @@ import yaml
 from click.testing import CliRunner
 
 import hollerback.cli as cli_mod
+from hollerback import logsafe
 from hollerback.backends.acp_stdio import AcpStdioBackend
 from hollerback.cli import _run_doctor, cli
 from hollerback.config import Config, load_config, save_config
@@ -373,6 +374,239 @@ def test_first_run_doctor_home_conversation(home, tmp_path, monkeypatch):
     assert doctor(tmp_path, monkeypatch)["home_conversation"][0] is True
     ok, detail = doctor(tmp_path, monkeypatch, home_conversation=ME)["home_conversation in allowed_users"]
     assert ok is False and ME in detail
+
+
+# ── logs ─────────────────────────────────────────────────────────────────────
+
+SECRET = "zebra quartz flamingo 4711"
+WORDS = ("zebra", "quartz", "flamingo", "4711")
+NUMBERS = (C_NUM, O_NUM)
+
+
+@pytest.fixture
+def logged():
+    """Every record of every logger at DEBUG, formatted with its traceback."""
+    lines = []
+
+    class Keep(logging.Handler):
+        def emit(self, record):
+            lines.append((record.levelno, f"{record.name} {self.format(record)} {record.args!r}"))
+
+    root, keep = logging.getLogger(), Keep(logging.NOTSET)
+    before = {x: x.level for x in [root, *logging.root.manager.loggerDict.values()]
+              if isinstance(x, logging.Logger)}
+    for logger in before:
+        logger.setLevel(logging.DEBUG)
+    root.addHandler(keep)
+    try:
+        yield lines
+    finally:
+        root.removeHandler(keep)
+        for logger, level in before.items():
+            logger.setLevel(level)
+
+
+def nothing_leaked(lines):
+    for _, line in lines:
+        assert not any(w in line for w in WORDS), line
+        assert not any(n[1:] in line for n in NUMBERS), line
+
+
+def said(lines, text):
+    return [line for _, line in lines if text in line]
+
+
+async def make_world(tmp_path, monkeypatch):
+    backend = AcpStdioBackend([sys.executable, FAKE_AGENT], cwd=tmp_path, owner=OWNER)
+    world = World(tmp_path, monkeypatch, backend=backend)
+    gw = world.gw
+    gw._mcp_status_path, gw._mcp_port = None, free_port()
+    await asyncio.wait_for(gw._router.start(), 30)
+    return world
+
+
+async def test_first_run_logs_hold_no_text_and_no_number(tmp_path, monkeypatch, logged):
+    world = await make_world(tmp_path, monkeypatch)
+    gw, signal = world.gw, world.signal
+    serving = asyncio.create_task(gw._serve_mcp(gw._mcp_agents))
+    await until(lambda: gw._mcp_server is not None and gw._mcp_server.started)
+    http = httpx.AsyncClient(base_url=f"http://127.0.0.1:{gw._mcp_port}", timeout=20)
+    events = []
+
+    async def follow():
+        async with http.stream("GET", "/events", headers={"Authorization": f"Bearer {KEY_B}"}) as r:
+            async for line in r.aiter_lines():
+                events.append(line)
+    following = asyncio.create_task(follow())
+    try:
+        await until(lambda: any("live" in line for line in events))
+        # DMs and a group message, each with its agent turn
+        await world.hear(OTHER, SECRET)
+        await until(lambda: any(SECRET in t for t in world.replies(OTHER)))
+        await world.hear(OTHER, SECRET, group=GID, name=f"Call {C_NUM}")
+        await until(lambda: any(SECRET in t for t in world.replies("group:" + GID)))
+        await until(lambda: sum(SECRET in line for line in events) >= 2)
+
+        # a permission prompt that shows the text, answered by the owner
+        await world.hear(OWNER, f"write /tmp/{SECRET}")
+        await until(lambda: any("Agent request" in t for t in world.to_owner()))
+        [prompt] = [t for t in world.to_owner() if "Agent request" in t]
+        assert SECRET in prompt
+        await world.hear(OWNER, "yes " + re.search(r"request ([a-z]{5})", prompt).group(1))
+        await until(lambda: len(world.replies(OWNER)) == 1 or world.idle(OWNER))
+
+        # an agent that repeats the text on stderr, in a notice and in its error
+        await world.hear(OWNER, f"blurt {SECRET}")
+        await until(lambda: said(logged, "Agent turn failed") and said(logged, "agent stderr"))
+
+        # MCP: sends, reads, a request that doesn't validate
+        session, _ = await rpc(http, KEY_B, "initialize", {
+            "protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}})
+        await rpc(http, KEY_B, "notifications/initialized", session=session, rid=None)
+
+        async def tool(name, **args):
+            return (await rpc(http, KEY_B, "tools/call", {"name": name, "arguments": args}, session))[1]
+
+        async def sends():
+            for to in (C_NUM, OTHER):
+                await tool("send_signal_message", phone_number=to, message=SECRET)
+            await tool("send_group_message", group_id=GID, message=SECRET)
+            await tool("send_signal_message", phone_number=C_NUM, message=f"# {SECRET}")
+            await http.post("/send", json={"phone_number": C_NUM, "message": SECRET},
+                            headers={"Authorization": f"Bearer {KEY_B}"})
+        await sends()
+        assert any(SECRET in t for c, t in world.sent() if c == OTHER)
+        assert SECRET in str(await tool("get_messages"))
+        await tool("send_signal_message", phone_number="+12025550177", message=SECRET)
+        await tool("send_signal_message", phone_number=SECRET, message=SECRET)
+        r = await http.post("/mcp", headers={
+            "Authorization": f"Bearer {KEY_B}", "Accept": "application/json, text/event-stream",
+            "mcp-session-id": session}, json={
+                "jsonrpc": "2.0", "id": 9, "method": "tools/call",
+                "params": {"name": "send_signal_message", "arguments": f"{SECRET} {C_NUM}"}})
+        assert "Invalid request parameters" in r.text
+
+        # signal-cli refusing: its errors name the recipient, and might
+        # repeat what it was given
+        async def refuse(*args, **kwargs):
+            raise RuntimeError(f"signal-cli send error: {{'number': '{C_NUM}', 'request': {args!r}}}")
+        for call in (signal.send, signal.send_group, signal.send_read_receipt, signal.send_typing,
+                     signal.list_groups):
+            call.side_effect = refuse
+        await sends()
+        await world.hear(OTHER, SECRET)
+        await until(lambda: world.idle(OTHER))
+        await world.hear(OWNER, f"write /tmp/{SECRET}")
+        await until(lambda: said(logged, "Could not send a permission request") and world.idle(OWNER))
+    finally:
+        following.cancel()
+        await http.aclose()
+        gw._mcp_server.should_exit = True
+        await asyncio.wait_for(asyncio.gather(serving, following, return_exceptions=True), 20)
+        await gw._router.stop()
+
+    nothing_leaked(logged)
+    # and the lines are still there, with who and how much
+    size = len(SECRET)
+    masked = f"number ending {C_NUM[-2:]}"
+    assert said(logged, f"Signal ← {masked}: {size} characters")
+    assert said(logged, f'Signal ← {masked} in group "Call (number ending {C_NUM[-2:]})": {size} characters')
+    assert said(logged, f"MCP → Signal {masked}: {size} characters (agent b; contacts)")
+    assert said(logged, f"MCP → Signal group {GID[:8]}…: {size} characters (agent b; group:{GID}, groups)")
+    assert said(logged, "MCP send failed: RuntimeError (agent b; contacts)")
+    assert said(logged, "Failed to validate request")
+
+
+async def test_first_run_logs_pairing(tmp_path, logged):
+    from test_gateway import mock_signal, msg
+    gw = build_gateway(tmp_path, dm_policy="pairing", allowed_users=[O_NUM])
+    gw._signal = mock_signal()
+    await gw._handle(msg(C_NUM, SECRET, ts=1))
+    gw._signal.send.side_effect = RuntimeError(f"no such user {C_NUM}")
+    await gw._handle(msg(ME, SECRET, ts=2))
+    assert said(logged, "Pairing code") and said(logged, "no such user (number ending 12)")
+    nothing_leaked(logged)
+    # at the next start: number-only approvals of 0.1.x, one of them also in
+    # allowed_users, the other claimed by the first account with that number
+    (tmp_path / "pairing.json").write_text(json.dumps({"approved": [O_NUM, C_NUM, ME], "pending": []}))
+    gw = build_gateway(tmp_path, dm_policy="pairing", allowed_users=[O_NUM])
+    gw._run_loop = AsyncMock()
+    await gw.start()
+    assert gw._pairing.is_approved(OTHER, C_NUM)
+    assert said(logged, "allowed_users (trusted via config instead): number ending 11")
+    assert said(logged, "2 approved via pairing (number ending 12, number ending 99)")
+    assert said(logged, "0.1.x pairing approval for number ending 12 claimed")
+    nothing_leaked(logged)
+    assert not said(logged, ME[1:])
+
+
+def test_first_run_building_the_mcp_server_quiets_its_libraries(tmp_path, monkeypatch):
+    # on its own, with no agent backend having done it before
+    from test_agent_identity import server
+    names = ("mcp.server.lowlevel.server", "sse_starlette.sse", "uvicorn.error")
+    monkeypatch.setattr(logging.getLogger(), "filters", [])
+    for name in names:
+        monkeypatch.setattr(logging.getLogger(name), "filters", [])
+    server()
+    assert all(logging.getLogger(name).filters for name in names) and logging.getLogger().filters
+
+
+def test_first_run_mask():
+    assert logsafe.mask(C_NUM) == "number ending 12"
+    assert logsafe.mask(OWNER) == OWNER[:8]
+    assert logsafe.mask(None) == logsafe.mask("") == "hidden"
+    for made_up in (SECRET, C_NUM[1:], "group:" + GID, OWNER + " " + SECRET):
+        assert logsafe.mask(made_up) == "an unrecognised id"
+
+
+def test_first_run_error_text():
+    from pydantic import BaseModel, ValidationError
+
+    class M(BaseModel):
+        n: int
+    with pytest.raises(ValidationError) as caught:
+        M(n=SECRET)
+    assert logsafe.error_text(caught.value) == "ValidationError"
+    assert logsafe.error_text(RuntimeError("boom")) == "boom"
+    assert logsafe.error_text(TimeoutError()) == "TimeoutError"
+    assert logsafe.error_text(RuntimeError("boom"), "", None, "hello") == "boom"
+    # the text whole, a piece of it, or a short one as a word
+    assert logsafe.error_text(RuntimeError(f"bad: {SECRET}"), SECRET) == "RuntimeError"
+    assert logsafe.error_text(RuntimeError(f"bad: {SECRET[:20]}..."), "hey " + SECRET) == "RuntimeError"
+    assert logsafe.error_text(RuntimeError("can't send 'hi'"), "hi") == "RuntimeError"
+    assert logsafe.error_text(RuntimeError("nothing"), "hi") == "nothing"
+
+
+def test_first_run_channel_error_has_no_text(caplog):
+    from hollerback.channel import _answer_async
+
+    class Broken:
+        async def handle_async(self, msg):
+            raise ValueError(f"bad input {SECRET}")
+
+        def _write(self, obj):
+            pass
+    asyncio.run(_answer_async(Broken(), {"id": 1}))
+    assert "ValueError" in caplog.text and "handle_async" in caplog.text and SECRET not in caplog.text
+
+
+async def test_first_run_agent_stderr(tmp_path, caplog):
+    # before its first message an agent's stderr is shown (why it can't
+    # start); afterwards only its length, whichever conversation it was
+    caplog.set_level(logging.DEBUG)
+    agent = tmp_path / "agent.py"
+    agent.write_text(f"import runpy, sys\nprint('please log in', file=sys.stderr, flush=True)\n"
+                     f"sys.argv = [{FAKE_AGENT!r}]\nrunpy.run_path({FAKE_AGENT!r}, run_name='__main__')\n")
+    backend = AcpStdioBackend([sys.executable, str(agent)], cwd=tmp_path)
+    await asyncio.wait_for(backend.start(), 30)
+    try:
+        await until(lambda: "agent stderr: please log in" in caplog.text)
+        with pytest.raises(Exception):
+            await asyncio.wait_for(backend.prompt("aci-1", f"blurt {SECRET}"), 30)
+        await until(lambda: "agent stderr: " in caplog.text.split("please log in", 1)[1])
+        assert SECRET not in caplog.text
+    finally:
+        await backend.close()
 
 
 # ── CI ───────────────────────────────────────────────────────────────────────

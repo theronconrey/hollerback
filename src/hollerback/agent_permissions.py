@@ -29,6 +29,7 @@ from typing import Awaitable, Callable
 
 from .backends import PermissionRequest
 from .channel import _one_line
+from .logsafe import error_text
 from .signal_lint import detect_structural_markdown
 
 log = logging.getLogger(__name__)
@@ -154,10 +155,11 @@ class PermissionBroker:
         alone = not self._open_codes()
         self._pending[code] = p = _Pending(req.conversation, answer, _one_line(req.tool, 100) or "a tool",
                                            req.kind or "unknown", in_turn=in_turn)
+        prompt = self._prompt_text(req, code, alone, in_turn)
         try:
-            ts = await self._send(self._owner, self._prompt_text(req, code, alone, in_turn))
+            ts = await self._send(self._owner, prompt)
         except Exception as e:
-            log.warning("Could not send a permission request to the owner: %s", e)
+            log.warning("Could not send a permission request to the owner: %s", error_text(e, prompt))
             self._pending.pop(code, None)
             self._log_decision(code, p, False, "send failed")
             return False
@@ -344,7 +346,7 @@ class PermissionBroker:
         try:
             ts = await self._send(self._owner, text)
         except Exception as e:
-            log.warning("Could not send a notice to the owner: %s", e)
+            log.warning("Could not send a notice to the owner: %s", error_text(e, text))
             return
         # recorded in the same step as the send returns, as for prompts, so no
         # answer is handled while the notice still looks like someone else's

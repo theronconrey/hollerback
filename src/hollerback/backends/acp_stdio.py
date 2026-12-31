@@ -38,6 +38,7 @@ from acp.schema import (
 )
 
 from ..config import path_contains
+from ..logsafe import error_text, mask_numbers, quiet_libraries
 from ..session_map import SessionStore
 from ..signal_lint import flatten_markdown
 from . import AGENT_DECLINED_REPLY, AGENT_NO_ANSWER_REPLY, ALLOW_UNCACHED, PermissionCallback, PermissionRequest
@@ -200,7 +201,9 @@ class _Client:
         elif kind == "notice":
             self._backend._noticed.add(session_id)
             severity = getattr(update, "severity", None)
-            log.info("Agent notice (%s): %s", severity, str(getattr(update, "title", ""))[:200])
+            # its length only: a hook's notice can quote the message it blocked
+            log.info("Agent notice (%s): title of %d characters", severity,
+                     len(str(getattr(update, "title", None) or "")))
             # a notice may mean a response was stopped: claude-agent-acp's
             # model_refusal_fallback (a "warning"), or the CLI's same-model
             # retry ("<model>'s safeguards stopped the response above ·
@@ -313,6 +316,7 @@ class AcpStdioBackend:
         self._proc = None
         self._exited: asyncio.Event | None = None
         self._watch: list[asyncio.Task] = []
+        self._stderr_private = False  # the running process may have seen message text
         self._sessions: dict[str, str] = {}       # conversation -> session id
         self._conversation_of: dict[str, str] = {}  # session id -> conversation
         self._collecting: dict[str, list[str]] = {}  # session id -> chunks of the running turn
@@ -363,7 +367,7 @@ class AcpStdioBackend:
         try:
             return await self._profile_resolver(conversation, sender)
         except Exception as e:
-            log.error("Trust profile lookup failed for %s (%s): no profile for this turn", conversation[:16], e)
+            log.error("Trust profile lookup failed for %s (%s): no profile for this turn", conversation[:16], error_text(e))
             return None
 
     def _profile_mark(self, conversation: str) -> str:
@@ -633,8 +637,12 @@ class AcpStdioBackend:
         argv = (spawn() if callable(spawn) else spawn) or no_new_privs(self._command)
         conn, proc = await stack.enter_async_context(spawn_agent_process(
             _Client(self), argv[0], *argv[1:],
-            env=self._env, cwd=self._process_cwd or self._cwd))
+            env=self._env, cwd=self._process_cwd or self._cwd,
+            # said here, not left to the SDK: from 1.2 on its default is our own
+            # stderr, so what the agent writes would land in the journal as it is
+            transport_kwargs={"stderr": asyncio.subprocess.PIPE}))
         exited = asyncio.Event()
+        self._stderr_private = False  # a new process: it has seen no message yet
         self._watch = [asyncio.create_task(self._wait_exit(proc, exited)),
                        asyncio.create_task(self._drain_stderr(proc))]
         return conn, proc, exited
@@ -643,6 +651,7 @@ class AcpStdioBackend:
         return self._command[0] + (" (in the bubblewrap sandbox)" if self._spawn_argv else "")
 
     async def _spawn(self) -> None:
+        quiet_libraries()  # the ACP SDK's log lines can carry message text
         await self._teardown()
         stack = contextlib.AsyncExitStack()
         try:
@@ -687,7 +696,9 @@ class AcpStdioBackend:
 
     async def _drain_stderr(self, proc) -> None:
         # the pipe must be read or the agent blocks once it fills; read in
-        # chunks, since readline() fails on a line over the stream limit
+        # chunks, since readline() fails on a line over the stream limit.
+        # Once it has had a message its output may quote it: only the length
+        # is logged then. Before that (it can't start, no login) all of it is
         if proc.stderr is None:
             return
         pending = b""
@@ -695,10 +706,17 @@ class AcpStdioBackend:
             pending += chunk
             *lines, pending = pending.split(b"\n")
             for line in lines:
-                log.debug("agent stderr: %s", line.decode(errors="replace").rstrip()[:500])
+                self._log_stderr(line)
             pending = pending[-STDERR_CHUNK:]  # an endless line is truncated, not buffered
         if pending:
-            log.debug("agent stderr: %s", pending.decode(errors="replace").rstrip()[:500])
+            self._log_stderr(pending)
+
+    def _log_stderr(self, line: bytes) -> None:
+        text = line.decode(errors="replace").rstrip()
+        if self._stderr_private:
+            log.debug("agent stderr: %d characters (not shown: they may quote a message)", len(text))
+        else:
+            log.debug("agent stderr: %s", mask_numbers(text)[:500])
 
     async def _teardown(self) -> None:
         for t in self._watch:
@@ -766,6 +784,7 @@ class AcpStdioBackend:
         self._cancel_before_start.discard(conversation)
         self._check_serves(conversation)
         conn, exited = await self._ensure_running()
+        self._stderr_private = True  # from here on it may see message text (a loaded session's too)
         # G8.8: this turn's trust profile, in place before the session is
         # opened or reused, and gone when the turn is over however it ends
         profile = await self._resolve_profile(conversation, sender)
@@ -957,7 +976,7 @@ class AcpStdioBackend:
             # fail closed for this session, but don't block the conversation:
             # a new session gets its own chance at the prompting mode
             log.warning("Resumed session %s can't be put in the prompting mode (%s); "
-                        "starting a new one for %s", stored, e, conversation)
+                        "starting a new one for %s", stored, error_text(e), conversation)
             await self._forget(conversation, stored)
             return None
         self._reopen_failures.pop(conversation, None)
@@ -969,7 +988,7 @@ class AcpStdioBackend:
         n = self._reopen_failures.get(conversation, 0) + 1
         if n >= REOPEN_ATTEMPTS:
             log.warning("Could not reopen session %s for %s after %d tries (%s); starting a new one",
-                        stored, conversation, n, error)
+                        stored, conversation, n, error_text(error))
             self._reopen_failures.pop(conversation, None)
             await self._forget(conversation, stored)
             return None
@@ -1010,7 +1029,7 @@ class AcpStdioBackend:
             await conn.set_session_mode(session_id=sid, mode_id=own_mode)
             restored = True
         except Exception as e:
-            log.error("Could not put session %s back in mode %r after the owner's turn (%s)", sid, own_mode, e)
+            log.error("Could not put session %s back in mode %r after the owner's turn (%s)", sid, own_mode, error_text(e))
         finally:
             if not restored:
                 # no awaits here: this must also hold while being cancelled
@@ -1067,7 +1086,7 @@ class AcpStdioBackend:
             await conn.set_session_mode(session_id=session_id, mode_id=wanted)
             return
         except Exception as e:
-            log.error("Could not set session %s back to %r (%s): dropping the session", session_id, wanted, e)
+            log.error("Could not set session %s back to %r (%s): dropping the session", session_id, wanted, error_text(e))
         # fail closed: stop the turn and forget the session, so the next
         # message starts a new one in the prompting mode
         conversation = self._conversation_of.pop(session_id, None)
@@ -1081,7 +1100,7 @@ class AcpStdioBackend:
         try:
             await conn.cancel(session_id=session_id)
         except Exception as e:
-            log.warning("Cancel after a failed mode reset also failed: %s", e)
+            log.warning("Cancel after a failed mode reset also failed: %s", error_text(e))
 
     def set_permission_callback(self, ask_permission: PermissionCallback | None) -> None:
         self._ask_permission = ask_permission
@@ -1110,11 +1129,11 @@ class AcpStdioBackend:
         detail = _tool_detail(tool_call)
         call_id = getattr(tool_call, "tool_call_id", None)
         running = session_id in self._collecting
-        # the title often carries the command or path: full title at DEBUG only
+        # the title often carries the command or path: its length only
         log.info("Agent permission request: %s tool (session %s, call %s, %s)",
                  getattr(tool_call, "kind", None) or "a", session_id, call_id,
                  "turn running" if running else "no turn running")
-        log.debug("Agent permission request title: %s", tool)
+        log.debug("Agent permission request title: %d characters", len(tool))
         if not running:
             # ACP permission requests belong to a prompt turn; one after the turn
             # ended (or before it began) is not put to the owner
@@ -1139,7 +1158,7 @@ class AcpStdioBackend:
                     return cancelled  # withdrawn by cancel(): the turn is ending
                 raise
             except Exception as e:
-                log.warning("Permission request failed, denying: %s", e)
+                log.warning("Permission request failed, denying: %s", error_text(e, tool, detail))
                 allowed = False
             finally:
                 self._asking.get(session_id, set()).discard(ask)

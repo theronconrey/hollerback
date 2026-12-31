@@ -45,6 +45,8 @@ The prompt text picks the behaviour:
 Sessions start in mode "auto", or FAKE_ACP_START_MODE (FAKE_ACP_MODES=none: no
 modes reported). FAKE_ACP_SETMODE_FAIL=<mode>: setting that mode fails.
   anything     reply "echo: <text>" in two chunks
+  "blurt <text>"  write the prompt to stderr and into a notice's title, then
+               fail the turn with an error that quotes it
   "history"    reply with how many earlier prompts this session has seen
 Every request is appended to the file named by FAKE_ACP_LOG, if set
 (session/new, load and resume with their _meta as "meta" and their ACP
@@ -371,6 +373,11 @@ class FakeAgent:
         if text == "history":
             await self._say(session_id, str(seen))
             return PromptResponse(stop_reason="end_turn")
+        if text.startswith("blurt "):
+            from acp import RequestError
+            print(f"agent saw: {text}", file=sys.stderr, flush=True)
+            await self._notice(session_id, "info", f"hook blocked: {text}")
+            raise RequestError(-32603, f"could not answer {text!r}")
         if text == "die":
             await self._say(session_id, "partial")
             os._exit(3)

@@ -186,7 +186,7 @@ LOG_FILE_BACKUPS = 3
 
 def add_file_logging(path: Path) -> logging.Handler:
     """Also send the root logger's records to `path`: rotating, created 0600
-    (logs carry phone numbers and message excerpts)."""
+    (no message text or whole phone numbers, but who talks to the gateway and when)."""
     from logging.handlers import RotatingFileHandler
 
     class PrivateRotatingFileHandler(RotatingFileHandler):
