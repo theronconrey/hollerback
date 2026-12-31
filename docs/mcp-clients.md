@@ -222,6 +222,41 @@ Percent-encode a group id (`+` as `%2B`, `/` as `%2F`, `=` as `%3D`). The value 
 
 The answer comes from the key's entry, `answering` and the kind of conversation alone (your DM, another DM, a group and its id). The gateway looks nothing up for it, so it is the same for a contact and for an account it has never seen, and for a trusted group and an unknown one: `/whoami` can't be used to find out who your contacts are. It is read from `config.yaml` as it is at that moment, like the keys; while the file is invalid every key gets 401 here too. The gateway writes nothing about these requests to its log, and keeps no request log, so the conversation asked about is not recorded.
 
+**Seeing and switching keys from the command line.** `hollerback integrations` lists every `mcp.agents` entry and the agent backend. It only reads `config.yaml`, and never shows a key:
+
+```
+$ hollerback integrations
+Name            State      Hears  Answers  Answerer of
+pi              enabled    owner  owner    owner
+claude-channel  enabled    all    all      -
+cursor          disabled   all    all      -
+backend         acp-stdio  -      -        groups
+
+backend: the agent backend (acp-stdio) is the answerer of groups, and also answers wherever no answerer is assigned.
+```
+
+`State` is the entry's `enabled`. `Hears` and `Answers` are its `hears` and `answers` (`all` when unset, `nothing` for `[]`). `Answerer of` lists the `answering` classes that name it. The last row is the agent backend: its `State` is `agent.backend`, and the line under the table says what it answers: the classes given to `backend` plus every conversation without an answerer, or only the latter, or, with `agent.backend: none`, that there is no agent backend. A key still on the old single `mcp.secret` setting is shown as `default`. If `answering` names a key that is disabled, a line says so: nobody can send there until that is changed.
+
+`hollerback disable <name>` switches a key off and gives up what it was the answerer of: it sets the entry's `enabled: false`, removes the `answering` entries that name it, and tells you who answers those conversations now:
+
+```
+$ hollerback disable pi
+Disabled pi: its key is refused.
+owner: pi was the answerer. Now nobody is assigned: the agent backend (acp-stdio) answers there, and every enabled key whose answers covers it may send.
+Rewrote /home/you/.config/hollerback/config.yaml: every other value is kept, comments are not. A running gateway follows without a restart.
+```
+
+For each class it removed, "now" is the next `answering` entry that covers it (`groups` or `all` for one group, `all` for `owner`, `contacts` and `groups`): another key, or the agent backend. With no such entry nobody is assigned, so the agent backend answers there if you run one, and every enabled key whose `answers` covers it may send.
+
+- A name that is not an `mcp.agents` entry is an error, and nothing is written. `backend` is not a key: to stop the agent backend, set `agent.backend: none` and restart.
+- Disabling a key that is already disabled succeeds. It still removes `answering` entries that name it; if there are none, the file is not touched.
+- On a config that still has the single `mcp.secret`, `hollerback disable default` first writes it out as the entry `default` under `mcp.agents` with the same key and removes `mcp.secret`.
+- Only `mcp.agents` and `answering` change. Every other value in `config.yaml` is kept, including settings hollerback doesn't know, and so is the order of the settings. **Comments and layout are not kept**: the file is written out again from its parsed content.
+- The new file is written beside the old one, checked the way the gateway loads it, and only then renamed over it, with the old file's permissions. If the check or the write fails, the old file is left as it was and the command exits with an error. A `config.yaml` that is a symlink stays one; the file it points to is replaced.
+- A running gateway re-reads the file, so the key is refused from its next request, with no restart. Don't edit `config.yaml` by hand while the command runs: it reads the file, changes it and writes it back without a lock.
+
+There is no command to switch a key back on yet: remove `enabled: false` from its entry, and add its `answering` entries again, by hand.
+
 **What multi-agent does and doesn't do today:**
 - ✅ Coexistence - multiple agents connect without stepping on each other.
 - ✅ Per-agent identification - the server knows which key made each call.
