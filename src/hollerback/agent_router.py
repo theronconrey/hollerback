@@ -17,7 +17,7 @@ from dataclasses import dataclass, field
 from typing import Awaitable, Callable
 
 from .backends import AgentBackend
-from .logsafe import error_text
+from .logsafe import agent_error, error_text
 
 log = logging.getLogger(__name__)
 
@@ -242,7 +242,7 @@ class AgentRouter:
                     # before the next one starts
                     await self._cancel_turn(conversation, c.turn)
                     return
-                reply = self._result(conversation, c.turn, text)
+                reply = self._result(conversation, c.turn)
             finally:
                 superseded.cancel()
                 if not c.turn.done():  # the worker itself was cancelled (stop())
@@ -368,13 +368,13 @@ class AgentRouter:
             log.debug("Typing indicator %s for %s failed: %s",
                       "start" if on else "stop", conversation, error_text(e))
 
-    def _result(self, conversation: str, turn: asyncio.Task, text: str) -> str | None:
+    def _result(self, conversation: str, turn: asyncio.Task) -> str | None:
         if turn.cancelled():
             # cancelled from inside the backend (e.g. its connection dropped)
             log.error("Agent turn for %s was cancelled by the backend", conversation)
             return AGENT_ERROR_REPLY
         if turn.exception() is not None:
-            log.error("Agent turn failed for %s: %s", conversation, error_text(turn.exception(), text))
+            log.error("Agent turn failed for %s: %s", conversation, agent_error(turn.exception()))
             return AGENT_ERROR_REPLY
         return turn.result()
 
@@ -382,7 +382,7 @@ class AgentRouter:
         try:
             await self._backend.cancel(conversation)
         except Exception as e:
-            log.warning("Agent cancel failed for %s: %s", conversation, error_text(e))
+            log.warning("Agent cancel failed for %s: %s", conversation, agent_error(e))
         done, _ = await asyncio.wait({turn}, timeout=CANCEL_GRACE)
         if not done:
             log.warning("Agent turn for %s did not end after cancel; abandoning it", conversation)
@@ -417,7 +417,7 @@ class AgentRouter:
             try:
                 await asyncio.wait_for(self._backend.cancel(conv), 5)
             except Exception as e:
-                log.warning("Agent cancel failed for %s during shutdown: %s", conv, error_text(e))
+                log.warning("Agent cancel failed for %s during shutdown: %s", conv, agent_error(e))
                 return
             # G8.9: let the cancelled turn end before the backend is closed,
             # so the agent gets its "cancelled" answers and ends the prompt
@@ -437,4 +437,4 @@ class AgentRouter:
         try:
             await self._backend.close()
         except Exception as e:
-            log.warning("Agent backend close failed: %s", error_text(e))
+            log.warning("Agent backend close failed: %s", agent_error(e))

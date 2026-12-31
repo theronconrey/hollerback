@@ -6,6 +6,7 @@ import asyncio
 import importlib.metadata
 import logging
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -239,7 +240,7 @@ def _systemctl(*args: str) -> None:
         return
     lines = (result.stderr or "").strip().splitlines()
     reason = lines[0] if lines else f"exit status {result.returncode}"
-    if "bus" in reason.lower() or "XDG_RUNTIME_DIR" in reason:
+    if re.search(r"\bbus\b", reason, re.IGNORECASE) or "XDG_RUNTIME_DIR" in reason:
         _detach_failed(f"No systemd user session: {reason}",
                        "Log in as this user directly (not through su or sudo) and try again, "
                        "or run `hollerback start` in the foreground.")
@@ -438,7 +439,7 @@ def _run_doctor(config_path: Path) -> list[tuple[str, bool, str]]:
                  "(https://github.com/theronconrey/hollerback#setup)"))
 
     # 5. Java, as new as the installed signal-cli needs
-    check(*_java_check(_signal_cli_version(cli_bin) if cli_bin else None))
+    check(*_java_check(cli_bin))
 
     # 6. Signal account configured
     acct = cfg.daemon.account
@@ -560,26 +561,35 @@ def _signal_cli_template() -> Path:
     return Path.home() / ".config" / "systemd" / "user" / "signal-cli@.service"
 
 
-def _signal_cli_version(cli_bin: str) -> tuple[int, int] | None:
-    """(0, 14) from `signal-cli --version` ("signal-cli 0.14.1"), or None if it
-    can't be read (it doesn't run at all under a Java that is too old)."""
-    import re
+def _signal_cli_java(cli_bin: str | None) -> tuple[int | None, str]:
+    """The Java the installed signal-cli needs, and how that is known. 0.14 and
+    later need 25, older ones 21. Under a Java that is too old signal-cli
+    can't say its version: Java names the class file version it was built as
+    instead, 44 above the Java it needs. None: signal-cli isn't installed, or
+    said neither."""
+    if not cli_bin:
+        return None, "signal-cli 0.14 and later need Java 25"
     try:
-        out = subprocess.run([cli_bin, "--version"], capture_output=True, text=True, timeout=20).stdout
+        r = subprocess.run([cli_bin, "--version"], capture_output=True, text=True, timeout=20)
+        out = f"{r.stdout or ''}\n{r.stderr or ''}"
     except (OSError, ValueError, subprocess.SubprocessError):
-        return None
-    m = re.search(r"^signal-cli\s+v?(\d+)\.(\d+)", out or "", re.MULTILINE)
-    return (int(m.group(1)), int(m.group(2))) if m else None
+        out = ""
+    if m := re.search(r"^signal-cli\s+v?(\d+)\.(\d+)", out, re.MULTILINE):
+        need = 25 if (int(m.group(1)), int(m.group(2))) >= (0, 14) else 21
+        return need, f"signal-cli {m.group(1)}.{m.group(2)} needs {need}+"
+    if m := re.search(r"class file version (\d+)", out):
+        need = max(21, int(m.group(1)) - 44)
+        return need, f"the installed signal-cli needs {need}+"
+    return None, "couldn't read signal-cli's version; 0.14 and later need Java 25"
 
 
-def _java_check(signal_cli: tuple[int, int] | None) -> tuple[str, bool, str]:
-    """Doctor's Java row. signal-cli 0.14 and later need Java 25, older ones 21."""
-    need = 25 if signal_cli is not None and signal_cli >= (0, 14) else 21
+def _java_check(cli_bin: str | None) -> tuple[str, bool, str]:
+    """Doctor's Java row, for the signal-cli that is installed. If that one
+    doesn't say what it needs, only Java 25 passes: too old a Java is the
+    likely reason, and the check is there to tell."""
+    known, why = _signal_cli_java(cli_bin)
+    need = known or (25 if cli_bin else 21)
     label = f"Java {need}+"
-    if signal_cli is not None:
-        why = f"signal-cli {signal_cli[0]}.{signal_cli[1]} needs {need}+"
-    else:
-        why = "couldn't read signal-cli's version; 0.14 and later need Java 25"
     java = shutil.which("java")
     if not java:
         return label, False, f"{why}: install {JAVA_HINT}"
@@ -592,7 +602,7 @@ def _java_check(signal_cli: tuple[int, int] | None) -> tuple[str, bool, str]:
         return label, False, f"can't read the version from java -version; {why}"
     if major < need:
         return label, False, f"found {line}, but {why}: install {JAVA_HINT}"
-    if signal_cli is None and major >= 25:
+    if known is None and major >= 25:
         return label, True, line
     return label, True, f"{line} ({why})"
 
@@ -600,7 +610,6 @@ def _java_check(signal_cli: tuple[int, int] | None) -> tuple[str, bool, str]:
 def _java_version(output: str) -> tuple[str, int | None]:
     """The version line of `java -version` and its major version. Not always
     the first line: with JAVA_TOOL_OPTIONS set, java says so before it."""
-    import re
     for line in output.splitlines():
         m = re.match(r'\s*\S+ version "(\d+)', line)
         if m:
@@ -1187,6 +1196,10 @@ def enable_cmd(ctx, name, hears, answers, answerer):
         click.echo(line)
 
 
+NOT_E164 = ("[red]Not an E.164 number:[/red] a + followed by the country code and number, "
+            "7-15 digits, no spaces or dashes")
+
+
 # ── setup ─────────────────────────────────────────────────────────────────────
 
 @cli.command()
@@ -1226,8 +1239,7 @@ def setup(ctx):
         account = click.prompt("The gateway's own Signal number, not yours (E.164, e.g. +16125551234)").strip()
         if is_e164(account):
             break
-        console.print("[red]Not an E.164 number:[/red] a + followed by the country code and number, "
-                      "7-15 digits, no spaces or dashes")
+        console.print(NOT_E164)
     from .config import (
         DEFAULT_SIGNAL_CLI_HOST, DEFAULT_SIGNAL_CLI_PORT, SIGNAL_CLI_REMOTE_WARNING,
         is_loopback_host, normalize_signal_cli_host,
@@ -1264,11 +1276,15 @@ def setup(ctx):
 
     # Home conversation
     console.print("\n[bold]Notifications[/bold]")
-    home = click.prompt(
-        "Home conversation: your own number, to be told when hollerback starts and stops "
-        "(optional, Enter for none)",
-        default="", show_default=False,
-    ).strip()
+    while True:
+        home = click.prompt(
+            "Home conversation: your own number, to be told when hollerback starts and stops "
+            "(optional, Enter for none)",
+            default="", show_default=False,
+        ).strip()
+        if not home or is_e164(home):
+            break
+        console.print(NOT_E164)
     if home and policy == "allowlist" and home not in allowed:
         allowed.append(home)
 

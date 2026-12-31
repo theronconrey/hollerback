@@ -34,7 +34,7 @@ from .backends import AgentBackend
 from .channel_typing import GROUP_PREFIX, ChannelTyping
 from .signal_client import IncomingMessage, SignalClient
 from .guests import UNASKED_KINDS
-from .logsafe import error_text, mask, mask_numbers
+from .logsafe import error_text, mask, trace
 from .trust import TrustPolicy
 
 log = logging.getLogger(__name__)
@@ -65,9 +65,10 @@ def _quoted_name(name: str | None) -> str:
 
 
 def _logged_name(name: str | None) -> str:
-    """A group's name for a log line: its members choose it, so a phone
-    number in it is masked, and it can't start a new line."""
-    return _quoted_name(mask_numbers(name) if name else name)
+    """A group's name for a log line: its members choose it, so it is
+    flattened, and its digits are hidden if they may be a phone number."""
+    from .guest_requests import scrub
+    return f'"{scrub(name, 40)}"' if name else "(unnamed)"
 
 
 def group_prompt(who: str, text: str) -> str:
@@ -452,12 +453,18 @@ class Gateway:
                         break
                     task = asyncio.create_task(self._handle(msg))
                     self._tasks.add(task)
-                    task.add_done_callback(self._tasks.discard)
+                    task.add_done_callback(self._handled)
             except Exception as e:
                 if not self._accepting:
                     break
                 log.warning("SSE stream error: %s — reconnecting in 5s", error_text(e))
                 await asyncio.sleep(5)
+
+    def _handled(self, task: asyncio.Task) -> None:
+        self._tasks.discard(task)
+        # retrieved here: asyncio would log an unexpected one with its message
+        if not task.cancelled() and (e := task.exception()) is not None:
+            log.error("Handling a message failed: %s", trace(e))
 
     # ── per-message dispatch ──────────────────────────────────────────────────
 

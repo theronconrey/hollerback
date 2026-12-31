@@ -38,7 +38,7 @@ from acp.schema import (
 )
 
 from ..config import path_contains
-from ..logsafe import error_text, mask_numbers, quiet_libraries
+from ..logsafe import LogSafe, agent_error, error_text, mask_numbers, quiet_libraries
 from ..session_map import SessionStore
 from ..signal_lint import flatten_markdown
 from . import AGENT_DECLINED_REPLY, AGENT_NO_ANSWER_REPLY, ALLOW_UNCACHED, PermissionCallback, PermissionRequest
@@ -119,8 +119,12 @@ EXIT_POLL = 0.25  # seconds between checks that the agent process is alive
 STDERR_CHUNK = 65536
 
 
-class AgentExited(RuntimeError):
+class AgentExited(LogSafe, RuntimeError):
     pass
+
+
+class AgentStartError(LogSafe, RuntimeError):
+    """The agent can't be started or its session not be reopened."""
 
 
 def _connection_errors() -> tuple[type[BaseException], ...]:
@@ -136,11 +140,11 @@ def _connection_errors() -> tuple[type[BaseException], ...]:
 CONNECTION_ERRORS = _connection_errors()
 
 
-class SharedCwdError(RuntimeError):
+class SharedCwdError(LogSafe, RuntimeError):
     """agent.shared_cwd is not a private directory of this user's: not used."""
 
 
-class PermissionModeError(RuntimeError):
+class PermissionModeError(LogSafe, RuntimeError):
     """The session can't be put in a mode that asks before using tools."""
 
 
@@ -152,8 +156,8 @@ def no_new_privs(command: list[str]) -> list[str]:
     from bwrap.) No setpriv: the agent doesn't start."""
     setpriv = shutil.which("setpriv")
     if not setpriv:
-        raise RuntimeError("setpriv (util-linux) is not installed; hollerback starts the agent under "
-                           "setpriv --no-new-privs")
+        raise AgentStartError("setpriv (util-linux) is not installed; hollerback starts the agent under "
+                              "setpriv --no-new-privs")
     return [setpriv, "--no-new-privs", "--", *command]
 
 
@@ -976,7 +980,7 @@ class AcpStdioBackend:
             # fail closed for this session, but don't block the conversation:
             # a new session gets its own chance at the prompting mode
             log.warning("Resumed session %s can't be put in the prompting mode (%s); "
-                        "starting a new one for %s", stored, error_text(e), conversation)
+                        "starting a new one for %s", stored, agent_error(e), conversation)
             await self._forget(conversation, stored)
             return None
         self._reopen_failures.pop(conversation, None)
@@ -988,12 +992,12 @@ class AcpStdioBackend:
         n = self._reopen_failures.get(conversation, 0) + 1
         if n >= REOPEN_ATTEMPTS:
             log.warning("Could not reopen session %s for %s after %d tries (%s); starting a new one",
-                        stored, conversation, n, error_text(error))
+                        stored, conversation, n, agent_error(error))
             self._reopen_failures.pop(conversation, None)
             await self._forget(conversation, stored)
             return None
         self._reopen_failures[conversation] = n
-        raise RuntimeError(f"could not reopen the agent session ({error}); try again") from error
+        raise AgentStartError(f"could not reopen the agent session ({agent_error(error)}); try again") from error
 
     async def _enter_owner_mode(self, conn, sid: str, conversation: str) -> bool:
         """G8.5: put a group's session in the owner's mode for the owner's
@@ -1029,7 +1033,7 @@ class AcpStdioBackend:
             await conn.set_session_mode(session_id=sid, mode_id=own_mode)
             restored = True
         except Exception as e:
-            log.error("Could not put session %s back in mode %r after the owner's turn (%s)", sid, own_mode, error_text(e))
+            log.error("Could not put session %s back in mode %r after the owner's turn (%s)", sid, own_mode, agent_error(e))
         finally:
             if not restored:
                 # no awaits here: this must also hold while being cancelled
@@ -1086,7 +1090,7 @@ class AcpStdioBackend:
             await conn.set_session_mode(session_id=session_id, mode_id=wanted)
             return
         except Exception as e:
-            log.error("Could not set session %s back to %r (%s): dropping the session", session_id, wanted, error_text(e))
+            log.error("Could not set session %s back to %r (%s): dropping the session", session_id, wanted, agent_error(e))
         # fail closed: stop the turn and forget the session, so the next
         # message starts a new one in the prompting mode
         conversation = self._conversation_of.pop(session_id, None)
@@ -1100,7 +1104,7 @@ class AcpStdioBackend:
         try:
             await conn.cancel(session_id=session_id)
         except Exception as e:
-            log.warning("Cancel after a failed mode reset also failed: %s", error_text(e))
+            log.warning("Cancel after a failed mode reset also failed: %s", agent_error(e))
 
     def set_permission_callback(self, ask_permission: PermissionCallback | None) -> None:
         self._ask_permission = ask_permission
@@ -1158,7 +1162,7 @@ class AcpStdioBackend:
                     return cancelled  # withdrawn by cancel(): the turn is ending
                 raise
             except Exception as e:
-                log.warning("Permission request failed, denying: %s", error_text(e, tool, detail))
+                log.warning("Permission request failed, denying: %s", agent_error(e))
                 allowed = False
             finally:
                 self._asking.get(session_id, set()).discard(ask)

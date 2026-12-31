@@ -96,6 +96,12 @@ def test_first_run_setup_home_conversation_given_is_kept(home, tmp_path, monkeyp
     assert load_config(path).access.allowed_users == [C_NUM]
 
 
+def test_first_run_setup_home_conversation_asks_until_valid(home, tmp_path, monkeypatch):
+    out, path = run_setup(tmp_path, monkeypatch,
+                          [BOT, "", "", "allowlist", C_NUM, "me", "+1 202 555 0199", f" {ME} "])
+    assert load_config(path).home_conversation == ME and out.count("Not an E.164 number") == 2
+
+
 @pytest.mark.parametrize("missing", ["signal-cli", "java"])
 def test_first_run_setup_says_where_to_get_what_is_missing(home, tmp_path, missing):
     script(tmp_path, {"signal-cli": "java", "java": "signal-cli"}[missing], "exit 0")
@@ -254,6 +260,9 @@ def test_first_run_detach_restarts_a_running_unit(home, tmp_path):
      ["No systemd user session", "No medium found", "Log in as this user directly"]),
     ('[ "$2" = restart ] || exit 0; echo "Job for hollerback.service failed." >&2; echo more >&2; exit 1',
      ["systemctl --user restart failed", "Job for hollerback.service failed.", "hollerback logs"]),
+    ("echo 'Failed to connect: $XDG_RUNTIME_DIR not defined' >&2; exit 1",
+     ["No systemd user session", "Log in as this user directly"]),
+    ('echo "Unit is busy" >&2; exit 1', ["systemctl --user daemon-reload failed: Unit is busy"]),
     ("exit 4", ["systemctl --user daemon-reload failed: exit status 4"]),
 ])
 def test_first_run_detach_failure_says_what_to_do(home, tmp_path, systemctl, says):
@@ -331,7 +340,9 @@ echo 'OpenJDK Runtime Environment (build {version}+1)' >&2""")
     ("signal-cli 1.0.0", "21.0.9", "Java 25+", False, "signal-cli 1.0 needs 25+"),
     ("signal-cli 0.13.24", "21.0.9", "Java 21+", True, "signal-cli 0.13 needs 21+"),
     ("signal-cli 0.13.24", "17.0.1", "Java 21+", False, "signal-cli 0.13 needs 21+"),
-    ("garbage", "21.0.9", "Java 21+", True, "0.14 and later need Java 25"),
+    # installed, but it doesn't say what it is: only Java 25 passes
+    ("garbage", "21.0.9", "Java 25+", False, "couldn't read signal-cli's version; 0.14 and later need Java 25"),
+    ("garbage", "25.0.1", "Java 25+", True, ""),
     (None, "21.0.9", "Java 21+", True, "0.14 and later need Java 25"),
     (None, "1.8.0_402", "Java 21+", False, "0.14 and later need Java 25"),
 ])
@@ -343,6 +354,23 @@ def test_first_run_doctor_java_fits_signal_cli(home, tmp_path, monkeypatch, sign
     [(shown, (passed, detail))] = [(k, v) for k, v in doctor(tmp_path, monkeypatch).items() if "Java" in k]
     assert (shown, passed) == (label, ok) and says in detail and java_version in detail
     assert ok or "java-25-openjdk-headless" in detail
+
+
+@pytest.mark.parametrize("built_as, java_version, label, ok", [
+    ("69.0", "21.0.9", "Java 25+", False), ("69.0", "24.0.1", "Java 25+", False),
+    ("70.0", "25.0.1", "Java 26+", False), ("65.0", "17.0.1", "Java 21+", False)])
+def test_first_run_doctor_java_too_old_to_run_signal_cli(home, tmp_path, monkeypatch, built_as,
+                                                         java_version, label, ok):
+    # what signal-cli --version prints then: nothing on stdout, this on stderr
+    (tmp_path / "said").write_text(
+        "Error: LinkageError occurred while loading main class org.asamk.signal.Main\n"
+        "java.lang.UnsupportedClassVersionError: org/asamk/signal/Main has been compiled by a more recent "
+        f"version of the Java Runtime (class file version {built_as}), this version of the Java Runtime "
+        "only recognizes class file versions up to 65.0\n")
+    script(tmp_path, "signal-cli", f'while read -r line; do echo "$line" >&2; done < "{tmp_path}/said"; exit 1')
+    java(tmp_path, java_version)
+    [(shown, (passed, detail))] = [(k, v) for k, v in doctor(tmp_path, monkeypatch).items() if "Java" in k]
+    assert (shown, passed) == (label, ok) and f"the installed signal-cli needs {label[5:]}" in detail
 
 
 def test_first_run_doctor_finds_the_java_version_on_any_line(home, tmp_path, monkeypatch):
@@ -379,7 +407,11 @@ def test_first_run_doctor_home_conversation(home, tmp_path, monkeypatch):
 # ── logs ─────────────────────────────────────────────────────────────────────
 
 SECRET = "zebra quartz flamingo 4711"
-WORDS = ("zebra", "quartz", "flamingo", "4711")
+# texts that repr and JSON write in another way than they were sent
+TEXTS = (SECRET, "zebra\nquartz\nflamingo\n4711", "zebra\tquartz\tflamingo", """say "zebra" or 'quartz' \\ 4711""",
+         "зебра и кварц", "斑马和火烈鸟在河边", "🦓🦩🪨 zebra", "зебра\n🦩\n斑马火烈鸟")
+WORDS = ("zebra", "quartz", "flamingo", "4711", "зебра", "кварц", "斑马", "火烈鸟", "🦓", "🦩")
+FORMS = {form for w in WORDS for form in (w, json.dumps(w)[1:-1], ascii(w)[1:-1], repr(w.encode())[2:-1])}
 NUMBERS = (C_NUM, O_NUM)
 
 
@@ -408,7 +440,7 @@ def logged():
 
 def nothing_leaked(lines):
     for _, line in lines:
-        assert not any(w in line for w in WORDS), line
+        assert not any(w in line for w in FORMS), line
         assert not any(n[1:] in line for n in NUMBERS), line
 
 
@@ -443,7 +475,7 @@ async def test_first_run_logs_hold_no_text_and_no_number(tmp_path, monkeypatch, 
         # DMs and a group message, each with its agent turn
         await world.hear(OTHER, SECRET)
         await until(lambda: any(SECRET in t for t in world.replies(OTHER)))
-        await world.hear(OTHER, SECRET, group=GID, name=f"Call {C_NUM}")
+        await world.hear(OTHER, SECRET, group=GID, name=f"Call {C_NUM[1:]}")
         await until(lambda: any(SECRET in t for t in world.replies("group:" + GID)))
         await until(lambda: sum(SECRET in line for line in events) >= 2)
 
@@ -459,6 +491,16 @@ async def test_first_run_logs_hold_no_text_and_no_number(tmp_path, monkeypatch, 
         await world.hear(OWNER, f"blurt {SECRET}")
         await until(lambda: said(logged, "Agent turn failed") and said(logged, "agent stderr"))
 
+        # the same with texts that errors write escaped, and an agent error
+        # that quotes what was said in earlier turns
+        for i, text in enumerate(TEXTS):
+            await world.hear(OWNER, f"blurt {text}")
+            await world.hear(OTHER, text)
+            await until(lambda: len(said(logged, "Agent turn failed")) == i + 2 and world.idle(OTHER))
+        for i, how in enumerate(("json", "repr", "plain")):
+            await world.hear(OWNER, f"recall {how}")
+            await until(lambda: len(said(logged, "Agent turn failed")) == len(TEXTS) + i + 2)
+
         # MCP: sends, reads, a request that doesn't validate
         session, _ = await rpc(http, KEY_B, "initialize", {
             "protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}})
@@ -469,7 +511,8 @@ async def test_first_run_logs_hold_no_text_and_no_number(tmp_path, monkeypatch, 
 
         async def sends():
             for to in (C_NUM, OTHER):
-                await tool("send_signal_message", phone_number=to, message=SECRET)
+                for text in TEXTS:
+                    await tool("send_signal_message", phone_number=to, message=text)
             await tool("send_group_message", group_id=GID, message=SECRET)
             await tool("send_signal_message", phone_number=C_NUM, message=f"# {SECRET}")
             await http.post("/send", json={"phone_number": C_NUM, "message": SECRET},
@@ -479,6 +522,7 @@ async def test_first_run_logs_hold_no_text_and_no_number(tmp_path, monkeypatch, 
         assert SECRET in str(await tool("get_messages"))
         await tool("send_signal_message", phone_number="+12025550177", message=SECRET)
         await tool("send_signal_message", phone_number=SECRET, message=SECRET)
+        await tool(f"no such tool, '{SECRET}': 'x'", message=SECRET)
         r = await http.post("/mcp", headers={
             "Authorization": f"Bearer {KEY_B}", "Accept": "application/json, text/event-stream",
             "mcp-session-id": session}, json={
@@ -494,8 +538,15 @@ async def test_first_run_logs_hold_no_text_and_no_number(tmp_path, monkeypatch, 
                      signal.list_groups):
             call.side_effect = refuse
         await sends()
-        await world.hear(OTHER, SECRET)
-        await until(lambda: world.idle(OTHER))
+
+        async def refuse_in_json(*args, **kwargs):
+            raise RuntimeError(f"signal-cli send error: {json.dumps(args)}")
+        for call in (signal.send, signal.send_group, signal.send_read_receipt):
+            call.side_effect = refuse_in_json
+        await sends()
+        for text in TEXTS:
+            await world.hear(OTHER, text)
+            await until(lambda: world.idle(OTHER))
         await world.hear(OWNER, f"write /tmp/{SECRET}")
         await until(lambda: said(logged, "Could not send a permission request") and world.idle(OWNER))
     finally:
@@ -510,11 +561,12 @@ async def test_first_run_logs_hold_no_text_and_no_number(tmp_path, monkeypatch, 
     size = len(SECRET)
     masked = f"number ending {C_NUM[-2:]}"
     assert said(logged, f"Signal ← {masked}: {size} characters")
-    assert said(logged, f'Signal ← {masked} in group "Call (number ending {C_NUM[-2:]})": {size} characters')
+    assert said(logged, f'Signal ← {masked} in group "Call {'#' * 11}": {size} characters')
     assert said(logged, f"MCP → Signal {masked}: {size} characters (agent b; contacts)")
     assert said(logged, f"MCP → Signal group {GID[:8]}…: {size} characters (agent b; group:{GID}, groups)")
     assert said(logged, "MCP send failed: RuntimeError (agent b; contacts)")
-    assert said(logged, "Failed to validate request")
+    assert said(logged, "Failed to validate request") and said(logged, "Tool '…' not listed")
+    assert said(logged, f"Agent turn failed for {OWNER}: RequestError -32603 (internal error)")
 
 
 async def test_first_run_logs_pairing(tmp_path, logged):
@@ -538,6 +590,168 @@ async def test_first_run_logs_pairing(tmp_path, logged):
     assert said(logged, "0.1.x pairing approval for number ending 12 claimed")
     nothing_leaked(logged)
     assert not said(logged, ME[1:])
+
+
+@pytest.mark.parametrize("text", TEXTS)
+@pytest.mark.parametrize("form", [str, repr, json.dumps, lambda x: repr(x.encode())])
+async def test_first_run_logs_errors_that_quote(tmp_path, monkeypatch, logged, text, form):
+    """Each place that logs an error of handling a text knows that text."""
+    from hollerback import agent_router
+    from hollerback.agent_permissions import PermissionBroker
+    from hollerback.pairing import PairingFileError
+    from hollerback.signal_client import SignalClient
+    from test_agent_backend import FakeBackend
+    from test_gateway import mock_signal, msg
+
+    async def quoting(*args, **kwargs):
+        # the text it was given, or for a receipt the one it is about
+        given = args[-1] if isinstance(args[-1], str) else text
+        raise RuntimeError(f"refused: {form(given)}")
+
+    def quoting_text(*args, **kwargs):
+        raise PairingFileError(f"refused: {form(text)}")
+
+    # a receipt, a pairing reply (the code too), a pairing code that can't be
+    # made, the trust check, a group message that can't be read
+    gw = build_gateway(tmp_path, dm_policy="pairing", allowed_users=[O_NUM])
+    gw._signal = mock_signal()
+    gw._signal.send.side_effect = gw._signal.send_read_receipt.side_effect = quoting
+    await gw._handle(msg(O_NUM, text, ts=1))
+    await gw._handle(msg(C_NUM, text, ts=2))
+    [code] = gw._pairing._pending
+    assert not [x for x in said(logged, "Could not send a reply") if code in x]
+    grouped = msg(O_NUM, text, ts=6)
+    grouped.group_id = GID
+    with monkeypatch.context() as m:  # a receipt for a group message, a status report
+        m.setattr("hollerback.groups.addressed_text", lambda *a: text)
+        m.setattr(gw, "_admit_group", AsyncMock(return_value=True))
+        before = len(said(logged, "Could not send read receipt"))
+        await gw._handle(grouped)
+        assert len(said(logged, "Could not send read receipt")) == before + 1
+        m.setattr(gw, "_is_status", lambda *a: True)
+        m.setattr(gw, "_status_report", lambda *a: SECRET)
+        await gw._handle(msg(O_NUM, "status", ts=7))
+    with monkeypatch.context() as m:
+        m.setattr(gw._pairing, "request_code", quoting_text)
+        await gw._handle(msg(ME, text, ts=3))
+        m.setattr(gw._trust, "is_trusted", quoting_text)
+        await gw._handle(msg(C_NUM, text, ts=4))
+        m.setattr("hollerback.groups.addressed_text", quoting_text)
+        await gw._handle(grouped)
+
+    # an agent's reply and a progress note
+    monkeypatch.setattr(agent_router, "PROGRESS_NOTE", text)
+    fake = FakeBackend(hold=True)
+    gate = fake.gates[(OTHER, text)] = asyncio.Event()
+    router = agent_router.AgentRouter(fake, quoting, send_note=quoting, progress_after=0.01,
+                                      progress_every=0, progress_max=1)
+    router.submit(OTHER, text)
+    await until(lambda: said(logged, "Progress note for"))
+    gate.set()
+    await until(lambda: said(logged, "Could not send agent reply"))
+    await router.stop()
+
+    # the broker's notice to the owner
+    await PermissionBroker(OWNER, quoting, timeout=1)._send_notice(text)
+
+    # the hook after a send
+    client = SignalClient(BOT)
+    client._rpc = AsyncMock(return_value={"result": {"timestamp": 1}})
+    client.on_send = quoting_text
+    await client.send(C_NUM, text)
+    await client.close()
+
+    nothing_leaked(logged)
+    for line in ("Could not send read receipt to number ending 11: RuntimeError",
+                 "Could not send a reply to number ending 12: RuntimeError",
+                 "Could not send a reply to number ending 11: RuntimeError",
+                 "Cannot issue a pairing code for number ending 99: PairingFileError",
+                 "Trust check failed for number ending 12, dropping message: PairingFileError",
+                 "Cannot read a group message, dropping it: PairingFileError",
+                 f"Progress note for {OTHER} failed: RuntimeError",
+                 f"Could not send agent reply to {OTHER}: RuntimeError",
+                 "Could not send a notice to the owner: RuntimeError",
+                 "on_send hook failed: PairingFileError"):
+        assert said(logged, line), line
+
+
+async def test_first_run_logs_mask_numbers_from_signal_cli(logged):
+    from hollerback.signal_client import SignalClient, parse_envelope
+    client = SignalClient(BOT)
+    client._rpc = AsyncMock(return_value={"error": {
+        "message": f"Unregistered user {C_NUM}, 1 (202) 555-0111"}})
+    await client.send_read_receipt(OTHER, [1])
+    await client.fetch_own_aci()
+    await client.close()
+    for aci in ({}, {"sourceUuid": "nonsense"}):
+        assert parse_envelope({"sourceNumber": C_NUM, "dataMessage": {"message": SECRET}, **aci}, BOT) is None
+    nothing_leaked(logged)
+    assert not said(logged, "555-0111")
+    assert said(logged, "sendReceipt error") and said(logged, "Could not look up the gateway's own Signal ACI")
+    assert said(logged, "without sourceUuid (sender: number ending 12)")
+    assert said(logged, "malformed sourceUuid (sender: number ending 12)")
+
+
+async def test_first_run_unexpected_error_in_a_message_task(tmp_path, fake_signal, monkeypatch, logged):
+    import gc
+
+    from test_gateway import msg
+    gw = build_gateway(tmp_path)
+
+    async def broken(m):
+        raise ValueError(f"{m.text} from {C_NUM}")
+    monkeypatch.setattr(gw, "_handle", broken)
+    fake_signal.inbound = [msg("+1111", SECRET, ts=7)]
+    stop = asyncio.Event()
+    run = asyncio.create_task(gw.run(stop))
+    await until(lambda: said(logged, "Handling a message failed: ValueError"))
+    assert not gw._tasks
+    stop.set()
+    await asyncio.wait_for(run, 10)
+    gc.collect()  # when asyncio reports an exception nobody retrieved
+    nothing_leaked(logged)
+    assert not said(logged, "never retrieved")
+
+
+@pytest.mark.parametrize("name", ["Call 12025550112", "Call +1 202 555 0112", "Call (202) 555-0112", "202.555.0112"])
+def test_first_run_logged_group_name(name):
+    from hollerback.gateway import _logged_name
+    shown = _logged_name(name + '\nx "y"')
+    assert not re.search(r"\d", shown) and "\n" not in shown and shown.count('"') == 2
+    assert _logged_name("Barry 2nd") == '"Barry 2nd"' and _logged_name(None) == _logged_name("") == "(unnamed)"
+
+
+def test_first_run_mask_numbers():
+    for number in (C_NUM, C_NUM[1:], "+1 202 555 0112", "(202) 555-0112", "1 (202) 555-0112", "202.555.0112",
+                   "%2B12025550112", "+1\u00a0202\u2011555\u20110112", "+1%20202%20555%200112"):
+        assert logsafe.mask_numbers(f"user {number}: gone") == "user (number ending 12): gone", number
+    for other in ("port 7322", "127.0.0.1:8080", "192.168.100.100", OWNER, "12345678-1234-4123-8123-123456789012",
+                  "HTTP 503", "[Errno 111]"):
+        assert logsafe.mask_numbers(f"at {other} now") == f"at {other} now"
+
+
+def test_first_run_quiet_libraries_clamps_debug(monkeypatch):
+    # with only the root logger at DEBUG, as `start --log-level DEBUG` has it
+    root, names = logging.getLogger(), ("mcp", "acp", "sse_starlette", "websockets")
+    before = {logger: logger.level for logger in (root, *map(logging.getLogger, names))}
+    try:
+        for level, wanted in ((logging.WARNING, logging.WARNING), (logging.DEBUG, logging.INFO)):
+            for logger in before:
+                logger.setLevel(level if logger is root else logging.NOTSET)
+            logsafe.quiet_libraries()
+            assert {logging.getLogger(n + ".some.module").getEffectiveLevel() for n in names} == {wanted}
+    finally:
+        for logger, level in before.items():
+            logger.setLevel(level)
+
+
+async def test_first_run_starting_an_agent_quiets_its_libraries(tmp_path, monkeypatch):
+    monkeypatch.setattr(logging.getLogger("acp.connection"), "filters", [])
+    backend = AcpStdioBackend(["/nonexistent/agent"], cwd=tmp_path)
+    with pytest.raises(Exception):
+        await asyncio.wait_for(backend.start(), 30)
+    await backend.close()
+    assert logging.getLogger("acp.connection").filters
 
 
 def test_first_run_building_the_mcp_server_quiets_its_libraries(tmp_path, monkeypatch):
@@ -575,6 +789,123 @@ def test_first_run_error_text():
     assert logsafe.error_text(RuntimeError(f"bad: {SECRET[:20]}..."), "hey " + SECRET) == "RuntimeError"
     assert logsafe.error_text(RuntimeError("can't send 'hi'"), "hi") == "RuntimeError"
     assert logsafe.error_text(RuntimeError("nothing"), "hi") == "nothing"
+    # however the error writes it, and also as a piece of a longer message
+    for text in TEXTS + ("你好", "🦩", "a\nb"):
+        for form in (str, repr, json.dumps, ascii, lambda x: repr(x.encode()), lambda x: repr(json.dumps(x)),
+                     lambda x: json.dumps({"a": [json.dumps(x)]})):
+            e = RuntimeError(f"bad: {form(text)}!")
+            assert logsafe.error_text(e, text) == "RuntimeError", form(text)
+            if len(text) >= 9:
+                assert logsafe.error_text(e, f"hey {text} you") == "RuntimeError", form(text)
+
+
+def test_first_run_agent_error():
+    from acp import RequestError
+
+    from hollerback.backends.acp_stdio import AgentExited, PermissionModeError
+    for e, shown in (
+            (RequestError(-32603, SECRET, {"x": SECRET}), "RequestError -32603 (internal error)"),
+            (RequestError(-32000, SECRET), "RequestError -32000 (authentication required)"),
+            (RequestError(-32050, SECRET), "RequestError -32050"),
+            (RequestError(int(C_NUM[1:]), SECRET), "RequestError"), (RequestError(SECRET, SECRET), "RequestError"),
+            (RuntimeError(SECRET), "RuntimeError"), (OSError(SECRET), "OSError"), (OSError(SECRET, SECRET), "OSError"),
+            (AgentExited("the agent process exited"), "the agent process exited"),
+            (PermissionModeError("set agent.permission_mode"), "set agent.permission_mode"),
+            (FileNotFoundError(2, SECRET, "/opt/agent"), "FileNotFoundError: No such file or directory: /opt/agent")):
+        assert logsafe.agent_error(e) == shown
+
+
+async def test_first_run_agent_errors_everywhere(tmp_path, monkeypatch, logged):
+    """The agent's errors outside a turn's own: cancelling, closing, setting
+    a mode, reopening a session. None quotes what the agent knows."""
+    from acp import RequestError
+
+    from hollerback.agent_router import AgentRouter
+    from hollerback.backends.sandbox import SandboxedBackend
+    from test_agent_backend import FakeBackend
+    error = RequestError(-32603, f"history: {SECRET}")
+
+    async def fail(*args, **kwargs):
+        raise error
+    monkeypatch.setattr("hollerback.agent_router.CANCEL_GRACE", 0.01)
+    monkeypatch.setattr("hollerback.agent_router.STOP_GRACE", 0.05)
+    fake = FakeBackend(hold=True)
+    fake.cancel = fake.close = fail
+    router = AgentRouter(fake, fail, busy="cancel")
+    router.submit(OTHER, "one")
+    await until(lambda: fake.prompts)
+    router.submit(OTHER, "two")
+    await until(lambda: len(fake.prompts) == 2)
+    await router.stop()
+
+    b = AcpStdioBackend(["agent"], cwd=tmp_path)
+    conn = AsyncMock()
+    conn.set_session_mode.side_effect = conn.cancel.side_effect = error
+    await b._restore_mode(conn, "s1", "default")
+    await b._leave_owner_mode(conn, "s2", OTHER)
+    for _ in range(2):
+        with pytest.raises(RuntimeError, match="could not reopen") as caught:
+            await b._reopen_failed(OTHER, "s3", error)
+        assert SECRET not in str(caught.value) and "-32603" in str(caught.value)
+    assert await b._reopen_failed(OTHER, "s3", error) is None
+
+    # a resumed session that can't be put in its mode, and a permission
+    # question that fails
+    from hollerback.session_map import SessionStore
+    b = AcpStdioBackend(["agent"], cwd=tmp_path, session_store=SessionStore(tmp_path / "sessions.json"),
+                        ask_permission=fail)
+    await b._remember(OTHER, "s4")
+    b._can_resume, b._set_mode = True, fail
+    b._check_cwd = lambda conversation: None
+    assert await b._reopen(AsyncMock(), OTHER) is None
+    b._conversation_of["s5"], b._collecting["s5"] = OTHER, []
+    from acp.schema import ToolCallUpdate
+    await b._answer_permission("s5", ToolCallUpdate(tool_call_id="t", title="Write", kind="edit"), [])
+
+    boxed = SandboxedBackend.__new__(SandboxedBackend)
+    boxed._shared, boxed._owner_backend = fake, None
+    await boxed.close()
+
+    nothing_leaked(logged)
+    shown = "RequestError -32603 (internal error)"
+    for line in (f"Agent cancel failed for {OTHER}: {shown}", f"Agent cancel failed for {OTHER} during shutdown: {shown}",
+                 f"Agent backend close failed: {shown}", f"back to 'default' ({shown}): dropping",
+                 f"Cancel after a failed mode reset also failed: {shown}", f"after the owner's turn ({shown})",
+                 f"can't be put in the prompting mode ({shown})", f"Permission request failed, denying: {shown}",
+                 f"after 3 tries ({shown})", f"Closing an agent backend failed: {shown}"):
+        assert said(logged, line), line
+
+
+def test_first_run_trace_names_causes_and_members():
+    def inner():
+        raise KeyError(SECRET)
+
+    def outer():
+        try:
+            inner()
+        except KeyError as e:
+            raise ValueError(SECRET) from e
+
+    def handling():
+        try:
+            inner()
+        except KeyError:
+            raise TypeError(SECRET)
+    errors = []
+    for f in (outer, handling):
+        try:
+            f()
+        except Exception as e:
+            errors.append(e)
+    shown = logsafe.trace(ExceptionGroup(SECRET, errors))
+    for part in ("ExceptionGroup", "one of its errors: ValueError", "caused by: KeyError", "in outer", "in inner",
+                 "one of its errors: TypeError", "raised while handling: KeyError", "in handling"):
+        assert part in shown, part
+    assert SECRET not in shown
+    loop = ValueError(SECRET)
+    loop.__cause__ = TypeError(SECRET)
+    loop.__cause__.__cause__ = loop
+    assert logsafe.trace(loop).count("ValueError") == 1
 
 
 def test_first_run_channel_error_has_no_text(caplog):
@@ -595,16 +926,16 @@ async def test_first_run_agent_stderr(tmp_path, caplog):
     # start); afterwards only its length, whichever conversation it was
     caplog.set_level(logging.DEBUG)
     agent = tmp_path / "agent.py"
-    agent.write_text(f"import runpy, sys\nprint('please log in', file=sys.stderr, flush=True)\n"
+    agent.write_text(f"import runpy, sys\nprint('please log in, {C_NUM}', file=sys.stderr, flush=True)\n"
                      f"sys.argv = [{FAKE_AGENT!r}]\nrunpy.run_path({FAKE_AGENT!r}, run_name='__main__')\n")
     backend = AcpStdioBackend([sys.executable, str(agent)], cwd=tmp_path)
     await asyncio.wait_for(backend.start(), 30)
     try:
-        await until(lambda: "agent stderr: please log in" in caplog.text)
+        await until(lambda: "agent stderr: please log in, (number ending 12)" in caplog.text)
         with pytest.raises(Exception):
             await asyncio.wait_for(backend.prompt("aci-1", f"blurt {SECRET}"), 30)
         await until(lambda: "agent stderr: " in caplog.text.split("please log in", 1)[1])
-        assert SECRET not in caplog.text
+        assert SECRET not in caplog.text and C_NUM not in caplog.text
     finally:
         await backend.close()
 
