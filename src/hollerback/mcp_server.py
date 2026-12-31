@@ -31,7 +31,8 @@ from mcp.server.auth.provider import AccessToken
 from mcp.server.auth.settings import AuthSettings
 from mcp.server.fastmcp import FastMCP
 
-from .agents import AgentRegistry, Standing, agent_answers, agent_hears, conversation_classes, standing
+from .agents import (AgentRegistry, Standing, agent_answers, agent_hears, conversation_classes, rights_in,
+                     scope_classes, standing)
 from .channel_typing import GROUP_PREFIX
 from .config import AgentEntry
 from .signal_lint import detect_structural_markdown
@@ -80,6 +81,9 @@ class Identity(TypedDict):
 
 
 _SEQ = re.compile(r"[0-9]{1,18}")
+# /whoami's ?conversation=: an account as signal-cli writes one (the shape
+# trust, pairing and profiles take for an ACI)
+_ACI_SHAPE = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
 _ID_SHAPE = re.compile(r"[0-9a-f]{1,32}-[0-9]{1,18}")
 
 
@@ -607,7 +611,8 @@ def build_mcp_server(
     async def _refuse(request, sends: bool = False):
         """Host/Origin check (as FastMCP does for /mcp), then the agent key.
         Returns (the calling agent, None), or (None, an error response). For
-        a route that sends, the first is _caller's pair: (agent, answering)."""
+        a route that sends, and for /whoami, which says what a send would
+        get, the first is _caller's pair: (agent, answering)."""
         from starlette.responses import JSONResponse
         rejected = await _transport_security.validate_request(request, is_post=request.method == "POST")
         if rejected is not None:
@@ -713,6 +718,60 @@ def build_mcp_server(
 
         return JSONResponse({"success": channel_typing.start(conversation, int(ev_seq), still_allowed),
                              "error": None})
+
+    def _asked_conversation(values: list[str]) -> dict | None:
+        """/whoami's ?conversation= as the keywords the rules in agents.py
+        take, or None if it is malformed: anything but exactly one value that
+        is an ACI (8-4-4-4-12 hex digits; agents.py classes it without case) or `group:`
+        and a group id of at least one character with no white space or
+        control character (ids keep their case; a base64 "+" that was not
+        percent-encoded arrives as a space, and is refused here instead of
+        being answered for another group). A phone number is malformed: only
+        an account says which class a DM has."""
+        if len(values) != 1:
+            return None
+        [value] = values
+        if _ACI_SHAPE.fullmatch(value):
+            return {"account": value}
+        group_id = value[len(GROUP_PREFIX):] if value.startswith(GROUP_PREFIX) else ""
+        if group_id and not any(ch.isspace() or not ch.isprintable() for ch in group_id):
+            return {"group_id": group_id}
+        return None
+
+    @mcp.custom_route("/whoami", methods=["GET"])
+    async def whoami_route(request):
+        """What the calling key is allowed (G9.8), so that a client can stay
+        quiet instead of being refused: {"name", "hears", "answers" (lists of
+        classes; ["all"] for an entry without the field), "owner_dm"}, where
+        owner_dm is {"hears", "may_answer", "answerer"} for the DM of
+        access.owner, or null if that is unset. ?conversation=<ACI or
+        group:<id>> adds "conversation", the same three for that conversation;
+        400 if it is malformed (_asked_conversation). Requires an agent key
+        and passes the Host/Origin check, as /events does.
+
+        Answered from the key's entry, `answering` and the conversation's
+        classes alone: nothing is looked up (trust, contacts, groups,
+        signal-cli), so it can't say whether a conversation exists or is
+        trusted. Nothing is logged, and the answer has no part of the query."""
+        from starlette.responses import JSONResponse
+        # the entry and the answering of one reading of config.yaml, as it is
+        # now (in a thread), as for a send: may_answer is what a send would get
+        caller, refused = await _refuse(request, sends=True)
+        if refused is not None:
+            return refused
+        agent, answering = caller
+        asked = None
+        if "conversation" in request.query_params:
+            asked = _asked_conversation(request.query_params.getlist("conversation"))
+            if asked is None:
+                return JSONResponse({"error": "conversation must be one ACI or group:<group id>"},
+                                    status_code=400)
+        body = {"name": agent.name, "hears": scope_classes(agent.hears),
+                "answers": scope_classes(agent.answers),
+                "owner_dm": rights_in(agent, answering, owner, account=owner) if owner else None}
+        if asked is not None:
+            body["conversation"] = rights_in(agent, answering, owner, **asked)
+        return JSONResponse(body, headers={"Cache-Control": "no-store"})
 
     @mcp.custom_route("/events", methods=["GET"])
     async def inbound_events(request):

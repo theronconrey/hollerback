@@ -405,6 +405,10 @@ class Gateway:
             host=self._mcp_host,
             port=self._mcp_port,
             log_level="warning",
+            # no request lines at any log level: a request's path has its
+            # query, and /whoami's names a conversation (G9.8). (They were
+            # INFO lines, so `warning` above already left them out.)
+            access_log=False,
             timeout_graceful_shutdown=MCP_SHUTDOWN_GRACE,
         )
         server = _mcp_server_class()(config)
