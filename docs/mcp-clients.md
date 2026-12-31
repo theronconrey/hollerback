@@ -255,7 +255,45 @@ For each class it removed, "now" is the next `answering` entry that covers it (`
 - The new file is written beside the old one, checked the way the gateway loads it, and only then renamed over it, with the old file's permissions. If the check or the write fails, the old file is left as it was and the command exits with an error. A `config.yaml` that is a symlink stays one; the file it points to is replaced.
 - A running gateway re-reads the file, so the key is refused from its next request, with no restart. Don't edit `config.yaml` by hand while the command runs: it reads the file, changes it and writes it back without a lock.
 
-There is no command to switch a key back on yet: remove `enabled: false` from its entry, and add its `answering` entries again, by hand.
+`hollerback enable <name>` makes a key, or switches one back on, with its rights and a key file. For the Pi extension:
+
+```
+$ hollerback enable pi
+Nobody is assigned to owner now: the agent backend (acp-stdio) answers there, and every enabled key whose answers covers it may send.
+Make pi the answerer of owner? Then only pi answers there: other keys' sends are refused and the agent backend stays out [y/N]: y
+Enabled pi: a new mcp.agents entry with a new key.
+Rights: hears owner; answers owner; answerer of owner.
+owner: pi is the answerer now (nobody was assigned). Other keys' sends there are refused and the agent backend stays out.
+Key file: /home/you/.config/hollerback/agent-keys/pi.key (mode 0600, written). The key is not shown; it is a secret, like config.yaml.
+Rewrote /home/you/.config/hollerback/config.yaml: every other value is kept, comments are not. A running gateway follows without a restart.
+
+Next, in Pi: the extension (integrations/pi) takes three settings, as environment variables or as lines of ~/.config/hollerback/pi.env (a file of yours, mode 0600):
+    HOLLERBACK_PI_URL=http://127.0.0.1:7322
+    HOLLERBACK_PI_OWNER_ACI=aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa
+    HOLLERBACK_PI_KEY_FILE=/home/you/.config/hollerback/agent-keys/pi.key
+The key file's path goes there, not the key. Then start Pi, or /reload a running session.
+```
+
+It adds the entry to `mcp.agents` with a new key (32 random bytes, written as 43 base64url characters) and `enabled: true`, or, for a name that already has an entry, sets `enabled: true` and leaves its key alone: an existing key is never replaced. The command never prints a key. It shows the rights the key has afterwards and what to do on the client's side.
+
+hollerback knows two integrations by name:
+
+| Name | Hears | Answers | Answerer |
+|------|-------|---------|----------|
+| `pi` | `owner` | `owner` | asks to be the answerer of `owner` (your own DM), and is not enabled without it |
+| `claude-channel` | `all` | `all` | none |
+
+- **Any other name** is a key of your own. A new one needs both `--hears` and `--answers`: conversation classes separated by commas (`--hears owner,groups`; the option may also be repeated), or `nothing` for a key that hears or sends nowhere. `hollerback enable cursor --hears all --answers nothing` makes a key that reads everything and sends nowhere.
+- **An entry that already exists keeps its rights**, also when its name is `pi` or `claude-channel` and its rights differ from the table (the command says so). `--hears` or `--answers` replaces that list on an existing entry; the other is left as it is. Rights that would leave the key the answerer of a class it may no longer send to are refused.
+- **Names** are 1 to 32 characters: lower-case letters, digits and hyphens, starting with a letter or digit. `backend` is not a key. An entry whose name doesn't fit (made by hand) can't be switched on with this command; edit `config.yaml`.
+- **The answerer question.** `enable` never changes who answers without a yes. For `pi` it says who answers your DM now (a key, the agent backend, or nobody in particular) and asks. `--answerer` says yes and `--no-answerer` says no without a prompt; without a terminal and without either option the command changes nothing and exits with an error naming them. A yes sets `answering: {owner: pi}`, replacing the `owner` entry if there was one. A no for `pi` changes nothing at all: no entry, no key file. If `pi` is the answerer already, nothing is asked. `--answerer` for a name that doesn't ask to be an answerer is refused: add its `answering` entries by hand.
+- **`hollerback enable pi` needs `access.owner`.** Without it the command is refused: set `access.owner` to your Signal account ID, restart, and run it again.
+- **The key file** is `agent-keys/<name>.key` in the directory of the `config.yaml` in use: `~/.config/hollerback/agent-keys/<name>.key`, or beside the file given with `--config`. It holds the key and nothing else, with mode 0600, in a directory with mode 0700: the directory is created that way, and one that exists with another mode is set to 0700 (the command says so). A key file or key directory that is a symlink, belongs to another user, or is not a file or directory, is refused and nothing is written. `config.yaml` is what the gateway reads: when the entry exists, the file is written from the entry's key, replacing a file with other content or another mode.
+- **All or nothing.** The key is first written under a temporary name in the key directory, then `config.yaml` is replaced (checked as the gateway loads it, as `hollerback disable` does), then the key file is renamed into place. If the key can't be written, `config.yaml` is not touched; if `config.yaml` can't be written, no key file is left and the directory is as it was. A refusal writes nothing.
+- On a config that still has the single `mcp.secret`, that key is first written out as the entry `default` with the same key, so the client using it keeps working.
+- `config.yaml` is rewritten only when something in it changes, with the same rules as `hollerback disable`: every other value and the order are kept, **comments and layout are not**. A running gateway accepts the key from its next request.
+
+For `claude-channel` the next step is the `.mcp.json` entry: `hollerback channel --agent claude-channel` reads the key from `config.yaml` itself, so the key file is not used by it. For a name of your own it is the `Authorization: Bearer` header, read from the key file with `$(cat ...)`.
 
 **What multi-agent does and doesn't do today:**
 - ✅ Coexistence - multiple agents connect without stepping on each other.

@@ -253,7 +253,7 @@ This page gets you installed and running. The rest is in these guides:
 | Guide | What's in it |
 |-------|--------------|
 | [Pairing, groups and guests](docs/trust.md) | Who can reach the gateway: pairing codes, the allowlist, Signal groups, and guests you trust only in groups you share |
-| [Connecting an MCP client](docs/mcp-clients.md) | Claude CLI, Goose Desktop, Cursor and others; the Claude Code channel, which pushes messages into a running session; several agents on one number; the tools they get |
+| [Connecting an MCP client](docs/mcp-clients.md) | Claude CLI, Goose Desktop, Cursor and others; the Claude Code channel, which pushes messages into a running session; several agents on one number, and giving each its own key and rights with `hollerback enable`, `hollerback disable` and `hollerback integrations`; the tools they get |
 | [Agent backends](docs/agent-backends.md) | Letting claude-agent-acp or Goose answer on its own: conversations, approving tool use from your phone, progress notes, `status`, your DM and everyone else's, trust profiles |
 | [Sandbox](docs/sandbox.md) | The bubblewrap sandbox every conversation except your own DM runs in: what to install, what it can see and reach, its login |
 | [Security posture](docs/security.md) | What hollerback trusts, what it protects and what is left to you |

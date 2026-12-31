@@ -981,6 +981,78 @@ def disable_cmd(ctx, name):
                    "A running gateway follows without a restart.")
 
 
+def _can_ask() -> bool:
+    """Whether a question can be put to a person: stdin is a terminal."""
+    return sys.stdin.isatty()
+
+
+@cli.command("enable")
+@click.argument("name")
+@click.option("--hears", multiple=True, metavar="CLASSES",
+              help="The conversations the key is shown: owner, contacts, groups, group:<id>, all, "
+                   "separated by commas (or repeat the option); `nothing` for none.")
+@click.option("--answers", multiple=True, metavar="CLASSES",
+              help="The conversations the key may send to; same words as --hears.")
+@click.option("--answerer/--no-answerer", "answerer", default=None,
+              help="Answer the question an integration that wants to be an answerer asks "
+                   "(pi: of your own DM), without a prompt.")
+@click.pass_context
+def enable_cmd(ctx, name, hears, answers, answerer):
+    """Make or switch on an agent key, with its rights and a key file.
+
+    NAME is a known integration (pi, claude-channel) or any mcp.agents name;
+    a new name of your own needs --hears and --answers, an existing entry
+    keeps its rights and its key. The key goes to agent-keys/NAME.key beside
+    config.yaml (mode 0600) and is never printed. A running gateway follows
+    at once. config.yaml is rewritten: every value is kept, comments are not."""
+    from .integrations import (ConfigEditError, KeyFileNotPlaced, Refused, answered_now, check_key_place,
+                               check_name, enable, enabled_lines, parse_scope, plan_enable, show)
+    config_path = ctx.obj["config_path"]
+
+    def refuse(text):
+        click.echo(f"{text} Nothing was changed.", err=True)
+        sys.exit(1)
+
+    try:
+        check_name(name)
+        hears, answers = parse_scope("--hears", hears), parse_scope("--answers", answers)
+    except Refused as e:
+        refuse(e)
+    cfg = _load_keys_or_exit(config_path)
+    try:
+        plan = plan_enable(cfg, name, hears, answers, answerer)
+        check_key_place(config_path, name)
+    except Refused as e:
+        refuse(e)
+    shown = show(name)
+    cls = plan.wants or plan.holds
+    if plan.wants and answerer is None:
+        click.echo(answered_now(cfg, plan))
+        if not _can_ask():
+            refuse(f"Making {shown} the answerer of {show(plan.wants)} needs your yes, and there is no "
+                   "terminal to ask on: run this again with --answerer (yes) or --no-answerer (no).")
+        answerer = click.confirm(
+            f"Make {shown} the answerer of {show(plan.wants)}? Then only {shown} answers there: other "
+            "keys' sends are refused and the agent backend stays out", default=False)
+    if cls and answerer is False and plan.needs_answerer:
+        still = (f" It stays the answerer of {show(cls)}; `hollerback disable {shown}` ends that."
+                 if plan.holds else "")
+        click.echo(f"Nothing was changed: {shown} only answers where it is the answerer of {show(cls)}, "
+                   f"so without that it is not enabled.{still}")
+        return
+    try:
+        result = enable(config_path, plan, bool(answerer))
+    except KeyFileNotPlaced as e:
+        click.echo(str(e), err=True)
+        sys.exit(1)
+    except ConfigEditError as e:
+        refuse(f"Could not enable {shown}: {e}.")
+    except Exception as e:  # the type only: the text could quote the file
+        refuse(f"Could not enable {shown} ({type(e).__name__}).")
+    for line in enabled_lines(cfg, config_path, plan, result):
+        click.echo(line)
+
+
 # ── setup ─────────────────────────────────────────────────────────────────────
 
 @cli.command()

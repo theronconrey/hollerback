@@ -402,3 +402,573 @@ def test_integrations_cli_config_kept_behind_a_symlink(tmp_path):
     assert doc(real)["mcp"]["agents"][0]["enabled"] is False
     assert without_ours(doc(link)) == without_ours(before)
     assert sorted(p.name for p in real_dir.iterdir()) == ["config.yaml"]
+
+
+# ── enable (G9.10) ───────────────────────────────────────────────────────────
+
+import base64  # noqa: E402
+
+import hollerback.cli as cli_module  # noqa: E402
+
+GROUP = "group:R3JvdXBPbmU="
+
+
+def without_pi(d):
+    d["mcp"]["agents"].pop(0)
+    d["answering"] = {"groups": "backend", "contacts": "claude-channel"}
+
+
+def pi_off(d):
+    d["mcp"]["agents"][0]["enabled"] = False
+    d["answering"] = {"groups": "backend", "contacts": "claude-channel"}
+
+
+def entry(path, name):
+    return next(e for e in doc(path)["mcp"]["agents"] if e["name"] == name)
+
+
+def keys_dir(path):
+    return path.parent / "agent-keys"
+
+
+def mode(p):
+    return stat.S_IMODE(os.lstat(p).st_mode)
+
+
+def key_file_is(path, name, key):
+    """The key file holds exactly this key, 0600, in a 0700 directory."""
+    f = keys_dir(path) / f"{name}.key"
+    return (f.read_text() == key and mode(f) == 0o600 and not f.is_symlink()
+            and mode(keys_dir(path)) == 0o700
+            and sorted(p.name for p in keys_dir(path).iterdir() if p.name.startswith(".")) == [])
+
+
+def quiet(result, path=None):
+    """No key in the output: the fixture's, nor any key the config has now."""
+    now = [e["key"] for e in doc(path)["mcp"]["agents"]] if path else []
+    return no_key(result) and not any(k in result.output for k in now)
+
+
+class Untouched:
+    """config.yaml and everything beside it, to compare after a refusal."""
+
+    def __init__(self, path):
+        self.path = path
+        self.before = self.state()
+
+    def state(self):
+        st = os.stat(self.path)
+        tree = sorted((str(p.relative_to(self.path.parent)), mode(p), os.lstat(p).st_ino,
+                       p.read_bytes() if p.is_file() and not p.is_symlink() else None)
+                      for p in self.path.parent.rglob("*"))
+        return self.path.read_bytes(), st.st_ino, st.st_mtime_ns, tree
+
+    def __bool__(self):
+        return self.state() == self.before
+
+
+def test_integrations_cli_enable_pi_with_answerer(tmp_path):
+    path = edit(write(tmp_path), without_pi)
+    before = doc(path)
+    old_umask = os.umask(0)  # the modes don't depend on it
+    try:
+        result = run(path, "enable", "pi", "--answerer")
+    finally:
+        os.umask(old_umask)
+    assert result.exit_code == 0, result.output
+    after = doc(path)
+    pi = after["mcp"]["agents"][-1]
+    assert list(pi) == ["name", "key", "enabled", "hears", "answers"]
+    assert {k: v for k, v in pi.items() if k != "key"} == {
+        "name": "pi", "enabled": True, "hears": ["owner"], "answers": ["owner"]}
+    assert len(base64.urlsafe_b64decode(pi["key"] + "=")) == 32  # 32 random bytes, base64url
+    assert pi["key"] not in KEYS
+    assert after["mcp"]["agents"][:-1] == before["mcp"]["agents"]  # the others, keys included
+    assert after["answering"] == {"groups": "backend", "contacts": "claude-channel", "owner": "pi"}
+    assert without_ours(after) == without_ours(before) and list(after) == list(before)
+    assert key_file_is(path, "pi", pi["key"])
+    assert sorted(p.name for p in keys_dir(path).iterdir()) == ["pi.key"]
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["agent-keys", "config.yaml"]
+    cfg = load_config(path)
+    assert cfg.answering["owner"] == "pi" and cfg.mcp.agents[-1].enabled
+    out = result.output
+    assert "Enabled pi: a new mcp.agents entry with a new key." in out
+    assert "Rights: hears owner; answers owner; answerer of owner." in out
+    assert "owner: pi is the answerer now (nobody was assigned)" in out
+    assert f"Key file: {keys_dir(path) / 'pi.key'} (mode 0600, written)" in out
+    assert "comments are not" in out and "without a restart" in out
+    # the client's side
+    assert f"HOLLERBACK_PI_KEY_FILE={keys_dir(path) / 'pi.key'}" in out
+    assert f"HOLLERBACK_PI_OWNER_ACI={OWNER}" in out and "HOLLERBACK_PI_URL=http://127.0.0.1:7399" in out
+    assert quiet(result, path)
+
+
+def test_integrations_cli_enable_pi_no_answerer_changes_nothing(tmp_path):
+    for change in (without_pi, pi_off):  # no entry yet; an entry that is switched off
+        path = edit(write(tmp_path), change)
+        same = Untouched(path)
+        result = run(path, "enable", "pi", "--no-answerer")
+        assert result.exit_code == 0, result.output
+        assert "Nothing was changed" in result.output and "answerer of owner" in result.output
+        assert same and not keys_dir(path).exists()
+        assert quiet(result)
+    # also when it is the answerer already: declined is declined
+    path = write(tmp_path)
+    same = Untouched(path)
+    result = run(path, "enable", "pi", "--no-answerer")
+    assert result.exit_code == 0 and "Nothing was changed" in result.output
+    assert "hollerback disable pi" in result.output
+    assert same and not keys_dir(path).exists()
+
+
+def test_integrations_cli_enable_asks_naming_the_current_answerer(tmp_path, monkeypatch):
+    def owner_to_channel(d):
+        without_pi(d)
+        d["answering"]["owner"] = "claude-channel"
+    path = edit(write(tmp_path), owner_to_channel)
+    same = Untouched(path)
+
+    # nobody to ask and no flag: it doesn't hang, changes nothing and names the flags
+    result = CliRunner().invoke(cli, ["--config", str(path), "enable", "pi"], input="y\n")
+    assert result.exit_code == 1
+    assert "owner is answered by claude-channel now." in result.output
+    assert "--answerer" in result.output and "--no-answerer" in result.output
+    assert "Nothing was changed" in result.output and same and not keys_dir(path).exists()
+
+    monkeypatch.setattr(cli_module, "_can_ask", lambda: True)
+    for answer in ("n\n", "\n"):  # no, and the default
+        result = CliRunner().invoke(cli, ["--config", str(path), "enable", "pi"], input=answer)
+        assert result.exit_code == 0, result.output
+        assert "owner is answered by claude-channel now." in result.output
+        assert "Make pi the answerer of owner?" in result.output
+        assert "Nothing was changed" in result.output and same and not keys_dir(path).exists()
+    result = CliRunner().invoke(cli, ["--config", str(path), "enable", "pi"], input="")  # no answer at all
+    assert result.exit_code != 0 and same and not keys_dir(path).exists()
+
+    result = CliRunner().invoke(cli, ["--config", str(path), "enable", "pi"], input="y\n")
+    assert result.exit_code == 0, result.output
+    assert doc(path)["answering"] == {"groups": "backend", "contacts": "claude-channel", "owner": "pi"}
+    assert "owner: pi is the answerer now (it was claude-channel)" in result.output
+    assert key_file_is(path, "pi", entry(path, "pi")["key"]) and quiet(result, path)
+
+    # it is the answerer now: nothing is asked again, with or without a terminal
+    monkeypatch.setattr(cli_module, "_can_ask", lambda: False)
+    again = Untouched(path)
+    result = run(path, "enable", "pi")
+    assert result.exit_code == 0 and "owner: pi already was the answerer." in result.output
+    assert "Make pi" not in result.output and again
+
+
+def test_integrations_cli_enable_names_who_answers_through_all_or_nobody(tmp_path):
+    def through_all(d):
+        without_pi(d)
+        d["answering"] = {"all": "backend"}
+    path = edit(write(tmp_path), through_all)
+    result = run(path, "enable", "pi")
+    assert "owner is answered by the agent backend (acp-stdio) now (the answering entry for all)." \
+        in result.output
+    result = run(path, "enable", "pi", "--answerer")
+    assert result.exit_code == 0, result.output
+    assert "owner: pi is the answerer now (it was the agent backend (acp-stdio))" in result.output
+    assert doc(path)["answering"] == {"all": "backend", "owner": "pi"}
+
+    def nobody(d):
+        without_pi(d)
+        d.pop("answering")
+        d["agent"] = {"backend": "none"}
+    path = edit(write(tmp_path), nobody)
+    for p in keys_dir(path).iterdir():
+        p.unlink()
+    result = run(path, "enable", "pi")
+    assert result.exit_code == 1
+    assert "Nobody is assigned to owner now, and there is no agent backend" in result.output
+    result = run(path, "enable", "pi", "--answerer")
+    assert result.exit_code == 0, result.output
+    after = doc(path)
+    assert after["answering"] == {"owner": "pi"} and list(after)[-1] == "answering"
+
+
+def test_integrations_cli_enable_keeps_an_existing_key(tmp_path):
+    path = edit(write(tmp_path), pi_off)
+    before = doc(path)
+    result = run(path, "enable", "pi", "--answerer")
+    assert result.exit_code == 0, result.output
+    after = doc(path)
+    # the key and every other field of the entry as they were; only the switch changed
+    assert after["mcp"]["agents"][0] == {**before["mcp"]["agents"][0], "enabled": True}
+    assert after["mcp"]["agents"][0]["key"] == KEY_PI
+    assert list(after["mcp"]["agents"][0]) == list(before["mcp"]["agents"][0])
+    assert after["mcp"]["agents"][1:] == before["mcp"]["agents"][1:]
+    assert after["answering"] == {"groups": "backend", "contacts": "claude-channel", "owner": "pi"}
+    assert key_file_is(path, "pi", KEY_PI)
+    out = result.output
+    assert "Enabled pi again: its key is the one it had." in out
+    # a known name's existing entry keeps rights that differ from the table, and the command says so
+    assert f"Rights: hears owner; answers owner, {GROUP}; answerer of owner." in out
+    assert "not the usual ones for pi (hears owner, answers owner)" in out
+    assert quiet(result, path)
+
+    # again: nothing to change, the file is not rewritten and the key file not replaced
+    same = Untouched(path)
+    result = run(path, "enable", "pi")
+    assert result.exit_code == 0 and "was already enabled" in result.output
+    assert "needed no change" in result.output and "already there" in result.output
+    assert same and quiet(result, path)
+
+
+def test_integrations_cli_enable_reenabled_custom_entry_keeps_its_rights(tmp_path):
+    path = write(tmp_path)
+    before = doc(path)
+    result = run(path, "enable", "old")
+    assert result.exit_code == 0, result.output
+    after = doc(path)
+    assert after["mcp"]["agents"][2] == {"name": "old", "key": KEY_OLD, "enabled": True, "hears": []}
+    assert after["mcp"]["agents"][:2] == before["mcp"]["agents"][:2]
+    assert after["answering"] == before["answering"]
+    assert "Rights: hears nothing; answers all; answerer of nothing." in result.output
+    assert key_file_is(path, "old", KEY_OLD) and quiet(result, path)
+    old = next(a for a in load_config(path).mcp.agents if a.name == "old")
+    assert (old.enabled, old.hears, old.answers) == (True, [], None)
+
+    # one option replaces that field only
+    result = run(path, "enable", "old", "--answers", "contacts")
+    assert result.exit_code == 0, result.output
+    assert entry(path, "old") == {"name": "old", "key": KEY_OLD, "enabled": True, "hears": [],
+                                  "answers": ["contacts"]}
+    result = run(path, "enable", "old", "--hears", f"owner,{GROUP}", "--hears", "groups")
+    assert entry(path, "old") == {"name": "old", "key": KEY_OLD, "enabled": True,
+                                  "hears": ["owner", GROUP, "groups"], "answers": ["contacts"]}
+    assert f"Rights: hears owner, {GROUP}, groups; answers contacts; answerer of nothing." in result.output
+
+
+def test_integrations_cli_enable_new_names(tmp_path):
+    path = write(tmp_path)
+    result = run(path, "enable", "cursor-2", "--hears", "owner, groups", "--answers", "nothing")
+    assert result.exit_code == 0, result.output
+    cursor = entry(path, "cursor-2")
+    assert {k: v for k, v in cursor.items() if k != "key"} == {
+        "name": "cursor-2", "enabled": True, "hears": ["owner", "groups"], "answers": []}
+    assert "Rights: hears owner, groups; answers nothing; answerer of nothing." in result.output
+    assert f"$(cat {keys_dir(path) / 'cursor-2.key'})" in result.output
+    assert "http://127.0.0.1:7399/mcp" in result.output
+    assert key_file_is(path, "cursor-2", cursor["key"]) and quiet(result, path)
+    assert doc(path)["answering"] == yaml.safe_load(FULL.replace("{dir}", "x"))["answering"]
+    assert run(path, "enable", "x", "--hears", "all", "--answers", "all", "--no-answerer").exit_code == 0
+
+    # claude-channel: the table's rights, no question, answering untouched
+    path = edit(write(tmp_path), lambda d: (d["mcp"]["agents"].pop(1), d["answering"].pop("contacts")))
+    result = run(path, "enable", "claude-channel")
+    assert result.exit_code == 0, result.output
+    chan = entry(path, "claude-channel")
+    assert {k: v for k, v in chan.items() if k != "key"} == {
+        "name": "claude-channel", "enabled": True, "hears": ["all"], "answers": ["all"]}
+    assert chan["key"] != KEY_CHAN and len(chan["key"]) == 43
+    assert doc(path)["answering"] == {"owner": "pi", GROUP: "pi", "groups": "backend"}
+    assert "Rights: hears all; answers all; answerer of nothing." in result.output
+    assert '"--agent",' in result.output and '"claude-channel"' in result.output
+    assert str(path) in result.output  # --config for a config that is not the default
+    assert key_file_is(path, "claude-channel", chan["key"]) and quiet(result, path)
+
+
+def test_integrations_cli_enable_legacy_secret_keeps_key_as_default(tmp_path):
+    def legacy(d):
+        d["mcp"].pop("agents")
+        d["mcp"]["secret"] = LEGACY_KEY
+        d["answering"] = {"groups": "backend"}
+    path = edit(write(tmp_path), legacy)
+    before = doc(path)
+    cfg = load_config(path)
+    registry = AgentRegistry(path, cfg.mcp.agents, cfg.answering, cfg.access.owner)
+    assert registry.verify(LEGACY_KEY) == "default"
+
+    same = Untouched(path)  # a refusal or a no leaves the legacy file as it is
+    assert run(path, "enable", "cursor").exit_code == 1 and same
+    assert run(path, "enable", "pi", "--no-answerer").exit_code == 0 and same
+
+    result = run(path, "enable", "pi", "--answerer")
+    assert result.exit_code == 0, result.output
+    after = doc(path)
+    assert "secret" not in after["mcp"]
+    assert after["mcp"]["agents"][0] == {"name": "default", "key": LEGACY_KEY}
+    assert after["mcp"]["agents"][1]["name"] == "pi" and len(after["mcp"]["agents"]) == 2
+    assert after["answering"] == {"groups": "backend", "owner": "pi"}
+    assert without_ours(after) == without_ours(before)
+    assert "legacy mcp.secret is now the mcp.agents entry default" in result.output
+    assert registry.verify(LEGACY_KEY) == "default"  # nobody locked out
+    assert registry.verify(after["mcp"]["agents"][1]["key"]) == "pi"
+    assert key_file_is(path, "pi", after["mcp"]["agents"][1]["key"]) and quiet(result, path)
+    assert sorted(p.name for p in keys_dir(path).iterdir()) == ["pi.key"]
+
+    # `default` itself: the same key, now with a key file
+    result = run(path, "enable", "default")
+    assert result.exit_code == 0 and key_file_is(path, "default", LEGACY_KEY) and quiet(result, path)
+
+
+def test_integrations_cli_enable_followed_by_running_registry(tmp_path):
+    path = edit(write(tmp_path), without_pi)
+    cfg = load_config(path)
+    registry = AgentRegistry(path, cfg.mcp.agents, cfg.answering, cfg.access.owner)
+    assert registry.verify(KEY_CHAN) == "claude-channel" and "owner" not in registry.answering()
+
+    assert run(path, "enable", "pi", "--answerer").exit_code == 0
+    key = (keys_dir(path) / "pi.key").read_text()
+    assert registry.verify(key) == "pi"                    # accepted, no restart
+    found = registry.entry(key)
+    assert (found.hears, found.answers) == (["owner"], ["owner"])
+    assert registry.answering()["owner"] == "pi"
+    assert registry.verify(KEY_CHAN) == "claude-channel"   # nobody else locked out
+
+    assert run(path, "disable", "pi").exit_code == 0
+    assert registry.verify(key) is None and "owner" not in registry.answering()
+    assert run(path, "enable", "pi", "--answerer").exit_code == 0
+    assert registry.verify(key) == "pi" and registry.answering()["owner"] == "pi"  # the same key again
+    assert (keys_dir(path) / "pi.key").read_text() == key
+
+
+def test_integrations_cli_enable_key_file_follows_config(tmp_path):
+    path = write(tmp_path)
+    d = keys_dir(path)
+    d.mkdir(mode=0o755)
+    os.chmod(d, 0o755)
+    (d / "pi.key").write_text("another-key-0123456789abcdef")  # stale, and readable by others
+    os.chmod(d / "pi.key", 0o644)
+    (d / "other.key").write_text("someone else's")
+    result = run(path, "enable", "pi")
+    assert result.exit_code == 0, result.output
+    assert key_file_is(path, "pi", KEY_PI)  # config.yaml is the truth; the entry's key is not replaced
+    assert entry(path, "pi")["key"] == KEY_PI
+    assert "replaced with the key from config.yaml" in result.output
+    assert f"{d} had mode 0755; it is 0700 now." in result.output
+    assert (d / "other.key").read_text() == "someone else's"
+    assert "another-key" not in result.output and quiet(result, path)
+
+    # the right key with a wider mode is rewritten 0600; a right one is left alone
+    os.chmod(d / "pi.key", 0o640)
+    assert run(path, "enable", "pi").exit_code == 0 and key_file_is(path, "pi", KEY_PI)
+    inode = os.stat(d / "pi.key").st_ino
+    result = run(path, "enable", "pi")
+    assert "already there" in result.output and os.stat(d / "pi.key").st_ino == inode
+
+
+def test_integrations_cli_enable_nothing_half_done(tmp_path, monkeypatch):
+    path = edit(write(tmp_path), without_pi)
+    d = keys_dir(path)
+    same = Untouched(path)
+
+    def boom(*a, **kw):
+        raise OSError(f"disk full near {KEY_CHAN}")
+
+    def failed(result):
+        assert result.exit_code == 1, result.output
+        assert quiet(result) and "disk full" not in result.output
+        assert same and not d.exists()
+
+    with monkeypatch.context() as m:  # the config can't be written: no key file, no key directory
+        m.setattr(integrations.yaml, "safe_dump", boom)
+        result = run(path, "enable", "pi", "--answerer")
+        failed(result)
+        assert "Nothing was changed" in result.output
+    with monkeypatch.context() as m:  # the changed config would not load
+        m.setattr(integrations, "load_config", boom)
+        failed(run(path, "enable", "pi", "--answerer"))
+    with monkeypatch.context() as m:  # the key can't be written: the config is not touched
+        m.setattr(integrations.os, "write", boom)
+        result = run(path, "enable", "pi", "--answerer")
+        failed(result)
+        assert "key file could not be written (OSError)" in result.output
+    with monkeypatch.context() as m:
+        m.setattr(integrations.os, "mkdir", boom)
+        failed(run(path, "enable", "pi", "--answerer"))
+
+    # the last step, the key file's rename, fails after the config was written: the config's
+    # values are put back, and no key file or directory is left
+    real_replace = os.replace
+    before = doc(path)
+
+    def no_key_rename(src, dst, **kw):
+        if kw:  # the key file is renamed inside its directory's descriptor
+            raise OSError(f"no rename near {KEY_CHAN}")
+        return real_replace(src, dst)
+
+    with monkeypatch.context() as m:
+        m.setattr(integrations.os, "replace", no_key_rename)
+        result = run(path, "enable", "pi", "--answerer")
+    assert result.exit_code == 1 and quiet(result, path) and "no rename" not in result.output
+    assert "config.yaml was put back" in result.output
+    assert doc(path) == before and not d.exists()
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["config.yaml"]
+
+    # an existing, wider key directory is as it was after a failure
+    d.mkdir()
+    os.chmod(d, 0o750)
+    with monkeypatch.context() as m:
+        m.setattr(integrations.yaml, "safe_dump", boom)
+        assert run(path, "enable", "pi", "--answerer").exit_code == 1
+    assert mode(d) == 0o750 and list(d.iterdir()) == [] and doc(path) == before
+
+    assert run(path, "enable", "pi", "--answerer").exit_code == 0  # and it works afterwards
+    assert key_file_is(path, "pi", entry(path, "pi")["key"])
+
+
+# ── enable: what is refused ──────────────────────────────────────────────────
+
+def refused(path, *args, says=None):
+    same = Untouched(path)
+    result = run(path, "enable", *args)
+    assert result.exit_code == 1, (args, result.output)
+    assert "Nothing was changed" in result.output, (args, result.output)
+    if says:
+        assert says in result.output, (args, result.output)
+    assert same, args
+    assert quiet(result), args
+    return result
+
+
+def test_integrations_cli_refuses_unknown_new_name_without_rights(tmp_path):
+    path = write(tmp_path)
+    for args in (["cursor"], ["cursor", "--hears", "all"], ["cursor", "--answers", "owner"],
+                 ["cursor", "--no-answerer"]):
+        refused(path, *args, says="--hears and --answers")
+        assert not keys_dir(path).exists()
+    # with both it is made, so the refusals above were about the missing options
+    assert run(path, "enable", "cursor", "--hears", "all", "--answers", "owner").exit_code == 0
+
+
+def test_integrations_cli_refuses_bad_names_and_backend(tmp_path):
+    path = write(tmp_path)
+    rights = ["--hears", "all", "--answers", "all"]
+    for name in ("Pi", "PI", "a_b", "a.b", "a b", "a/b", "../x", "x" * 33, "ünï", "", "pi\n",
+                 "pi.key", "pi:x"):
+        refused(path, name, *rights, says="lower-case letters, digits and hyphens")
+        refused(path, name)
+    refused(path, *rights, "--", "-pi", says="lower-case letters, digits and hyphens")
+    refused(path, "backend", *rights, says="backend is the agent backend, not a key")
+    refused(path, "backend")
+    assert not keys_dir(path).exists()
+    assert run(path, "enable", "x" * 32, *rights).exit_code == 0  # 32 characters is a name
+    assert run(path, "enable", "0-a", *rights).exit_code == 0
+
+    # an invalid config: the error's type only, as for the other two commands
+    def bad(d):
+        d["access"]["allowed_users"] = [KEY_PI]
+    path = edit(write(tmp_path), bad)
+    same = Untouched(path)
+    result = run(path, "enable", "pi", "--answerer")
+    assert result.exit_code == 1 and "ValueError" in result.output and no_key(result) and same
+
+
+def test_integrations_cli_refuses_pi_without_owner(tmp_path):
+    def no_owner(d):
+        without_pi(d)
+        d["access"].pop("owner")
+    path = edit(write(tmp_path), no_owner)
+    for args in (["pi"], ["pi", "--answerer"], ["pi", "--no-answerer"],
+                 ["pi", "--hears", "contacts", "--answers", "contacts"]):
+        refused(path, *args, says="needs access.owner")
+    assert not keys_dir(path).exists()
+    # the other known integration doesn't need it
+    assert run(path, "enable", "claude-channel").exit_code == 0
+
+
+def test_integrations_cli_refuses_symlinked_key_file_or_directory(tmp_path, monkeypatch):
+    path = edit(write(tmp_path), without_pi)
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    target = elsewhere / "target"
+    target.write_text("not to be overwritten")
+    d = keys_dir(path)
+
+    def both_checks(*args, says):
+        """Refused by the look before anything is asked, and by the write itself."""
+        refused(path, *args, says=says)
+        with monkeypatch.context() as m:
+            m.setattr(integrations, "check_key_place", lambda *a: None)
+            refused(path, *args)
+        assert target.read_text() == "not to be overwritten"
+        assert sorted(p.name for p in elsewhere.iterdir()) == ["target"]
+
+    # the directory is a symlink: to a directory, to nothing
+    d.symlink_to(elsewhere)
+    both_checks("pi", "--answerer", says="is a symlink")
+    both_checks("claude-channel", says="is a symlink")  # an existing entry: only the key file to write
+    d.unlink()
+    d.symlink_to(tmp_path / "missing")
+    both_checks("pi", "--answerer", says="is a symlink")
+    assert not (tmp_path / "missing").exists()
+    d.unlink()
+
+    # the key file is a symlink: to a file, to nothing
+    d.mkdir(mode=0o700)
+    (d / "pi.key").symlink_to(target)
+    both_checks("pi", "--answerer", says="is a symlink")
+    (d / "pi.key").unlink()
+    (d / "pi.key").symlink_to(elsewhere / "new")
+    both_checks("pi", "--answerer", says="is a symlink")
+    (d / "pi.key").unlink()
+    (d / "claude-channel.key").symlink_to(target)
+    both_checks("claude-channel", says="is a symlink")
+    (d / "claude-channel.key").unlink()
+
+    # neither a regular file nor a directory
+    (d / "pi.key").mkdir()
+    both_checks("pi", "--answerer", says="is not a regular file")
+    (d / "pi.key").rmdir()
+    d.rmdir()
+    d.write_text("a file where the directory goes")
+    both_checks("pi", "--answerer", says="is not a directory")
+    d.unlink()
+
+    assert run(path, "enable", "pi", "--answerer").exit_code == 0  # nothing in the way: it works
+    assert key_file_is(path, "pi", entry(path, "pi")["key"])
+
+
+def test_integrations_cli_refuses_bad_rights(tmp_path):
+    path = write(tmp_path)
+    for words in ("everyone", "owner,", "", "nothing,owner", "group:", "Owner", "owner contacts", KEY_OLD):
+        refused(path, "cursor", "--hears", words, "--answers", "all", says="--hears takes conversation classes")
+        refused(path, "old", "--answers", words, says="--answers takes conversation classes")
+    # an integration that doesn't ask to be an answerer can't be made one here
+    refused(path, "cursor", "--hears", "all", "--answers", "all", "--answerer", says="--answerer")
+    refused(path, "claude-channel", "--answerer", says="--answerer")
+    # rights that would leave it the answerer of a class it may not send to (an invalid file)
+    refused(path, "claude-channel", "--answers", "owner", says="is the answerer of contacts")
+    refused(path, "pi", "--answers", "owner", says=f"is the answerer of {GROUP}")
+    path = edit(write(tmp_path), pi_off)
+    refused(path, "pi", "--answers", "contacts", "--answerer", says="would be the answerer of owner")
+    assert not keys_dir(path).exists()
+
+
+def test_integrations_cli_refuses_key_place_of_another_user(tmp_path, monkeypatch):
+    path = edit(write(tmp_path), without_pi)
+    d = keys_dir(path)
+    d.mkdir(mode=0o700)
+    (d / "pi.key").write_text("someone else's file")
+    os.chmod(d / "pi.key", 0o600)
+    uid = os.geteuid()
+    monkeypatch.setattr(integrations.os, "geteuid", lambda: uid + 1)
+    refused(path, "pi", "--answerer", says="belongs to another user")
+    with monkeypatch.context() as m:  # and by the write itself
+        m.setattr(integrations, "check_key_place", lambda *a: None)
+        refused(path, "pi", "--answerer")
+    (d / "pi.key").unlink()
+    refused(path, "pi", "--answerer", says=f"{d} belongs to another user")
+    assert list(d.iterdir()) == []
+
+
+def test_integrations_cli_enable_answerer_that_is_not_needed(tmp_path, monkeypatch):
+    """The table could hold an integration that works without being the
+    answerer: a no enables it and leaves `answering` alone."""
+    monkeypatch.setitem(integrations.KNOWN_INTEGRATIONS, "helper", integrations.Integration(
+        hears=("contacts",), answers=("contacts",), answerer="contacts"))
+    path = write(tmp_path)
+    before = doc(path)
+    same = Untouched(path)
+    assert run(path, "enable", "helper").exit_code == 1 and same  # nobody to ask
+    result = run(path, "enable", "helper", "--no-answerer")
+    assert result.exit_code == 0, result.output
+    assert doc(path)["answering"] == before["answering"]
+    assert "Rights: hears contacts; answers contacts; answerer of nothing." in result.output
+    result = run(path, "enable", "helper", "--answerer")
+    assert result.exit_code == 0, result.output
+    assert doc(path)["answering"] == {**before["answering"], "contacts": "helper"}
+    assert "contacts: helper is the answerer now (it was claude-channel)" in result.output
