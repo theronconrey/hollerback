@@ -78,6 +78,8 @@ access:
   owner: "<your aci>"
 ```
 
+Restart hollerback after setting or changing it: until then the running gateway refuses every agent key.
+
 When Claude Code asks permission for a tool, the channel sends the request to the owner on Signal with a 5-letter code. Reply `yes <code>` or `no <code>`. Only the owner's replies count. The prompt also shows in the terminal, so you can answer in either place. A code you haven't answered within 10 minutes stops working from the phone; the terminal prompt stays.
 
 Requests reach your phone only when Claude Code would ask you. A permission mode that approves a tool without asking, such as `auto`, sends nothing; `--permission-mode manual` in the command above makes it ask.
