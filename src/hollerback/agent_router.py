@@ -54,6 +54,7 @@ class _Conversation:
     turn: asyncio.Task | None = None
     starting: bool = False  # dequeued, trust check in progress, turn not started yet
     sender: str | None = None  # whose message the running turn answers
+    token: object | None = None  # the turn's identity until its reply is handed over (turn_token)
     superseded: asyncio.Event = field(default_factory=asyncio.Event)
     started_at: float | None = None  # monotonic time the running turn started
     notes: "_Notes | None" = None  # the running turn's progress notes
@@ -138,6 +139,14 @@ class AgentRouter:
             return None
         return c.sender
 
+    def turn_token(self, conversation: str) -> object | None:
+        """The identity of the turn this conversation is in, a new object for
+        each: from the turn's start until its reply is handed to `send_reply`
+        (or it ends without one), so for as long as where that reply goes can
+        still be decided. None otherwise."""
+        c = self._conversations.get(conversation)
+        return c.token if c is not None else None
+
     def status(self) -> list[ConversationStatus]:
         """Running turns and queued messages per conversation (for the
         owner's `status`). Conversations with neither are left out."""
@@ -214,6 +223,7 @@ class AgentRouter:
         if c.superseded.is_set():
             return  # a newer message replaced this one before it started
         c.sender = sender
+        c.token = object()
         typing = self._start_typing(conversation, sender)
         notes = None
         try:
@@ -241,6 +251,7 @@ class AgentRouter:
                 # before the reply goes out: no new note after it (one in flight may land just after)
                 self._stop_notes(notes)
             if reply and await self._allowed(conversation, sender):
+                c.token = None  # with no await before send_reply starts: it decides where this goes
                 try:
                     await self._send_reply(conversation, reply)
                 except Exception as e:
@@ -250,6 +261,7 @@ class AgentRouter:
                          conversation)
         finally:
             self._stop_notes(notes)
+            c.token = None
             if self._turn_done is not None:
                 self._turn_done(conversation)
             if typing is not None:

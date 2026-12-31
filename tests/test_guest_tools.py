@@ -126,7 +126,7 @@ async def test_guest_tool_ask_unlisted_kind_goes_to_owner(tmp_path, agent_log):
 def broker_spy(g):
     asked = []
 
-    async def ask(req):
+    async def ask(req, in_turn=None):
         asked.append(req)
         return False
     g._broker.ask = ask

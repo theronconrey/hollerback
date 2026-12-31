@@ -661,7 +661,23 @@ reply, and `clear_all` runs when the last `/events` stream closes.
   `PRIVATE_REPLY_PREFIX`, and `AgentRouter`'s `turn_done` callback
   (`Gateway._turn_done`) clears the mark when the turn ends, reply or not.
   Quoted and bare answers can't be private. The tool result stays in the
-  group session's history.
+  group session's history. G9.14: `Gateway._send_private_reply` sends it
+  with `_send_to_owner(self._owner, ...)` (before, the owner was missing from
+  the call and every private reply was lost). It doesn't ask who answers the
+  owner's DM (`answering`); the router's re-check before it is about the
+  group, so a group taken from the backend or an untrusted sender still means
+  nothing is sent. It never raises and never falls back to the group: no
+  owner or a failed send is one WARNING with the error's type only. It is not
+  given to `note_own_message` (agent text may ask something, so a bare yes
+  after it stays doubtful). A request belongs to the turn that asked:
+  `_ask_permission` takes `AgentRouter.turn_token` (`_asking_turn`) before
+  any lookup and `PermissionBroker.ask(in_turn=)` keeps it. The token is a new
+  object per turn, dropped in the step that hands the reply to `send_reply`,
+  or when the turn ends without one. Once it is gone, `private` isn't offered
+  in the prompt, and an answer with it decides nothing and tells the owner;
+  the request stays open for `yes/no <code>`. So the mark is only ever set
+  for the turn that asked, while its reply can still be kept back. Tests:
+  `tests/test_private_reply.py`; never stub `_send_to_owner` there.
 - Discovery only uses a same-user `goose serve` that itself holds the
   listening socket; secrets are never logged (websockets' DEBUG handshake
   log is clamped).

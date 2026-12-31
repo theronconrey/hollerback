@@ -902,8 +902,9 @@ class Gateway:
         import dataclasses
         conv = req.conversation
         sender = self._router.turn_sender(conv) if self._router is not None else None
+        in_turn = self._asking_turn(conv)  # before the lookups below: the turn may end during them
         if sender is None or not conv.startswith(GROUP_PREFIX):
-            return await self._ask_owner(req, sender)
+            return await self._ask_owner(req, sender, in_turn)
         gid = conv[len(GROUP_PREFIX):]
         role = await self._group_role(gid, sender, self._agent_numbers.get(sender))
         if role == "guest":
@@ -920,13 +921,20 @@ class Gateway:
                 return ALLOW_UNCACHED  # a repeat of this call is checked again
             # the prompt goes to the owner's own DM: their number, if known, helps
             label = (guest.number + ", " if guest is not None and guest.number else "") + sender[:8]
-            return await self._ask_owner(dataclasses.replace(req, requested_by=f"guest {label}"), sender)
+            return await self._ask_owner(dataclasses.replace(req, requested_by=f"guest {label}"), sender, in_turn)
         if role is None:  # removed or left mid-turn: the owner decides, knowing that
             return await self._broker.ask(dataclasses.replace(
-                req, requested_by=f"{sender[:8]}, who is no longer heard in this group"))
-        return await self._ask_owner(req, sender)
+                req, requested_by=f"{sender[:8]}, who is no longer heard in this group"), in_turn)
+        return await self._ask_owner(req, sender, in_turn)
 
-    async def _ask_owner(self, req, sender: str | None):
+    def _asking_turn(self, conversation: str):
+        """G9.14: a function saying whether the turn this conversation is in
+        now still is, with its reply not yet sent. A request takes it along,
+        so `yes <code> private` can only ever mark the turn that asked."""
+        token = self._router.turn_token(conversation) if self._router is not None else None
+        return lambda: token is not None and self._router.turn_token(conversation) is token
+
+    async def _ask_owner(self, req, sender: str | None, in_turn):
         """Put the request to the owner. A conversation other than the
         owner's own (a contact's DM, a group whose turn isn't the owner's)
         is told once per turn that it is waiting for the owner's approval,
@@ -937,7 +945,7 @@ class Gateway:
         if (self._router is not None and owner and sender is not None
                 and conv.lower() != owner and sender.lower() != owner):
             self._router.waiting(conv)
-        return await self._broker.ask(req)
+        return await self._broker.ask(req, in_turn)
 
     def _in_conversation_dir(self, req) -> bool:
         """The request names at least one path and each one, made absolute
@@ -981,12 +989,30 @@ class Gateway:
             # G8.17: the owner answered a tool request of this turn with
             # "private": its reply goes to the owner's DM, not the group
             self._private_turns.discard(conversation)
-            await self._send_to_owner(PRIVATE_REPLY_PREFIX + text)
+            await self._send_private_reply(conversation, text)
             return
         if conversation.startswith(GROUP_PREFIX):
             await self._signal.send_group(conversation[len(GROUP_PREFIX):], text)
         else:
             await self._signal.send(conversation, text)
+
+    async def _send_private_reply(self, conversation: str, text: str) -> None:
+        """G9.14: to the owner's DM, whoever answers it (`answering`): the
+        owner asked for it there. Never raises and never falls back to the
+        conversation. If it can't be sent it is lost, with one log line that
+        has the error's type only: neither the reply nor the error's text.
+        Not the broker's note_own_message: the text is the agent's and may
+        ask something, so it makes an unquoted yes/no doubtful, as every
+        agent reply in the owner's DM does (_saw_send)."""
+        if not self._owner:
+            log.warning("Could not send the private reply of a turn in %s: no access.owner",
+                        self._label(conversation))
+            return
+        try:
+            await self._send_to_owner(self._owner, PRIVATE_REPLY_PREFIX + text)
+        except Exception as e:
+            log.warning("Could not send the private reply of a turn in %s to the owner: %s",
+                        self._label(conversation), type(e).__name__)
 
     async def _send_progress_note(self, conversation: str, text: str) -> None:
         """A progress note goes where the turn's reply goes. In the owner's
