@@ -2,7 +2,9 @@
 CLI runs them on a config.yaml with every section filled."""
 
 import os
+import signal
 import stat
+import threading
 
 import pytest
 import yaml
@@ -947,6 +949,227 @@ def test_integrations_cli_enable_key_file_that_cannot_be_placed(tmp_path, monkey
     assert same and ("Aborted!" in out if error is KeyboardInterrupt else "Nothing was changed" in out)
     assert run(path, "enable", "pi").exit_code == 0
     assert key_file_is(path, "pi", entry(path, "pi")["key"])
+
+
+def sigint_during(m, function, seen):
+    """A real SIGINT to this process before and after every call of this `os` function in `enable`."""
+    real, enable, inside = getattr(os, function), integrations.enable, []
+
+    def entered(*a):
+        inside.append(1)
+        try:
+            return enable(*a)
+        finally:
+            inside.clear()
+    m.setattr(integrations, "enable", entered)
+
+    def patched(*a, **kw):
+        if not inside:
+            return real(*a, **kw)
+        seen.append(function)
+        os.kill(os.getpid(), signal.SIGINT)
+        try:
+            return real(*a, **kw)
+        finally:
+            os.kill(os.getpid(), signal.SIGINT)
+    m.setattr(integrations.os, function, patched)
+
+
+def untouched_or_complete(path, same, result):
+    """Which of the two it is; and the message says that one."""
+    out, d = result.output, keys_dir(path)
+    assert quiet(result, path) and "near" not in out
+    if same:
+        assert "Nothing was changed" in out and "is enabled" not in out
+        return "untouched"
+    pi = entry(path, "pi")
+    assert pi["enabled"] is True and doc(path)["answering"]["owner"] == "pi"
+    assert key_file_is(path, "pi", pi["key"]) and [p.name for p in d.iterdir()] == ["pi.key"]
+    assert sorted(p.name for p in path.parent.iterdir()) == ["agent-keys", "config.yaml"]
+    assert "Interrupted, but pi is enabled" in out and "Nothing was changed" not in out
+    return "complete"
+
+
+FAILURES = {  # what goes wrong by itself -> (`os` function, which calls, the state it ends in)
+    "nothing": (None, None, "complete"),
+    "staging": ("write", lambda *a, **kw: True, "untouched"),
+    "before the config's rename": ("replace", lambda *a, **kw: not kw, "untouched"),
+    "after the config's rename": ("fsync", lambda fd: stat.S_ISDIR(os.fstat(fd).st_mode), "complete"),
+    "at the key file's rename": ("replace", lambda *a, **kw: bool(kw), "complete"),
+}
+
+
+@pytest.mark.parametrize("wider", [False, True], ids=["new-dir", "wider-dir"])
+@pytest.mark.parametrize("failure", FAILURES)
+def test_integrations_cli_enable_real_interrupts_at_every_step(tmp_path, monkeypatch, failure, wider):
+    """SIGINT, twice at a time, around each file operation of `enable` and of its
+    recovery after an error: held off until the state is one of the two."""
+    previous = signal.getsignal(signal.SIGINT)
+    function, when, state = FAILURES[failure]
+    reached = set()
+    for step in ("mkdir", "open", "fstat", "fchmod", "write", "fsync", "close", "replace", "unlink",
+                 "rmdir", "link", "stat", "read"):
+        base = tmp_path / step
+        base.mkdir()
+        path = edit(write(base), without_pi)
+        if wider:
+            keys_dir(path).mkdir()
+            os.chmod(keys_dir(path), 0o755)
+        same, seen = Untouched(path), []
+        with monkeypatch.context() as m:
+            if function:
+                m.setattr(integrations.os, function, stop(RuntimeError, True, getattr(os, function), when)[0])
+            if step != function:
+                sigint_during(m, step, seen)
+            result = run(path, "enable", "pi", "--answerer")
+        assert signal.getsignal(signal.SIGINT) is previous
+        if seen:
+            reached.add(step)
+            assert result.exit_code == 1 and "Aborted!" in result.output, (step, result.output)
+            assert untouched_or_complete(path, same, result) == state, step
+    assert {"open", "fstat", "fchmod", "close"} <= reached
+    if state == "untouched":
+        assert "unlink" in reached and ("rmdir" in reached) == (not wider)
+
+
+@pytest.mark.parametrize("where, failure, state", [
+    (where, *f) for where in ("_config_now", "finish", "abort", "_close")
+    for f in (("before", "untouched"), ("after", "complete"))
+    if (where, f[0]) != ("finish", "before")])  # nothing to finish: the config was not replaced
+def test_integrations_cli_enable_second_interrupt_in_the_recovery(tmp_path, monkeypatch, where, failure, state):
+    path = edit(write(tmp_path), without_pi)
+    same, seen = Untouched(path), []
+    target = integrations if where == "_config_now" else integrations._StagedKey
+    real, real_replace = getattr(target, where), os.replace
+
+    def interrupted(*a, **kw):
+        seen.append(1)
+        os.kill(os.getpid(), signal.SIGINT)
+        value = real(*a, **kw)
+        os.kill(os.getpid(), signal.SIGINT)
+        return value
+
+    def replace(*a, **kw):  # the first interrupt, raised here as if nothing held it off
+        if kw:
+            return real_replace(*a, **kw)
+        if failure == "after":
+            real_replace(*a)
+        raise KeyboardInterrupt
+    with monkeypatch.context() as m:
+        m.setattr(target, where, interrupted)
+        m.setattr(integrations.os, "replace", replace)
+        result = run(path, "enable", "pi", "--answerer")
+    assert seen and result.exit_code == 1 and "Aborted!" in result.output
+    assert untouched_or_complete(path, same, result) == state
+
+
+def test_integrations_cli_enable_closes_the_key_directory_once(tmp_path, monkeypatch):
+    """Stopped right after the close: it is not closed again (that fd could be another file by then)."""
+    path = edit(write(tmp_path), without_pi)
+    same = Untouched(path)
+    patched, fired = stop(KeyboardInterrupt, False, os.close, lambda fd: (
+        (keys_dir(path) / "pi.key").exists() and stat.S_ISDIR(os.fstat(fd).st_mode)), after=True)
+    with monkeypatch.context() as m:
+        m.setattr(integrations.os, "close", patched)
+        result = run(path, "enable", "pi", "--answerer")
+    assert fired and result.exit_code == 1 and "Aborted!" in result.output
+    assert untouched_or_complete(path, same, result) == "complete"
+
+
+@pytest.mark.parametrize("interrupt", ["none", "first", "during"])
+@pytest.mark.parametrize("why", ["unreadable", "not yaml", "edited", "gone"])
+def test_integrations_cli_enable_config_that_does_not_read_back(tmp_path, monkeypatch, why, interrupt):
+    """After the replace the file is neither the old one nor the new one: no
+    claim that nothing was changed, no temporary file, and a rerun repairs it."""
+    path = edit(write(tmp_path), without_pi)
+    d = keys_dir(path)
+    d.mkdir()
+    os.chmod(d, 0o755)
+    real, real_load, written = os.replace, integrations.load_document, []
+
+    def replace(*a, **kw):
+        real(*a, **kw)
+        written.append(path.read_bytes())
+        if why == "edited":
+            path.write_bytes(written[0] + b"later: a hand edit\n")
+        elif why == "not yaml":
+            path.write_text(f"mcp: [ {KEY_CHAN}")
+        elif why == "gone":
+            path.unlink()
+        if interrupt == "during":
+            os.kill(os.getpid(), signal.SIGINT)
+        raise KeyboardInterrupt if interrupt == "first" else RuntimeError(f"near {KEY_CHAN}")
+
+    def load(p):
+        if written and why == "unreadable":
+            raise OSError(f"near {KEY_CHAN}")
+        return real_load(p)
+    with monkeypatch.context() as m:
+        m.setattr(integrations.os, "replace", replace)
+        m.setattr(integrations, "load_document", load)
+        result = run(path, "enable", "pi", "--answerer")
+    out = result.output
+    assert result.exit_code == 1 and no_key(result) and "near" not in out
+    assert "Nothing was changed" not in out and "is enabled:" not in out
+    assert "config.yaml may have been rewritten" in out and "its key file is not in place" in out
+    assert "run the same command again" in out
+    assert ("Aborted!" in out) == (interrupt != "none")
+    assert mode(d) == 0o755 and list(d.iterdir()) == []
+    if why in ("not yaml", "gone"):
+        path.write_bytes(written[0])
+    assert run(path, "enable", "pi", "--answerer").exit_code == 0
+    assert key_file_is(path, "pi", entry(path, "pi")["key"])
+
+
+def test_integrations_cli_enable_does_not_read_back_with_the_key_file_there(tmp_path, monkeypatch):
+    path = edit(write(tmp_path), pi_off)
+    keys_dir(path).mkdir(mode=0o700)
+    (keys_dir(path) / "pi.key").write_text(KEY_PI)
+    os.chmod(keys_dir(path) / "pi.key", 0o600)
+    real = os.replace
+
+    def replace(*a, **kw):
+        real(*a, **kw)
+        path.write_text("[")
+        raise RuntimeError
+    with monkeypatch.context() as m:
+        m.setattr(integrations.os, "replace", replace)
+        result = run(path, "enable", "pi", "--answerer")
+    assert result.exit_code == 1 and "its key file is in place" in result.output
+    assert (keys_dir(path) / "pi.key").read_text() == KEY_PI
+
+
+def test_integrations_cli_enable_interrupt_handler_is_left_alone(tmp_path, monkeypatch):
+    """Off the main thread nothing is deferred and the command works; an ignored
+    SIGINT stays ignored; the handler is the previous one afterwards, also after an error."""
+    path = edit(write(tmp_path), without_pi)
+    previous, results = signal.getsignal(signal.SIGINT), []
+
+    def in_thread():
+        cfg = load_config(path)
+        plan = integrations.plan_enable(cfg, "pi", None, None, True)
+        results.append(integrations.enable(path, plan, True))
+    t = threading.Thread(target=in_thread)
+    t.start()
+    t.join()
+    assert results and key_file_is(path, "pi", entry(path, "pi")["key"])
+
+    path = edit(write(tmp_path), without_pi)
+    seen = []
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+    try:
+        with monkeypatch.context() as m:
+            sigint_during(m, "replace", seen)
+            result = run(path, "enable", "pi", "--answerer")
+        assert signal.getsignal(signal.SIGINT) is signal.SIG_IGN
+    finally:
+        signal.signal(signal.SIGINT, previous)
+    assert seen and result.exit_code == 0 and "Enabled pi" in result.output
+
+    with monkeypatch.context() as m:
+        m.setattr(integrations.os, "write", stop(OSError, True, os.write)[0])
+        assert run(edit(write(tmp_path), without_pi), "enable", "claude-channel", "--hears", "all").exit_code == 1
+    assert signal.getsignal(signal.SIGINT) is previous
 
 
 # ── enable: what is refused ──────────────────────────────────────────────────

@@ -1047,8 +1047,9 @@ def enable_cmd(ctx, name, hears, answers, answerer):
         return
     try:
         result = enable(config_path, plan, bool(answerer))
-    except KeyboardInterrupt as e:  # the note says what config.yaml has, if it was written
-        click.echo("\n".join(getattr(e, "__notes__", None) or ["Interrupted. Nothing was changed."]), err=True)
+    except KeyboardInterrupt as e:  # `enable` notes what state things are in; without a note claim nothing
+        for note in getattr(e, "__notes__", ()):
+            click.echo(note, err=True)
         raise
     except KeyFileNotPlaced as e:
         click.echo(str(e), err=True)

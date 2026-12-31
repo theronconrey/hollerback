@@ -13,8 +13,10 @@ import hmac
 import os
 import re
 import secrets
+import signal
 import stat
 import tempfile
+import threading
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -290,8 +292,8 @@ class Refused(Exception):
 
 
 class KeyFileNotPlaced(Exception):
-    """config.yaml has the entry, but its key file could not be put in place.
-    The message says so, and what to do."""
+    """config.yaml has the entry, or may have it, and `enable` could not finish.
+    The message says what is known, and what to do."""
 
 
 def check_name(name: str) -> None:
@@ -445,8 +447,9 @@ def check_key_place(config_path: Path, name: str) -> None:
 class _StagedKey:
     """The key file, written under a temporary name in the key directory and
     not yet in place: `commit` renames it, `finish` completes a commit that
-    was cut short, `abort` leaves the directory as it was found. Everything goes through the directory's descriptor, opened
-    without following a symlink."""
+    was cut short, `abort` leaves the directory as it was found. Everything
+    goes through the directory's descriptor, opened without following a
+    symlink."""
 
     def __init__(self, directory: Path, name: str, key: str):
         self.directory, self.file, self.data = directory, f"{name}.key", key.encode()
@@ -532,6 +535,12 @@ class _StagedKey:
     def _placed(self) -> bool:
         return self.tmp is None or self._holds(self.data)
 
+    def in_place(self) -> bool:
+        try:
+            return self._placed()
+        except Exception:
+            return False
+
     def finish(self) -> tuple[bool, BaseException | None]:
         """Put the key file in place after all, whatever stopped `commit` or
         kept it from starting. Returns whether it is there, and an interrupt
@@ -574,8 +583,8 @@ class _StagedKey:
 
     def _close(self) -> None:
         if self.fd >= 0:
-            os.close(self.fd)
-            self.fd = -1
+            fd, self.fd = self.fd, -1  # first: never closed twice
+            os.close(fd)
 
 
 @dataclass
@@ -622,12 +631,41 @@ def enable_in(raw: dict, plan: Plan, answerer: bool) -> tuple[str, bool]:
     return key, migrated
 
 
-def _on_disk(path: Path, raw: dict) -> bool:
-    """Whether config.yaml holds this document now."""
+class _HeldInterrupt:
+    """Ctrl-C is noted in here, not raised, and raised on the way out, whatever
+    else happened. Only for a short section of local file work. Off the main
+    thread, where Python delivers no signal, and where SIGINT is ignored, this
+    does nothing."""
+
+    def __enter__(self) -> "_HeldInterrupt":
+        self.arrived, self.previous = False, None
+        if threading.current_thread() is threading.main_thread():
+            previous = signal.getsignal(signal.SIGINT)
+            if previous not in (None, signal.SIG_IGN):
+                signal.signal(signal.SIGINT, self._note)
+                self.previous = previous
+        return self
+
+    def _note(self, signum, frame) -> None:
+        self.arrived = True
+
+    def __exit__(self, *exc) -> None:
+        if self.previous is not None:
+            signal.signal(signal.SIGINT, self.previous)
+        if self.arrived:
+            raise KeyboardInterrupt from None
+
+
+def _config_now(path: Path, old: bytes, new: dict) -> str:
+    """What config.yaml is after `enable` was stopped: "old" (the bytes it
+    had), "new" (the changed document) or "unknown" (it can't be read, or
+    someone else changed it too)."""
     try:
-        return load_document(path) == raw
+        if path.read_bytes() == old:
+            return "old"
+        return "new" if load_document(path) == new else "unknown"
     except Exception:
-        return False
+        return "unknown"
 
 
 def enable(path: Path, plan: Plan, answerer: bool) -> Enabled:
@@ -636,12 +674,31 @@ def enable(path: Path, plan: Plan, answerer: bool) -> Enabled:
     The key is first written under a temporary name in the key directory
     (which shows the directory can be written), then config.yaml is replaced
     (`write_document`, only if the document changes), then the key file is
-    renamed into place. Whatever stops this, an interrupt included, the
-    config decides: if the file on disk isn't the new document the temporary
-    file is removed and the directory left as found; once it is, the key file
-    is put in place (`_StagedKey.finish`), never the config back (that would
-    lose its comments). An interrupt is raised again afterwards, with a note
-    (`add_note`) for the terminal if config.yaml has the entry."""
+    renamed into place. If something fails, the config decides
+    (`_config_now`): still the old file, the temporary file is removed and the
+    directory left as found; the new document, the key file is put in place
+    after all (`_StagedKey.finish`), never the config back (that would lose
+    its comments); neither, the temporary file is removed and the message
+    says that config.yaml may have been rewritten.
+
+    Ctrl-C is held off until all that is done and then raised, with a note
+    (`add_note`) that says for the terminal what state things are in."""
+    note = ["Interrupted. Nothing was changed."]
+    try:
+        with _HeldInterrupt():
+            return _enable(path, plan, answerer, note)
+    except KeyboardInterrupt as e:
+        e.add_note(note[-1])
+        raise
+
+
+def _enable(path: Path, plan: Plan, answerer: bool, note: list[str]) -> Enabled:
+    """`enable`, appending to `note` what an interrupt should say once more
+    than "nothing was changed" is true."""
+    shown = show(plan.name)
+    enabled_note = (f"Interrupted, but {shown} is enabled: config.yaml has its entry and the key file is in "
+                    "place. Run the command again to see its rights and the next step.")
+    old = path.read_bytes()
     raw = load_document(path)
     before = copy.deepcopy(raw)
     key, migrated = enable_in(raw, plan, answerer)
@@ -657,20 +714,29 @@ def enable(path: Path, plan: Plan, answerer: bool) -> Enabled:
         staged.commit()
     except BaseException as e:
         # Asked of the file, not of a flag: the exception can come from inside
-        # write_document, on either side of its rename.
-        if not _on_disk(path, raw):
+        # write_document, on either side of its rename. A config that needed
+        # no change is the new one already.
+        now = _config_now(path, old, raw) if changed else "new"
+        if now == "old":
             staged.abort()
             raise
+        if now == "unknown":
+            there = staged.in_place()
+            staged.abort()
+            text = (f"config.yaml may have been rewritten with {shown} enabled (it can't be read back as it "
+                    f"was written), and its key file is {'' if there else 'not '}in place. Look at "
+                    "config.yaml, then run the same command again to complete it.")
+            note.append(f"Interrupted: {text}")
+            if not isinstance(e, Exception):
+                raise
+            raise KeyFileNotPlaced(f"Stopped ({type(e).__name__}): {text}") from None
         placed, interrupt = staged.finish()
+        note.append(enabled_note if placed else
+                    f"Interrupted: config.yaml has {shown} enabled, but its key file is not in place. "
+                    "Run the command again to write it.")
         if not isinstance(e, Exception):
-            interrupt = e
-        shown = show(plan.name)
+            raise
         if interrupt is not None:
-            interrupt.add_note(
-                f"Interrupted, but {shown} is enabled: config.yaml has its entry and the key file is in "
-                "place. Run the command again to see its rights and the next step." if placed else
-                f"Interrupted: config.yaml has {shown} enabled, but its key file is not in place. "
-                "Run the command again to write it.")
             raise interrupt
         if not placed:
             if not changed:
@@ -679,6 +745,7 @@ def enable(path: Path, plan: Plan, answerer: bool) -> Enabled:
             raise KeyFileNotPlaced(
                 f"config.yaml was rewritten and has {shown} enabled, but its key file could not be put in "
                 f"place ({type(e).__name__}). Run the command again to write it.") from None
+    note.append(enabled_note)
     return result
 
 

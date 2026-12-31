@@ -370,20 +370,26 @@ isn't, remembered for undo; the key under a temporary name O_EXCL|O_NOFOLLOW
 0600 through the directory fd, fsync; skipped when the file already holds
 the key with 0600, compared with `compare_digest`), then `write_document`
 only if the document differs from the copy, then `commit` (rename within the
-fd). A failed stage leaves config.yaml alone. For any BaseException after
-that the config decides, asked of the file and not of a flag (`_on_disk`:
-the document on disk equals the new one; `write_document` can raise on
-either side of its rename): not the new document means `abort` (temp file
-gone, mode back, a directory it made removed) and the exception goes on; the
-new document means `finish`, never a config written back (it would lose
-comments): rename again, else `os.link` where no key file is in the way. Once
-finished, an Exception is dropped (the result is complete) and an interrupt
-is raised again with a note (`add_note`) that `enable_cmd` prints before
-click's "Aborted!". If `finish` can't, no temp file is left, the directory is
-as found and `KeyFileNotPlaced` says config.yaml has the entry and a second
-run writes the file (`ConfigEditError`, "Nothing was changed", if the config
-needed no change). Never abort the staged key once the config is replaced,
-and never say "Nothing was changed" then. The key directory is `key_dir(config_path)`: `agent-keys` beside
+fd). SIGINT is held off for all of `enable` (`_HeldInterrupt`: a handler that
+only notes it, main thread only, not where SIGINT is ignored; the previous
+handler is put back) and raised as KeyboardInterrupt when the files are
+settled, with a note (`add_note`) of the state, which `enable_cmd` prints
+before click's "Aborted!" (no note: it claims nothing). A failed stage leaves
+config.yaml alone. For any BaseException after that the config decides, asked
+of the file and not of a flag (`_config_now`; `write_document` can raise on
+either side of its rename). "old" (the original bytes): `abort` (temp file
+gone, mode back, a directory it made removed) and the exception goes on.
+"new" (the changed document; also when the config needed no change):
+`finish`, never a config written back (it would lose comments): rename
+again, else `os.link` where no key file is in the way; then an Exception is
+dropped (the result is complete). "unknown" (unreadable, or edited by hand
+too): `abort`, and `KeyFileNotPlaced` says config.yaml may have been
+rewritten and whether the key file is in place. If `finish` can't, no temp
+file is left, the directory is as found and `KeyFileNotPlaced` says
+config.yaml has the entry and a second run writes the file
+(`ConfigEditError`, "Nothing was changed", if the config needed no change).
+Never abort the staged key where the config is known to be the new one, and
+say "Nothing was changed" only where it is the old one. The key directory is `key_dir(config_path)`: `agent-keys` beside
 the config in use (where setup writes `default.key`; setup still makes the
 directory with the umask). config.yaml is the truth: a key file with other
 content or mode is replaced from the entry's key. `enabled_lines` prints
