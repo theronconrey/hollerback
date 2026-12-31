@@ -53,3 +53,30 @@ jobs:
           npm run check
           npm test
           uv run --project ../.. pytest -q test_gateway_contract.py
+
+  # Pull requests only: extension files (integrations/pi) and core files go in
+  # separate pull requests. An aid against mixing them by mistake, not a
+  # security boundary; see integrations/pi/AGENTS.md.
+  pr-scope:
+    if: ${{ github.event_name == 'pull_request' }}
+    runs-on: ubuntu-latest
+    permissions: { contents: read }
+    steps:
+      # For a pull request this checks out GitHub's merge of it into the base
+      # branch. Depth 2 adds that commit's parents: the base (HEAD^1) and the
+      # pull request's head (HEAD^2).
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v6
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      # What the merge changes in the base is what the pull request changes,
+      # also when the base has moved on. --no-renames lists both paths of a
+      # rename. `shell: bash` sets pipefail, so a failing git fails the step.
+      - name: Extension and core changes are not mixed
+        shell: bash
+        run: |
+          git rev-parse --verify --quiet 'HEAD^2^{commit}' > /dev/null || {
+            echo "HEAD is not the pull request's merge commit"
+            exit 1
+          }
+          git diff --no-renames --name-only -z HEAD^1 HEAD | python3 scripts/pr_scope.py
