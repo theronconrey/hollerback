@@ -2801,11 +2801,34 @@ paths = ["src/hollerback", "tests", "CHANGELOG.md", "CLAUDE.md", "docs/agent-bac
   run = 'uv run pytest -q -k "not (test_sandbox_real or real_bwrap or sandbox_net_real or test_sandbox_filter_proof or test_sandbox_net_tamper or test_sandbox_vsock or userns)"'
 
 [[goal]]
+id = "G9.15"
+milestone = "M9"
+title = "The Pi extension's reload behaviour is tested"
+outcome = "Tests only, extension files only. The owner decided on 2026-12-31 that Pi arms on /reload as well as on a fresh start, on the same condition (hollerback has made its key the answerer). The extension already does this and no test covers it. Runtime scenarios now hold it, through the real Pi SDK's session reload and with the extension's real local lock: an armed session re-arms after asking /whoami again, and the next DM gets exactly one reply; a key that is not the answerer stays disarmed with one notice, and arms on a later reload once it is the answerer; after /hollerback off a reload arms again; with HOLLERBACK_PI_DISARM=1 a reload neither asks nor arms. No change to the extension's behaviour or text."
+depends = ["G9.13"]
+paths = ["integrations/pi"]
+
+  [[goal.check]]
+  id = "scenarios"
+  desc = "the runtime tests name scenarios for: reload while armed, reload while not the answerer and then as the answerer, reload after off, reload with HOLLERBACK_PI_DISARM=1"
+  run = "cd integrations/pi && grep -q 'reload-rearms' runtime.test.mjs && grep -q 'reload-not-answerer' runtime.test.mjs && grep -q 'reload-after-off' runtime.test.mjs && grep -q 'reload-disarm-env' runtime.test.mjs"
+
+  [[goal.check]]
+  id = "node"
+  desc = "the extension's checks and tests pass"
+  run = "cd integrations/pi && npm run check && npm test"
+
+  [[goal.check]]
+  id = "unchanged"
+  desc = "the extension itself is as G9.13 left it (main at d155153)"
+  run = "test \"$(git hash-object integrations/pi/extension.ts integrations/pi/transport.mjs)\" = \"$(git rev-parse d155153:integrations/pi/extension.ts d155153:integrations/pi/transport.mjs)\""
+
+[[goal]]
 id = "G9.GATE"
 milestone = "M9"
 title = "M9 exit gate"
 outcome = "All M9 goals closed, the regression sweep and the unfiltered suite pass on the owner's machine, the docs and CHANGELOG describe what the code does, the live checks pass on the owner's gateway, and the plan is rolled."
-depends = ["G9.1", "G9.2", "G9.3", "G9.4", "G9.5", "G9.6", "G9.7", "G9.8", "G9.9", "G9.10", "G9.11", "G9.12", "G9.13", "G9.14"]
+depends = ["G9.1", "G9.2", "G9.3", "G9.4", "G9.5", "G9.6", "G9.7", "G9.8", "G9.9", "G9.10", "G9.11", "G9.12", "G9.13", "G9.14", "G9.15"]
 paths = ["src/hollerback", "tests", "integrations/pi", "README.md", "CHANGELOG.md", "CLAUDE.md"]
 
   [[goal.check]]
