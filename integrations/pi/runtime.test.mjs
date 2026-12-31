@@ -28,4 +28,10 @@ test('real Hollerback factory: SSE attribution, routing rejection and local conf
 test('real Hollerback hands-free: one pinned POST per verified reply, no approval or stale retries', () => run('hands-free'));
 test('default credentials reject insecure files; only one session owns a gateway/owner lock', () => run('local-config'));
 test('extension auto-arms hands-free on load in a TUI session unless HOLLERBACK_PI_DISARM=1', () => run('auto-arm'));
+test('whoami-answerer: arms and answers when hollerback made this key the answerer, asking again before each turn', () => run('whoami-answerer'));
+test('whoami-not-answerer: stays disarmed when another agent answers or nobody is assigned', () => run('whoami-not-answerer'));
+test('whoami-unavailable: stays disarmed on 401, 404, 5xx, timeout, redirect and bad JSON', () => run('whoami-unavailable'));
+test('whoami-changed-before-turn: a DM after the answerer changed starts no model turn and disarms', () => run('whoami-changed-before-turn'));
+test('whoami-in-flight: a check overtaken by off or local work starts no turn on its answer', () => run('whoami-in-flight'));
+test('refused-send-disarms: a refused reply disarms and is not retried; other failures do not disarm', () => run('refused-send-disarms'));
 test('~/.config/hollerback/pi.env arms the extension when no env vars are set', () => run('env-file'));

@@ -39,8 +39,10 @@ interface Transport {
     onMessage(message: DM): void;
     onStatus(status: string): void;
   }): void | Promise<void>;
+  // GET /whoami: true only if hollerback made this key the answerer of the owner's DM.
+  isAnswerer(options: { signal: AbortSignal }): Promise<boolean>;
   send(text: string, options: { signal: AbortSignal }): Promise<{
-    status: "sent" | "rejected" | "unknown";
+    status: "sent" | "refused" | "rejected" | "unknown";
     error?: string;
   }>;
 }
@@ -62,6 +64,7 @@ interface Arm {
   approval?: AbortController;
   sending?: Promise<unknown>;
   autoAttempted?: boolean;
+  asking?: boolean; // /whoami is in flight for the next queued DM.
 }
 interface Turn {
   arm: Arm;
@@ -248,6 +251,31 @@ export function createHollerbackExtension({
       if (candidate.autoAttempted) notify(ctx, "Reply delivery unconfirmed; not retried.", "warning");
     }
 
+    // Fails closed: a check that throws is a no.
+    async function isAnswerer(transport: Transport, signal: AbortSignal) {
+      try { return await transport.isAnswerer({ signal }) === true; }
+      catch { return false; }
+    }
+
+    const rearmHint = (candidate: Arm) =>
+      `Run \`hollerback enable pi\`, then /hollerback ${candidate.autoModel ? "auto" : "on"}.`;
+
+    // One notice per disarm: stop() ends the arm and drops its queue, so nothing else reports it.
+    function disarmNotAnswerer(candidate: Arm, ctx: ExtensionContext) {
+      if (!live(candidate)) return;
+      stop(candidate, ctx);
+      notify(ctx, "Disarmed: hollerback has not made this key the answerer of the owner's DM, or did not confirm it. " +
+        rearmHint(candidate), "warning");
+    }
+
+    function disarmRefused(candidate: Arm, ctx: ExtensionContext) {
+      if (!live(candidate)) return;
+      candidate.autoAttempted = false; // Refused is a definite outcome, not an unconfirmed delivery.
+      stop(candidate, ctx);
+      notify(ctx, "Disarmed: hollerback refused the reply: this key may not answer the owner's DM. " +
+        "Not sent, not retried. " + rearmHint(candidate), "warning");
+    }
+
     function finishTurn() {
       const finished = isolated;
       isolated = undefined;
@@ -257,7 +285,7 @@ export function createHollerbackExtension({
     }
 
     function schedule(ctx: ExtensionContext, delay = 0) {
-      if (timer || closed || runInFlight || arm?.sending || (!pending && !isolated && !arm?.queue.length)) return;
+      if (timer || closed || runInFlight || arm?.sending || arm?.asking || (!pending && !isolated && !arm?.queue.length)) return;
       // Do not dispatch inside Pi's agent_settled handler. Pi defers sends from those
       // handlers, potentially behind other extensions' queued actions.
       timer = setTimeout(() => {
@@ -279,23 +307,47 @@ export function createHollerbackExtension({
           notify(ctx, "No model selected; queued DMs discarded.", "warning");
           return;
         }
-        const dm = arm.queue.shift()!;
-        pending = { arm, dm, details: Object.freeze({ messageId: dm.id }), invalid: false };
-        try {
-          pi.sendMessage({
-            customType: CUSTOM,
-            display: true,
-            content: starterContent(dm),
-            details: pending.details,
-          }, { triggerTurn: true });
-          schedule(ctx, 150);
-        } catch {
-          finishTurn();
-          notify(ctx, "Could not start Signal turn; discarded.", "warning");
-          schedule(ctx);
-        }
+        void askAndDispatch(arm, ctx);
       }, delay);
       timer.unref();
+    }
+
+    // Asks for every DM, right before its turn: the answerer may have changed since arming.
+    async function askAndDispatch(candidate: Arm, ctx: ExtensionContext) {
+      const { transport } = candidate;
+      if (!transport) return;
+      candidate.asking = true; // The DM stays queued, and schedule() waits, until the answer.
+      const answers = await isAnswerer(transport, candidate.controller.signal);
+      candidate.asking = false;
+      if (!live(candidate)) return;
+      if (!answers) {
+        disarmNotAnswerer(candidate, ctx);
+        return;
+      }
+      if (timer || runInFlight || pending || isolated || candidate.sending || candidate.approval || waitingForUI ||
+          !ctx.isIdle() || ctx.hasPendingMessages() || !ctx.model) {
+        schedule(ctx, 150); // Pi got busy meanwhile. Ask again when it is idle.
+        return;
+      }
+      if (!disarmAutoForModel(candidate, ctx)) dispatch(candidate, ctx);
+    }
+
+    function dispatch(candidate: Arm, ctx: ExtensionContext) {
+      const dm = candidate.queue.shift()!;
+      pending = { arm: candidate, dm, details: Object.freeze({ messageId: dm.id }), invalid: false };
+      try {
+        pi.sendMessage({
+          customType: CUSTOM,
+          display: true,
+          content: starterContent(dm),
+          details: pending.details,
+        }, { triggerTurn: true });
+        schedule(ctx, 150);
+      } catch {
+        finishTurn();
+        notify(ctx, "Could not start Signal turn; discarded.", "warning");
+        schedule(ctx);
+      }
     }
 
     async function start(ctx: ExtensionContext, autoModel?: string) {
@@ -316,7 +368,13 @@ export function createHollerbackExtension({
           if (!live(candidate)) return;
           phase = "could not initialize transport";
           const transport = await makeTransport(config);
+          if (!live(candidate)) return;
+          const answers = await isAnswerer(transport, candidate.controller.signal);
           if (!live(candidate) || disarmAutoForModel(candidate, ctx)) return;
+          if (!answers) {
+            disarmNotAnswerer(candidate, ctx);
+            return;
+          }
           candidate.config = config;
           candidate.transport = transport;
           phase = "gateway listener stopped";
@@ -379,8 +437,9 @@ export function createHollerbackExtension({
       catch { return { status: "unknown" as const }; }
     }
 
-    function reportSend(ctx: ExtensionContext, result: Awaited<ReturnType<typeof send>>) {
-      if (result.status === "sent") notify(ctx, "Reply sent.");
+    function reportSend(candidate: Arm, ctx: ExtensionContext, result: Awaited<ReturnType<typeof send>>) {
+      if (result.status === "refused") disarmRefused(candidate, ctx);
+      else if (result.status === "sent") notify(ctx, "Reply sent.");
       else if (result.status === "rejected") notify(ctx, "Reply rejected; not retried.", "warning");
       else notify(ctx, "Reply delivery unknown (unconfirmed); not retried.", "warning");
     }
@@ -399,7 +458,7 @@ export function createHollerbackExtension({
               disarmAutoForModel(candidate, ctx)) return;
           candidate.autoAttempted = true;
           const result = await send(transport, draft, signal);
-          if (live(candidate)) reportSend(ctx, result);
+          if (live(candidate)) reportSend(candidate, ctx, result);
         } finally {
           candidate.autoAttempted = false;
           candidate.sending = undefined;
@@ -440,7 +499,7 @@ export function createHollerbackExtension({
         const attempt = Promise.resolve().then(() => cancel.aborted ? undefined : send(transport, draft, cancel));
         candidate.sending = attempt;
         const result = await attempt;
-        if (live(candidate) && result) reportSend(ctx, result);
+        if (live(candidate) && result) reportSend(candidate, ctx, result);
       } catch {
         notify(ctx, "Could not confirm the draft.", "warning");
       } finally {
@@ -481,8 +540,9 @@ export function createHollerbackExtension({
 
     // Default behavior: an extension loaded into a local TUI session with a
     // real model arms hands-free automatically, so the session itself receives
-    // and answers the owner's Signal DMs. Set HOLLERBACK_PI_DISARM=1 to start
-    // disarmed (the old behavior) and arm manually with /hollerback auto.
+    // and answers the owner's Signal DMs. As with the command, start() asks
+    // hollerback first and arms only if this key is the DM's answerer. Set
+    // HOLLERBACK_PI_DISARM=1 to start disarmed and arm with /hollerback auto.
     pi.on("session_start", (_event, ctx) => {
       if (closed || process.env.HOLLERBACK_PI_DISARM === "1") return;
       if (!ctx.hasUI || ctx.mode !== "tui") return;
