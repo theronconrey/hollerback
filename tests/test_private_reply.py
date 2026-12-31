@@ -5,7 +5,8 @@ The gateway is the one `hollerback start` builds (test_answering_backend's
 World), and the whole path is real: the prompt, the owner's answer, the
 router, `_send_agent_reply` and `_send_to_owner`. Only signal-cli is fake: it
 records what is sent, takes exactly the arguments SignalClient.send takes and
-reports each DM as SignalClient does (on_send). No gateway method is stubbed.
+reports each DM as SignalClient does (on_send). No gateway method is replaced,
+except that two tests hold the real `_group_role` back for a while.
 """
 
 import asyncio
@@ -19,8 +20,9 @@ from hollerback.agent_router import AGENT_ERROR_REPLY
 from hollerback.backends import PermissionRequest
 from hollerback.gateway import PRIVATE_REPLY_PREFIX
 from hollerback.profiles import TrustProfiles
+from test_agent_answers import GID2
 from test_agent_identity import GID, OTHER, OWNER
-from test_answering_backend import GROUP, fast, until, world  # noqa: F401 (fixtures)
+from test_answering_backend import GROUP, GROUP2, fast, until, world  # noqa: F401 (fixtures)
 
 SECRET = "the dentist is on Tuesday"
 PRIVATE = PRIVATE_REPLY_PREFIX + SECRET
@@ -53,9 +55,9 @@ class Agent:
         ask = asyncio.ensure_future(self.ask(PermissionRequest(conversation, "Read calendar", "", kind="other")))
         if "impatient" in text:  # ends its turn without waiting for the answer
             self.late.append(ask)
-            while not self.open():
+            while not self.leave():
                 await asyncio.sleep(0)
-            return "never mind"
+            return None if "say nothing" in text else "never mind"
         assert await ask
         if self.hold:
             await self.go.wait()
@@ -93,8 +95,9 @@ class Phone:
 
 def rig(world, answering=None, fail=None, **kw):
     w = world(answering, backend=Agent(**kw))
-    w.fake.open = lambda: w.gw._broker._open_codes()
-    w.gw._profiles = TrustProfiles({}, {"plain": {"servers": [], "tools": {}}}, {GROUP: "plain"})
+    w.fake.open = w.fake.leave = lambda: w.gw._broker._open_codes()
+    w.gw._profiles = TrustProfiles({}, {"plain": {"servers": [], "tools": {}}},
+                                      {GROUP: "plain", GROUP2: "plain"})
     return w, Phone(w, fail)
 
 
@@ -167,28 +170,141 @@ async def test_private_reply_delivered_mark_ends_with_a_cancelled_turn(world):  
     await next_turn_is_the_groups(w, phone)
 
 
-@pytest.mark.parametrize("during_next", [False, True])
-async def test_private_reply_delivered_late_answer_marks_no_other_turn(world, during_next):  # noqa: F811
-    # the agent ended its turn with the request still open; the owner answers
-    # it when that turn is over: between turns, or while the next one runs
+async def refused_as_late(w, phone, code):
+    """`private` for this request decides nothing, and the owner is told once."""
+    seen = len(phone.dms)
+    await w.hear(OWNER, f"yes {code} private")
+    await until(lambda: len(phone.dms) > seen and not w.gw._broker._notices)
+    [(to, notice)] = phone.dms[seen:]
+    assert to == OWNER and code in notice and "has ended" in notice and "nothing was decided" in notice
+    assert f"yes {code} or no {code}" in notice
+    assert code in w.fake.open() and w.gw._private_turns == set()
+
+
+@pytest.mark.parametrize("ending,groups", [("", [(GID, "never mind")]), (", say nothing", [])])
+@pytest.mark.parametrize("word", ["yes", "no"])
+async def test_private_reply_delivered_late_answer_decides_nothing(world, caplog, word, ending, groups):  # noqa: F811
+    # the agent ended its turn with the request still open
+    caplog.set_level(logging.INFO)
+    w, phone = rig(world)
+    code = await prompted(w, phone, "calendar, but impatient" + ending)
+    await until(lambda: w.idle(GROUP))
+    assert phone.groups == groups
+    await refused_as_late(w, phone, code)
+    assert not w.fake.late[0].done() and f"Permission request {code}" not in caplog.text
+    await w.hear(OWNER, f"{word} {code}")
+    assert await w.fake.late[0] is (word == "yes")
+    [line] = [r.getMessage() for r in caplog.records if f"Permission request {code}" in r.getMessage()]
+    assert line.endswith(("allowed" if word == "yes" else "denied") + " (code)")
+    assert phone.private() == []
+    await next_turn_is_the_groups(w, phone)
+
+
+async def shared_turn_waiting(w, phone):
+    """The group's next turn, its request answered with a plain yes, running
+    until `go`: its reply is to be shared."""
+    before = set(w.fake.open())
+    await w.hear(OTHER, "calendar again", GID)
+    await until(lambda: set(w.fake.open()) - before)
+    [second] = set(w.fake.open()) - before
+    await until(lambda: any(second in t for _, t in phone.dms))
+    await w.hear(OWNER, f"yes {second}")
+
+
+async def test_private_reply_delivered_late_answer_during_the_next_turn(world):  # noqa: F811
     w, phone = rig(world, hold=True)
     code = await prompted(w, phone, "calendar, but impatient")
     await until(lambda: w.idle(GROUP))
-    assert phone.groups == [(GID, "never mind")]
+    await shared_turn_waiting(w, phone)
+    await refused_as_late(w, phone, code)
+    w.fake.go.set()
+    await until(lambda: w.idle(GROUP))
+    assert phone.groups == [(GID, "never mind"), (GID, SECRET)] and phone.private() == []
+
+
+@pytest.mark.parametrize("during_next", [False, True])
+async def test_private_reply_delivered_request_registered_after_its_turn(world, during_next):  # noqa: F811
+    # G9.14 review F3: the turn ends while its request is still being looked
+    # up (_group_role), so the owner is asked only once the turn is over
+    w, phone = rig(world, hold=True)
+    held, release, real = asyncio.Event(), asyncio.Event(), w.gw._group_role
+
+    async def group_role(group_id, aci, number):  # the real one, held for that request only
+        if asyncio.current_task() in w.fake.late:
+            held.set()
+            await release.wait()
+        return await real(group_id, aci, number)
+    w.gw._group_role = group_role
+    w.fake.leave = held.is_set
+    await w.hear(OTHER, "calendar, but impatient", GID)
+    await until(lambda: w.idle(GROUP))
+    assert held.is_set() and w.fake.open() == [] and phone.groups == [(GID, "never mind")]
     if during_next:
-        await w.hear(OTHER, "calendar again", GID)
-        await until(lambda: len(w.fake.open()) == 2)
-        second = next(c for c in w.fake.open() if c != code)
-        await until(lambda: any(second in t for _, t in phone.dms))
-        await w.hear(OWNER, f"yes {second}")  # this turn is to be shared
-    await w.hear(OWNER, f"yes {code} private")
-    assert await w.fake.late[0]  # still a yes
-    assert w.gw._private_turns == set()
+        await shared_turn_waiting(w, phone)
+    seen = len(phone.dms)
+    release.set()
+    await until(lambda: len(phone.dms) > seen)
+    [code] = w.fake.open()
+    assert code in phone.dms[-1][1] and "private" not in phone.dms[-1][1]  # not offered any more
+    await refused_as_late(w, phone, code)
     if during_next:
         w.fake.go.set()
         await until(lambda: w.idle(GROUP))
         assert phone.groups[1:] == [(GID, SECRET)]
-    assert phone.private() == []
+    await next_turn_is_the_groups(w, phone)
+    await w.hear(OWNER, f"no {code}")
+    assert await w.fake.late[0] is False and phone.private() == []
+
+
+async def test_private_reply_delivered_while_the_reply_can_still_be_kept_back(world):  # noqa: F811
+    # the agent is done but the reply isn't out (the router's re-check runs):
+    # private still holds; once it is on its way to the group, it is too late
+    w, phone = rig(world)
+    checking, check, real = asyncio.Event(), asyncio.Event(), w.gw._group_role
+
+    async def group_role(group_id, aci, number):  # the real one, held for the check before the reply
+        if w.fake.late and asyncio.current_task() is w.gw._router._conversations[GROUP].worker:
+            checking.set()
+            await check.wait()
+        return await real(group_id, aci, number)
+    w.gw._group_role = group_role
+    code = await prompted(w, phone, "calendar, but impatient")
+    await asyncio.wait_for(checking.wait(), 20)
+    await w.hear(OWNER, f"yes {code} private")
+    check.set()
+    await until(lambda: w.idle(GROUP))
+    assert phone.private() == [(OWNER, PRIVATE_REPLY_PREFIX + "never mind")] and phone.groups == []
+
+    sending, sent, send_group = asyncio.Event(), asyncio.Event(), phone.send_group
+
+    async def slow(group_id, message):
+        sending.set()
+        await sent.wait()
+        return await send_group(group_id, message)
+    w.signal.send_group.side_effect = slow
+    code = await prompted(w, phone, "calendar, but impatient")
+    await asyncio.wait_for(sending.wait(), 20)
+    await refused_as_late(w, phone, code)
+    sent.set()
+    await until(lambda: w.idle(GROUP))
+    assert phone.groups == [(GID, "never mind")]
+    await w.hear(OWNER, f"no {code}")
+
+
+async def test_private_reply_delivered_whatever_ends_in_another_group(world):  # noqa: F811
+    w, phone = rig(world, hold=True)
+    code = await prompted(w, phone)
+    await w.hear(OTHER, "good morning", GID2)
+    await until(lambda: w.idle(GROUP2))
+    assert phone.groups == [(GID2, "hello all")]
+    await w.hear(OWNER, f"yes {code} private")
+    assert w.gw._private_turns == {GROUP}
+    await w.hear(OTHER, "good morning", GID2)  # nor is the other group's reply kept back
+    await until(lambda: w.idle(GROUP2))
+    assert phone.groups == [(GID2, "hello all")] * 2 and w.gw._private_turns == {GROUP}
+    w.fake.go.set()
+    await until(lambda: w.idle(GROUP))
+    assert phone.private() == [(OWNER, PRIVATE)] and len(phone.groups) == 2
     await next_turn_is_the_groups(w, phone)
 
 

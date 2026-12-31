@@ -68,7 +68,7 @@ class _Pending:
     kind: str = "unknown"
     sent_at: float | None = None  # monotonic time the prompt went out; None while sending
     sent_ts: int | None = None  # the prompt's Signal timestamp, matched against reply quotes
-    turn_over: bool = False  # the turn that asked has ended: there is no reply left to keep private
+    in_turn: Callable[[], bool] | None = None  # the turn that asked still has a reply to keep private
 
 
 class PermissionBroker:
@@ -117,14 +117,6 @@ class PermissionBroker:
         if (ts := _ts(ts)) is not None:
             self._own_ts.append(ts)
 
-    def turn_over(self, conversation: str) -> None:
-        """This conversation's turn has ended. A request of it that is still
-        open (the agent didn't wait for the answer) can be answered as before,
-        but "private" then marks nothing: it would be the next turn's reply."""
-        for p in self._pending.values():
-            if p.conversation == conversation:
-                p.turn_over = True
-
     def open_requests(self) -> list[tuple[str, str, str, float | None]]:
         """(code, tool kind, conversation, seconds since the prompt went out
         or None while it is being sent) of each open request, oldest first.
@@ -140,9 +132,13 @@ class PermissionBroker:
             if code not in self._pending and code not in self._closed:
                 return code
 
-    async def ask(self, req: PermissionRequest) -> bool | None:
+    async def ask(self, req: PermissionRequest, in_turn: Callable[[], bool] | None = None) -> bool | None:
         """Ask the owner. True allow, False deny (no owner, timeout, send
-        failure). If the asking task is cancelled the request is withdrawn."""
+        failure). If the asking task is cancelled the request is withdrawn.
+        in_turn() says whether the turn that asked is still the conversation's
+        and its reply not yet sent (None: not tracked, always). Once it isn't,
+        the request can still be answered, but not with "private" (G9.14):
+        that would keep back another turn's reply, or none."""
         if self._owner is None:
             log.info("No access.owner set: denying %s for %s", req.kind or "a", req.conversation)
             return False
@@ -157,9 +153,9 @@ class PermissionBroker:
         answer: asyncio.Future = asyncio.get_running_loop().create_future()
         alone = not self._open_codes()
         self._pending[code] = p = _Pending(req.conversation, answer, _one_line(req.tool, 100) or "a tool",
-                                           req.kind or "unknown")
+                                           req.kind or "unknown", in_turn=in_turn)
         try:
-            ts = await self._send(self._owner, self._prompt_text(req, code, alone))
+            ts = await self._send(self._owner, self._prompt_text(req, code, alone, in_turn))
         except Exception as e:
             log.warning("Could not send a permission request to the owner: %s", e)
             self._pending.pop(code, None)
@@ -205,7 +201,8 @@ class PermissionBroker:
     def _open_codes(self) -> list[str]:
         return [c for c, p in self._pending.items() if not p.answer.done()]
 
-    def _prompt_text(self, req: PermissionRequest, code: str, alone: bool = False) -> str:
+    def _prompt_text(self, req: PermissionRequest, code: str, alone: bool = False,
+                     in_turn: Callable[[], bool] | None = None) -> str:
         tool = _one_line(req.tool, 100) or "a tool"
         who = self._describe(req.conversation)
         detail = _one_line(req.description, 10 * DETAIL_LIMIT) if req.description else ""
@@ -219,7 +216,7 @@ class PermissionBroker:
         else:
             answer = (f"Reply yes or no to this message (request {code}): "
                       "more than one request is open.")
-        if self._private_offered(req.conversation):
+        if self._private_offered(req.conversation) and (in_turn is None or in_turn()):
             answer += f" To allow it but keep this turn's reply out of the group, reply yes {code} private."
         if req.requested_by:
             who = f"{who}, for {_one_line(req.requested_by, 60)}"
@@ -267,8 +264,13 @@ class PermissionBroker:
             self._notify(f"Request {code}: private isn't available for that conversation, so nothing "
                          f"was decided. Reply yes {code} or no {code}.")
             return True
+        if private and p.in_turn is not None and not p.in_turn():
+            # too late: that turn's reply is out, or there was none
+            self._notify(f"Request {code}: the turn that asked has ended, so nothing can be kept private "
+                         f"and nothing was decided. Reply yes {code} or no {code}.")
+            return True
         self._pending.pop(code)
-        if private and allowed and not p.turn_over:
+        if private and allowed:
             self._on_private(p.conversation)  # before the agent hears the answer
         p.answer.set_result(allowed)
         self._last_answered = time.monotonic()

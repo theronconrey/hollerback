@@ -802,8 +802,6 @@ class Gateway:
     def _turn_done(self, conversation: str) -> None:
         # a private answer covers the turn it was given in, reply or no reply
         self._private_turns.discard(conversation)
-        if self._broker is not None:  # nor may a later answer to one of its requests mark the next turn
-            self._broker.turn_over(conversation)
 
     def _is_owner_conversation(self, conversation: str) -> bool:
         return self._owner is not None and conversation.strip().lower() == self._owner
@@ -904,8 +902,9 @@ class Gateway:
         import dataclasses
         conv = req.conversation
         sender = self._router.turn_sender(conv) if self._router is not None else None
+        in_turn = self._asking_turn(conv)  # before the lookups below: the turn may end during them
         if sender is None or not conv.startswith(GROUP_PREFIX):
-            return await self._ask_owner(req, sender)
+            return await self._ask_owner(req, sender, in_turn)
         gid = conv[len(GROUP_PREFIX):]
         role = await self._group_role(gid, sender, self._agent_numbers.get(sender))
         if role == "guest":
@@ -922,13 +921,20 @@ class Gateway:
                 return ALLOW_UNCACHED  # a repeat of this call is checked again
             # the prompt goes to the owner's own DM: their number, if known, helps
             label = (guest.number + ", " if guest is not None and guest.number else "") + sender[:8]
-            return await self._ask_owner(dataclasses.replace(req, requested_by=f"guest {label}"), sender)
+            return await self._ask_owner(dataclasses.replace(req, requested_by=f"guest {label}"), sender, in_turn)
         if role is None:  # removed or left mid-turn: the owner decides, knowing that
             return await self._broker.ask(dataclasses.replace(
-                req, requested_by=f"{sender[:8]}, who is no longer heard in this group"))
-        return await self._ask_owner(req, sender)
+                req, requested_by=f"{sender[:8]}, who is no longer heard in this group"), in_turn)
+        return await self._ask_owner(req, sender, in_turn)
 
-    async def _ask_owner(self, req, sender: str | None):
+    def _asking_turn(self, conversation: str):
+        """G9.14: a function saying whether the turn this conversation is in
+        now still is, with its reply not yet sent. A request takes it along,
+        so `yes <code> private` can only ever mark the turn that asked."""
+        token = self._router.turn_token(conversation) if self._router is not None else None
+        return lambda: token is not None and self._router.turn_token(conversation) is token
+
+    async def _ask_owner(self, req, sender: str | None, in_turn):
         """Put the request to the owner. A conversation other than the
         owner's own (a contact's DM, a group whose turn isn't the owner's)
         is told once per turn that it is waiting for the owner's approval,
@@ -939,7 +945,7 @@ class Gateway:
         if (self._router is not None and owner and sender is not None
                 and conv.lower() != owner and sender.lower() != owner):
             self._router.waiting(conv)
-        return await self._broker.ask(req)
+        return await self._broker.ask(req, in_turn)
 
     def _in_conversation_dir(self, req) -> bool:
         """The request names at least one path and each one, made absolute
