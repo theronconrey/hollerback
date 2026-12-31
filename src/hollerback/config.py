@@ -7,6 +7,7 @@ Atomic writes. Missing keys fall back to defaults.
 
 import ipaddress
 import logging
+import math
 import re
 import os
 import tempfile
@@ -734,8 +735,8 @@ def _profiles(ag: dict) -> tuple[dict[str, dict], dict[str, dict], dict[str, str
                 raise ValueError(f"{where}.tools.{glob!r} must be allow, ask or deny")
         expires = prof.get("expires_after")
         if expires is not None and (isinstance(expires, bool) or not isinstance(expires, (int, float))
-                                    or expires <= 0):
-            raise ValueError(f"{where}.expires_after must be a positive number of seconds")
+                                    or expires <= 0 or isinstance(expires, float) and not math.isfinite(expires)):
+            raise ValueError(f"{where}.expires_after must be a positive, finite number of seconds")
         profiles[name] = {"servers": list(servers), "surfaces": list(surfaces),
                           "tools": dict(tools), "expires_after": expires}
     bindings_raw = ag.get("profile_bindings") or {}

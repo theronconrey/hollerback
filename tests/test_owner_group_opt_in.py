@@ -289,7 +289,7 @@ async def backend(tmp_path, home, monkeypatch):  # noqa: F811
     monkeypatch.setenv("FAKE_ACP_LOG", str(tmp_path / "agent.jsonl"))
     monkeypatch.setenv("FAKE_ACP_STATE", str(tmp_path / "agent-state.json"))
     monkeypatch.setenv("FAKE_ACP_START_MODE", "default")
-    monkeypatch.setattr(acp_stdio, "MODE_RESET_TIMEOUT", 0.5)
+    monkeypatch.setattr(acp_stdio, "MODE_TIMEOUT", 0.5)
     b = AcpStdioBackend([sys.executable, FAKE], cwd=tmp_path, inherit_env=FAKE_ENV, owner=OWNER,
                         owner_permission_mode="acceptEdits", shared_cwd=tmp_path / "shared",
                         session_store=SessionStore(tmp_path / "sessions.json"), namespace="t")
@@ -326,6 +326,34 @@ async def test_owner_group_opt_in_a_failed_switch_is_set_back(backend):
         await owner_turn(backend)
     assert [e["mode"] for e in backend.events("set_mode")] == ["acceptEdits", "default"]
     assert backend.events("prompt") == []
+
+
+async def test_owner_group_opt_in_a_switch_that_hangs_ends_and_the_session_is_dropped(backend):
+    backend._env["FAKE_ACP_SETMODE_HANG"] = "acceptEdits"
+    await backend.start()
+    with pytest.raises(RuntimeError, match="did not answer when its session was put in the owner's mode"):
+        await owner_turn(backend)
+    assert backend.events("prompt") == []  # no turn in a mode nobody knows
+    # dropped although a reset would be answered: the switch may still arrive after it
+    [first] = backend.events("new_session")
+    assert first["session"] in backend._abandoned and GROUP not in backend._sessions
+    assert await asyncio.wait_for(backend.prompt(GROUP, "mode", sender=CONTACT), 15) == "default"
+    assert len(backend.events("new_session")) == 2 and backend.events("resume_session") == []
+
+
+async def test_owner_group_opt_in_opening_a_session_ends_when_setting_its_mode_hangs(backend):
+    await backend.start()
+    assert await asyncio.wait_for(backend.prompt(GROUP, "mode", sender=CONTACT), 15) == "default"
+    await backend.close()
+    # the next agent resumes and starts sessions in another mode, and never answers the switch
+    backend._env.update(FAKE_ACP_START_MODE="auto", FAKE_ACP_SETMODE_HANG="default")
+    await backend.start()
+    with pytest.raises(acp_stdio.PermissionModeError, match="did not answer"):
+        await asyncio.wait_for(backend.prompt(GROUP, "mode", sender=CONTACT), 15)
+    # the resumed session was given up, then the new one: neither took a turn or is kept
+    assert len(backend.events("resume_session")) == 1 and len(backend.events("new_session")) == 2
+    assert len(backend.events("prompt")) == 1 and GROUP not in backend._sessions
+    assert backend._store.get(backend._shared_key, GROUP) is None
 
 
 async def test_owner_group_opt_in_no_one_to_ask_or_a_failing_check_refuses(backend):

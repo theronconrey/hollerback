@@ -113,7 +113,7 @@ CONVERSATION_DIR_PREFIX = "conv-"
 # loaded, while the flag settings (hooks, env, permissions) still apply.
 NON_OWNER_SETTING_SOURCES: tuple[str, ...] = ()
 REOPEN_TIMEOUT = 60.0  # seconds for session/list pages and session/resume or load
-MODE_RESET_TIMEOUT = 10.0  # seconds the agent has to take a session out of the owner's mode
+MODE_TIMEOUT = 10.0  # seconds the agent has to answer when a session's mode is set
 REOPEN_ATTEMPTS = 3  # transient reopen failures in a row before a new session is used
 MAX_LIST_PAGES = 50
 _NOT_FOUND = -32002  # ACP resource_not_found
@@ -1058,7 +1058,10 @@ class AcpStdioBackend:
         turn. False, leaving the session in its own (asking) mode, when there
         is nothing to switch to: the two modes are the same, either is "agent"
         (no mode of ours to set or to go back to), or the agent doesn't offer
-        the owner's mode. Whoever gets True must call _leave_owner_mode."""
+        the owner's mode. Whoever gets True must call _leave_owner_mode. A
+        switch that fails is set back and fails the turn; one not answered
+        within MODE_TIMEOUT could still take effect after a reset, so then the
+        session is never used again (G10.2)."""
         owner_mode, own_mode = self._owner_permission_mode, self._mode_for(conversation)
         if not owner_mode or not own_mode or owner_mode == own_mode or KEEP_AGENT_MODE in (owner_mode, own_mode):
             return False
@@ -1068,7 +1071,10 @@ class AcpStdioBackend:
             return False
         self._wanted_mode[sid] = owner_mode  # a switch the agent reports meanwhile is judged against this
         try:
-            await conn.set_session_mode(session_id=sid, mode_id=owner_mode)
+            await asyncio.wait_for(conn.set_session_mode(session_id=sid, mode_id=owner_mode), MODE_TIMEOUT)
+        except asyncio.TimeoutError as e:
+            self._abandon_owner_mode(sid, conversation)
+            raise RuntimeError("the agent did not answer when its session was put in the owner's mode") from e
         except BaseException:
             await self._leave_owner_mode(conn, sid, conversation)  # whatever mode it is in now
             raise
@@ -1078,7 +1084,7 @@ class AcpStdioBackend:
         """Put the session back in its conversation's mode after the owner's
         turn, always by asking the agent (what we last knew of its mode may be
         stale). If that can't be confirmed, for any reason including this task
-        being cancelled or no answer within MODE_RESET_TIMEOUT, the session is
+        being cancelled or no answer within MODE_TIMEOUT, the session is
         never used again: the next turn gets a new one, which starts in the
         asking mode. The turn's reply is not lost: only a cancellation is
         raised from here."""
@@ -1086,25 +1092,29 @@ class AcpStdioBackend:
         self._wanted_mode[sid] = own_mode
         restored = False
         try:
-            await asyncio.wait_for(conn.set_session_mode(session_id=sid, mode_id=own_mode), MODE_RESET_TIMEOUT)
+            await asyncio.wait_for(conn.set_session_mode(session_id=sid, mode_id=own_mode), MODE_TIMEOUT)
             restored = True
         except Exception as e:
             log.error("Could not put session %s back in mode %r after the owner's turn (%s)", sid, own_mode,
                       str(e) or type(e).__name__)
         finally:
             if not restored:
-                # no awaits here: this must also hold while being cancelled
-                if self._sessions.get(conversation) == sid:
-                    del self._sessions[conversation]
-                self._conversation_of.pop(sid, None)
-                self._opened_with.pop(sid, None)
-                self._abandoned.add(sid)
-                log.warning("Session %s may still be in the owner's mode: it will not be reused", sid)
+                self._abandon_owner_mode(sid, conversation)
+
+    def _abandon_owner_mode(self, sid: str, conversation: str) -> None:
+        """The session's mode isn't known: never use it again. Not async, as
+        this must also hold while the turn is being cancelled."""
+        if self._sessions.get(conversation) == sid:
+            del self._sessions[conversation]
+        self._conversation_of.pop(sid, None)
+        self._opened_with.pop(sid, None)
+        self._abandoned.add(sid)
+        log.warning("Session %s may still be in the owner's mode: it will not be reused", sid)
 
     async def _set_mode(self, conn, resp, conversation: str) -> None:
         """Put a new or reopened session in its conversation's mode before its
-        first prompt. Fails closed: a session that can't be put in that mode
-        is not used."""
+        first prompt. Fails closed: a session that can't be put in that mode,
+        or not within MODE_TIMEOUT, is not used."""
         wanted, modes = self._mode_for(conversation), resp.modes
         setting = self._mode_setting(conversation)
         # recorded first: a mode switch reported while this runs is undone too
@@ -1125,7 +1135,10 @@ class AcpStdioBackend:
             raise PermissionModeError(
                 f"{setting} {wanted!r} is not one of the agent's modes "
                 f"({', '.join(available)})")
-        await conn.set_session_mode(session_id=resp.session_id, mode_id=wanted)
+        try:
+            await asyncio.wait_for(conn.set_session_mode(session_id=resp.session_id, mode_id=wanted), MODE_TIMEOUT)
+        except asyncio.TimeoutError as e:
+            raise PermissionModeError(f"the agent did not answer when its session was put in mode {wanted!r}") from e
 
     def _mode_changed(self, session_id: str, mode: str | None) -> None:
         """The agent switched a session's mode on its own: switch it back to

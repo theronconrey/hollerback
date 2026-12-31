@@ -537,3 +537,11 @@ def test_profile_fails_closed_config_errors_never_show_a_value(tmp_path, extra):
     with pytest.raises(ValueError, match="^agent[.]") as e:
         load_config(write_config(tmp_path, {"mcp_catalog": CATALOG, **extra}))
     assert SECRET not in str(e.value)
+
+
+@pytest.mark.parametrize("value", [float("nan"), float("inf"), float("-inf")])
+def test_profile_fails_closed_expiry_must_be_finite(tmp_path, value):
+    extra = {"mcp_catalog": CATALOG, "profiles": {"p": {"servers": ["calendar"], "expires_after": value}}}
+    with pytest.raises(ValueError) as e:
+        load_config(write_config(tmp_path, extra))
+    assert str(e.value) == "agent.profiles.p.expires_after must be a positive, finite number of seconds"
