@@ -802,6 +802,8 @@ class Gateway:
     def _turn_done(self, conversation: str) -> None:
         # a private answer covers the turn it was given in, reply or no reply
         self._private_turns.discard(conversation)
+        if self._broker is not None:  # nor may a later answer to one of its requests mark the next turn
+            self._broker.turn_over(conversation)
 
     def _is_owner_conversation(self, conversation: str) -> bool:
         return self._owner is not None and conversation.strip().lower() == self._owner
@@ -981,12 +983,30 @@ class Gateway:
             # G8.17: the owner answered a tool request of this turn with
             # "private": its reply goes to the owner's DM, not the group
             self._private_turns.discard(conversation)
-            await self._send_to_owner(PRIVATE_REPLY_PREFIX + text)
+            await self._send_private_reply(conversation, text)
             return
         if conversation.startswith(GROUP_PREFIX):
             await self._signal.send_group(conversation[len(GROUP_PREFIX):], text)
         else:
             await self._signal.send(conversation, text)
+
+    async def _send_private_reply(self, conversation: str, text: str) -> None:
+        """G9.14: to the owner's DM, whoever answers it (`answering`): the
+        owner asked for it there. Never raises and never falls back to the
+        conversation. If it can't be sent it is lost, with one log line that
+        has the error's type only: neither the reply nor the error's text.
+        Not the broker's note_own_message: the text is the agent's and may
+        ask something, so it makes an unquoted yes/no doubtful, as every
+        agent reply in the owner's DM does (_saw_send)."""
+        if not self._owner:
+            log.warning("Could not send the private reply of a turn in %s: no access.owner",
+                        self._label(conversation))
+            return
+        try:
+            await self._send_to_owner(self._owner, PRIVATE_REPLY_PREFIX + text)
+        except Exception as e:
+            log.warning("Could not send the private reply of a turn in %s to the owner: %s",
+                        self._label(conversation), type(e).__name__)
 
     async def _send_progress_note(self, conversation: str, text: str) -> None:
         """A progress note goes where the turn's reply goes. In the owner's

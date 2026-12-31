@@ -68,6 +68,7 @@ class _Pending:
     kind: str = "unknown"
     sent_at: float | None = None  # monotonic time the prompt went out; None while sending
     sent_ts: int | None = None  # the prompt's Signal timestamp, matched against reply quotes
+    turn_over: bool = False  # the turn that asked has ended: there is no reply left to keep private
 
 
 class PermissionBroker:
@@ -115,6 +116,14 @@ class PermissionBroker:
         notices, it doesn't make a later unquoted yes/no doubtful."""
         if (ts := _ts(ts)) is not None:
             self._own_ts.append(ts)
+
+    def turn_over(self, conversation: str) -> None:
+        """This conversation's turn has ended. A request of it that is still
+        open (the agent didn't wait for the answer) can be answered as before,
+        but "private" then marks nothing: it would be the next turn's reply."""
+        for p in self._pending.values():
+            if p.conversation == conversation:
+                p.turn_over = True
 
     def open_requests(self) -> list[tuple[str, str, str, float | None]]:
         """(code, tool kind, conversation, seconds since the prompt went out
@@ -259,7 +268,7 @@ class PermissionBroker:
                          f"was decided. Reply yes {code} or no {code}.")
             return True
         self._pending.pop(code)
-        if private and allowed:
+        if private and allowed and not p.turn_over:
             self._on_private(p.conversation)  # before the agent hears the answer
         p.answer.set_result(allowed)
         self._last_answered = time.monotonic()

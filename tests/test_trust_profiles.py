@@ -402,21 +402,17 @@ async def test_private_verdict_no_is_just_a_no():
 
 async def test_private_turn_reply_goes_to_the_owner_and_the_mark_ends_with_the_turn(tmp_path):
     g = gateway(tmp_path)
-    to_owner = []
-
-    async def send_to_owner(text):
-        to_owner.append(text)
-    g._send_to_owner = send_to_owner
     assert g._offers_private(GROUP) and not g._offers_private(OTHER_GROUP) and not g._offers_private(CONTACT)
 
     g._private_turns.add(GROUP)
     await g._send_agent_reply(GROUP, "the dentist is on Tuesday")
-    assert to_owner == [PRIVATE_REPLY_PREFIX + "the dentist is on Tuesday"]
+    # through the real _send_to_owner: what signal-cli was asked to send
+    g._signal.send.assert_called_once_with(OWNER, PRIVATE_REPLY_PREFIX + "the dentist is on Tuesday")
     g._signal.send_group.assert_not_called()
 
     # a private turn that ends without a reply: the next turn's reply is the group's again
     g._private_turns.add(GROUP)
     g._turn_done(GROUP)
     await g._send_agent_reply(GROUP, "hello all")
-    g._signal.send_group.assert_called_once()
-    assert len(to_owner) == 1
+    g._signal.send_group.assert_called_once_with(GID, "hello all")
+    g._signal.send.assert_called_once()
