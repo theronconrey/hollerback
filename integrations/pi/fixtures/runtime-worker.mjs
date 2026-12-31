@@ -6,7 +6,7 @@ import { pathToFileURL, fileURLToPath } from 'node:url';
 import { createServer } from 'node:http';
 import { once } from 'node:events';
 import { setTimeout as delay } from 'node:timers/promises';
-import { existsSync } from 'node:fs';
+import { existsSync, rmdirSync } from 'node:fs';
 import { chmod, symlink, writeFile } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
 
@@ -42,7 +42,7 @@ const json = (res, value, status = 200) =>
 // `whoami` is the answer to GET /whoami: an object to send as JSON, or a function of the
 // response. A test changes it between calls with setWhoami.
 async function gateway({ respond, whoami = who('pi') } = {}) {
-  const requests = [], posts = [];
+  const requests = [], posts = [], streams = new Set(); // streams: the open /events connections.
   let stream;
   const server = createServer(async (req, res) => {
     requests.push([req.method, req.url, req.headers.authorization]);
@@ -52,6 +52,8 @@ async function gateway({ respond, whoami = who('pi') } = {}) {
       else json(res, whoami);
     } else if (req.method === 'GET' && req.url === '/events') {
       stream = res;
+      streams.add(res);
+      res.on('close', () => streams.delete(res));
       res.writeHead(200, { 'Content-Type': 'text/event-stream' });
       res.write(`id: ${id(0)}\nevent: ready\ndata: {}\n\nevent: live\ndata: {}\n\n`);
     } else if (req.method === 'POST' && req.url === '/send') {
@@ -69,10 +71,11 @@ async function gateway({ respond, whoami = who('pi') } = {}) {
     setWhoami(value) { whoami = value; },
     count: url => requests.filter(request => request[1] === url).length,
     connected: () => Boolean(stream),
+    listeners: () => streams.size,
     interrupt: () => stream.end(),
-    emit(seq, text, fields) {
+    emit(seq, text, fields) { // To every listener, as hollerback does.
       const data = { seq, aci: ownerAci, phone_number: null, timestamp: 1700000000000 + seq, text, ...fields };
-      stream.write(`id: ${id(seq)}\nevent: message\ndata: ${JSON.stringify(data)}\n\n`);
+      for (const open of streams) open.write(`id: ${id(seq)}\nevent: message\ndata: ${JSON.stringify(data)}\n\n`);
     },
     async close() {
       stream?.end();
@@ -472,15 +475,18 @@ async function localConfig() {
   }
 }
 
-// The rig of the whoami scenarios: the real extension and transport on the fake gateway.
-async function rig({ respond, whoami, config = {}, ask } = {}) {
+// The rig of the whoami and reload scenarios: the real extension and transport on the fake gateway.
+// With realLock the extension takes its own lock in /tmp (one per gateway port) instead of a counter.
+async function rig({ respond, whoami, config = {}, ask, realLock = false } = {}) {
   const { createHollerbackExtension } = await loadPrototype();
   const { createTransport } = await import('../transport.mjs');
   const gw = await gateway({ respond, whoami });
   const delivered = [], answers = []; // Barriers at the transport/extension boundary, not timers.
+  const lock = `/tmp/hollerback-pi-${process.getuid()}/${new URL(gw.config.baseUrl).port}-${ownerAci}.lock`;
+  const locked = () => existsSync(lock);
   let releases = 0;
   const factory = createHollerbackExtension({ loadConfig: () => gw.config,
-    acquireLock: () => () => { releases++; }, makeTransport(base) {
+    acquireLock: realLock ? undefined : () => () => { releases++; }, makeTransport(base) {
       const transport = createTransport({ ...base, reconnectMs: 10, ...config });
       return { ...transport, async isAnswerer(opts) {
         const yes = await (ask ? ask() : transport.isAnswerer(opts));
@@ -493,7 +499,7 @@ async function rig({ respond, whoami, config = {}, ask } = {}) {
   const plan = (seq, text) => r.plans.set(id(seq), [
     answer(fauxToolCall('hollerback_reply', { messageId: id(seq), text }), { stopReason: 'toolUse' }), answer('done')]);
   const cmd = args => r.session.prompt(`/hollerback ${args}`);
-  return { gw, r, delivered, answers, config, cmd, plan,
+  return { gw, r, delivered, answers, config, cmd, plan, locked,
     released: n => until(() => releases >= n, `disarmed ${n} time(s)`),
     releases: () => releases,
     async arm(mode = 'auto') {
@@ -508,7 +514,10 @@ async function rig({ respond, whoami, config = {}, ask } = {}) {
       assert.doesNotMatch(seen.join('\n'), new RegExp(`${token}|${ownerAci}|DM \\d`));
       return seen;
     },
-    async close() { await cmd('off'); await r.close(); await gw.close(); } };
+    async close() {
+      try { await cmd('off'); await r.close(); await gw.close(); }
+      finally { if (realLock && locked()) rmdirSync(lock); } // Only after a failure: scenarios assert its release.
+    } };
 }
 const enableHint = /has not made this key the answerer.*`hollerback enable pi`/;
 function oneNotice(notices, pattern, label) {
@@ -869,6 +878,114 @@ async function promptWording(modes) {
   } finally { await t.close(); }
 }
 
+// Pi's /reload: the SDK shuts the old extension instance down and starts a new one in the same session.
+async function reload(t) {
+  await Promise.race([t.r.session.reload({ async beforeSessionStart() { // Between the two instances.
+    assert.equal(t.locked(), false, 'the old instance released the lock');
+    await until(() => t.gw.listeners() === 0, 'the old connection ended');
+  } }), delay(10_000, null, { ref: false }).then(() => assert.fail('timed out: reload'))]);
+}
+async function armedByStart(t, events) {
+  await until(() => t.gw.count('/events') === events, `connection ${events}`);
+  oneNotice(t.notices(), /^Hollerback: Armed auto\./, 'armed');
+  assert.equal(t.gw.listeners(), 1);
+  assert.ok(t.locked(), 'lock held while armed');
+}
+async function oneReply(t, seq) {
+  const posts = t.gw.posts.length;
+  t.dm(seq);
+  await until(() => t.r.notices.length, `reply ${seq} reported`);
+  assert.deepEqual(t.notices(), ['Hollerback: Reply sent.']);
+  assert.deepEqual(t.gw.posts.slice(posts), [{ phone_number: ownerAci, message: `reply ${seq}` }]);
+}
+async function offAndReleased(t) {
+  await t.cmd('off');
+  await until(() => !t.locked() && t.gw.listeners() === 0, 'off ended the connection and released the lock');
+  assert.deepEqual(t.notices(), ['Hollerback: Off.']);
+}
+const ARM = ['/whoami', '/events'], REPLY = ['/whoami', '/send'];
+// Everything the gateway was asked, in order: a second listener, check or reply would show here.
+function finished(t, expected) {
+  assert.deepEqual(t.gw.requests.map(request => request[1]), expected);
+  assert.equal(t.r.faux.state.callCount, t.gw.posts.length, 'one model call per reply');
+  assert.deepEqual(t.r.errors, []);
+}
+
+async function reloadRearms() {
+  delete process.env.HOLLERBACK_PI_DISARM;
+  const t = await rig({ realLock: true });
+  try {
+    await armedByStart(t, 1);
+    await oneReply(t, 1);
+    await reload(t);
+    await armedByStart(t, 2);
+    await oneReply(t, 2);
+    await oneReply(t, 3); // A second reply to DM 2 would come before this one.
+    await offAndReleased(t);
+    finished(t, [...ARM, ...REPLY, ...ARM, ...REPLY, ...REPLY]);
+  } finally { await t.close(); }
+}
+
+async function reloadNotAnswerer() {
+  delete process.env.HOLLERBACK_PI_DISARM;
+  const t = await rig({ realLock: true, whoami: who('cursor') });
+  const disarmed = async label => {
+    await until(() => t.r.notices.length && !t.locked(), `${label}: refused and lock released`);
+    await t.cmd('status');
+    const notices = t.notices();
+    assert.equal(notices.pop(), 'Hollerback: Off.', label);
+    oneNotice(notices, enableHint, label);
+    assert.deepEqual(t.r.starts, [], label);
+  };
+  try {
+    await disarmed('session start');
+    await reload(t);
+    await disarmed('reload');
+    finished(t, ['/whoami', '/whoami']);
+    t.gw.setWhoami(who('pi'));
+    await reload(t);
+    await armedByStart(t, 1);
+    await oneReply(t, 1);
+    await offAndReleased(t);
+    finished(t, ['/whoami', '/whoami', ...ARM, ...REPLY]);
+  } finally { await t.close(); }
+}
+
+async function reloadAfterOff() {
+  delete process.env.HOLLERBACK_PI_DISARM;
+  const t = await rig({ realLock: true });
+  try {
+    await armedByStart(t, 1);
+    await offAndReleased(t);
+    await reload(t);
+    await armedByStart(t, 2);
+    await oneReply(t, 1);
+    await offAndReleased(t);
+    finished(t, [...ARM, ...ARM, ...REPLY]);
+  } finally { await t.close(); }
+}
+
+async function reloadDisarmEnv() {
+  delete process.env.HOLLERBACK_PI_DISARM;
+  const t = await rig({ realLock: true });
+  try {
+    await armedByStart(t, 1);
+    process.env.HOLLERBACK_PI_DISARM = '1';
+    await reload(t);
+    // An arm begun by the reload is already set when it resolves: status would say "Arming auto".
+    await t.cmd('status');
+    assert.deepEqual(t.notices(), ['Hollerback: Off.']);
+    assert.equal(t.locked(), false);
+    finished(t, ARM);
+    // Arming by command still works, and its requests are the first since the reload.
+    await t.cmd('auto');
+    await armedByStart(t, 2);
+    await oneReply(t, 1);
+    await offAndReleased(t);
+    finished(t, [...ARM, ...ARM, ...REPLY]);
+  } finally { await t.close(); }
+}
+
 if (process.argv[2] === 'smoke') await smoke();
 else if (process.argv[2] === 'integration') await integration();
 else if (process.argv[2] === 'local-config') await localConfig();
@@ -883,6 +1000,10 @@ else if (process.argv[2] === 'whoami-in-flight') await whoamiInFlight();
 else if (process.argv[2] === 'refused-send-disarms') await refusedSendDisarms();
 else if (process.argv[2] === 'auto-prompt-wording') await promptWording(['auto', 'on', 'auto']);
 else if (process.argv[2] === 'draft-prompt-wording') await promptWording(['on', 'auto', 'on']);
+else if (process.argv[2] === 'reload-rearms') await reloadRearms();
+else if (process.argv[2] === 'reload-not-answerer') await reloadNotAnswerer();
+else if (process.argv[2] === 'reload-after-off') await reloadAfterOff();
+else if (process.argv[2] === 'reload-disarm-env') await reloadDisarmEnv();
 else throw new Error('unknown scenario');
 
 async function autoArm() {

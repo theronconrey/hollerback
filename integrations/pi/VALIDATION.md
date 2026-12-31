@@ -5,7 +5,7 @@ The first two rows and the contract test row are current as of G9.13, run with N
 | Check | Result |
 |---|---|
 | `npm run check` | Syntax validation passed for the extension, transport and runtime worker. This is not a full TypeScript typecheck. |
-| `npm test` | 33 passed, none skipped: 19 transport tests and 14 real Pi SDK scenarios using a fake model. |
+| `npm test` | 37 passed, none skipped: 19 transport tests and 18 real Pi SDK scenarios using a fake model. |
 | `uv run pytest -q integrations/pi/test_gateway_contract.py` from the Hollerback root | 3 passed; real Python HTTP gateway and Node client on loopback, with Signal `send` mocked. |
 | Isolated Pi CLI `--mode rpc --no-mcp --no-extensions -e …/extension.ts`, then `get_commands` | Extension registered `/hollerback` with no configured model or gateway credential. |
 | Earlier unmodified upstream channel/MCP/SSE regression baseline | 253 passed; full upstream suite not rerun in this stage. |
