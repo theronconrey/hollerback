@@ -14,6 +14,7 @@ from datetime import timedelta
 from pathlib import Path
 
 import click
+from click.core import ParameterSource
 from rich.console import Console
 from rich.table import Table
 
@@ -42,6 +43,9 @@ def _load_or_exit(path: Path) -> Config:
 @click.group()
 @click.option("--config", "config_path", default=str(DEFAULT_CONFIG_PATH),
               show_default=True, help="Path to config file.")
+@click.option("--version", is_flag=True, is_eager=True, expose_value=False,
+              callback=lambda ctx, param, value: value and (_print_version(), ctx.exit()),
+              help="Print version and exit.")
 @click.pass_context
 def cli(ctx, config_path):
     ctx.ensure_object(dict)
@@ -50,14 +54,18 @@ def cli(ctx, config_path):
 
 # ── version ───────────────────────────────────────────────────────────────────
 
-@cli.command()
-def version():
-    """Print version and exit."""
+def _print_version() -> None:
     try:
         v = importlib.metadata.version("hollerback")
     except importlib.metadata.PackageNotFoundError:
         v = "dev"
     console.print(v)
+
+
+@cli.command()
+def version():
+    """Print version and exit."""
+    _print_version()
 
 
 # ── start ─────────────────────────────────────────────────────────────────────
@@ -111,7 +119,12 @@ def _build_gateway(cfg: Config, acct: str, config_path: Path | None = None):
 def start(ctx, account, detach, log_level):
     """Run the gateway (foreground) or install as a systemd unit."""
     if detach:
-        _start_detached()
+        # what was given on the command line goes into the unit; defaults don't
+        group = ctx.parent
+        given = (group is not None
+                 and group.get_parameter_source("config_path") is ParameterSource.COMMANDLINE)
+        _start_detached(config_path=ctx.obj["config_path"] if given else None,
+                        account=account, log_level=log_level)
         return
 
     config_path: Path = ctx.obj["config_path"]
@@ -191,11 +204,77 @@ def add_file_logging(path: Path) -> logging.Handler:
     return handler
 
 
-def _start_detached():
-    binary = shutil.which("hollerback") or sys.argv[0]
+def _own_command() -> str | None:
+    """The absolute path of the hollerback command that is running: sys.argv[0],
+    not resolved (`uv tool install` puts a link in ~/.local/bin that survives
+    upgrades; what it points to may not). hollerback on PATH only when argv[0]
+    is not a command (`python -m hollerback.cli` leaves a module's path)."""
+    own = os.path.abspath(sys.argv[0]) if sys.argv[0] else ""
+    if os.path.isfile(own) and os.access(own, os.X_OK):
+        return own
+    found = shutil.which("hollerback")
+    return os.path.abspath(found) if found else None
+
+
+def _systemd_word(word: str, command: bool = False) -> str:
+    """One word of ExecStart, quoted for systemd (systemd.service(5), "Command
+    lines"): % starts a specifier, and $ a variable except in the command
+    itself (the first word), where it is an ordinary character."""
+    out = word.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n").replace("%", "%%")
+    if not command:
+        out = out.replace("$", "$$")
+    plain = word and all((c.isascii() and c.isalnum()) or c in "/._-+:=@,%$" for c in word)
+    return out if plain else f'"{out}"'
+
+
+def _systemctl(*args: str) -> None:
+    """Run `systemctl --user ...` for start --detach. A failure ends the
+    command with what to do about it."""
+    try:
+        result = subprocess.run(["systemctl", "--user", *args], capture_output=True, text=True)
+    except OSError as e:
+        _detach_failed(f"Cannot run systemctl ({e.strerror or type(e).__name__}): start --detach needs systemd.",
+                       "Run `hollerback start` in the foreground instead.")
+    if result.returncode == 0:
+        return
+    lines = (result.stderr or "").strip().splitlines()
+    reason = lines[0] if lines else f"exit status {result.returncode}"
+    if "bus" in reason.lower() or "XDG_RUNTIME_DIR" in reason:
+        _detach_failed(f"No systemd user session: {reason}",
+                       "Log in as this user directly (not through su or sudo) and try again, "
+                       "or run `hollerback start` in the foreground.")
+    _detach_failed(f"systemctl --user {args[0]} failed: {reason}",
+                   "See `systemctl --user status hollerback` and `hollerback logs`.")
+
+
+def _detach_failed(what: str, do: str):
+    # click.echo: the text is not ours, and rich would read [ ] in it as markup
+    click.echo(f"{what}\n{do}", err=True)
+    sys.exit(1)
+
+
+def _start_detached(config_path: Path | None = None, account: str | None = None,
+                    log_level: str | None = None):
+    """Write the user unit for this command, with the options that were given,
+    and (re)start it."""
+    binary = _own_command()
+    if binary is None:
+        _detach_failed("Cannot tell where the hollerback command is: it is not on PATH.",
+                       "Run start --detach with the command's full path.")
+    if any(c in "\"'\\" or ord(c) < 32 or ord(c) == 127 for c in binary):
+        # systemd refuses such an executable however it is quoted
+        _detach_failed(f"systemd can't run a command whose path has a quote or backslash in it: {binary}",
+                       "Install hollerback somewhere else, or run `hollerback start` in the foreground.")
+    words = [_systemd_word(binary, command=True)]
+    if config_path is not None:
+        words += ["--config", _systemd_word(os.path.abspath(config_path))]
+    words.append("start")
+    if account is not None:
+        words += ["--account", _systemd_word(account)]
+    if log_level is not None:
+        words += ["--log-level", _systemd_word(log_level)]
     unit_dst = Path.home() / ".config" / "systemd" / "user" / "hollerback.service"
-    unit_dst.parent.mkdir(parents=True, exist_ok=True)
-    unit_dst.write_text(
+    unit = (
         "[Unit]\n"
         "Description=hollerback Signal gateway\n"
         "Documentation=https://github.com/theronconrey/hollerback\n"
@@ -204,7 +283,7 @@ def _start_detached():
         "\n"
         "[Service]\n"
         "Type=simple\n"
-        f"ExecStart={binary} start\n"
+        f"ExecStart={' '.join(words)}\n"
         "Restart=on-failure\n"
         "RestartSec=5s\n"
         "StandardOutput=journal\n"
@@ -217,9 +296,17 @@ def _start_detached():
         "[Install]\n"
         "WantedBy=default.target\n"
     )
-    subprocess.run(["systemctl", "--user", "daemon-reload"], check=True)
-    subprocess.run(["systemctl", "--user", "enable", "--now",
-                    "hollerback"], check=True)
+    try:
+        unit_dst.parent.mkdir(parents=True, exist_ok=True)
+        unit_dst.write_text(unit)
+    except OSError as e:
+        _detach_failed(f"Cannot write {unit_dst}: {e.strerror or type(e).__name__}",
+                       "Fix that, or run `hollerback start` in the foreground.")
+    _systemctl("daemon-reload")
+    _systemctl("enable", "hollerback")
+    # restart, not start: a unit that is already running takes up an upgrade
+    # and the unit just written
+    _systemctl("restart", "hollerback")
     result = subprocess.run(
         ["systemctl", "--user", "is-active", "hollerback"],
         capture_output=True, text=True
@@ -324,7 +411,7 @@ def _run_doctor(config_path: Path) -> list[tuple[str, bool, str]]:
     # 2. signal-cli binary
     cli_bin = shutil.which("signal-cli")
     check("signal-cli binary found", bool(cli_bin),
-          cli_bin or "sudo dnf install signal-cli")
+          cli_bin or SIGNAL_CLI_HINT)
 
     # 3. signal-cli address is local (plain HTTP, no auth)
     from .config import SIGNAL_CLI_REMOTE_WARNING, is_loopback_host
@@ -345,24 +432,13 @@ def _run_doctor(config_path: Path) -> list[tuple[str, bool, str]]:
     except Exception:
         check("signal-cli daemon reachable", False,
               f"signal-cli --account <number> daemon --http {http_hostport}\n"
-              "  or: systemctl --user enable --now signal-cli@+1XXXXXXXXXX")
+              + ("  or: systemctl --user enable --now signal-cli@+1XXXXXXXXXX"
+                 if _signal_cli_template().exists() else
+                 '  or run it as a systemd unit: see "Setup" in the README '
+                 "(https://github.com/theronconrey/hollerback#setup)"))
 
-    # 5. Java 21+
-    java = shutil.which("java")
-    if java:
-        try:
-            out = subprocess.run(
-                ["java", "-version"], capture_output=True, text=True
-            ).stderr
-            version_line = out.splitlines()[0] if out else ""
-            maj = _java_major(version_line)
-            ok = maj is not None and maj >= 21
-            check("Java 21+", ok,
-                  version_line if ok else f"found {version_line} — need 21+")
-        except Exception as e:
-            check("Java 21+", False, str(e))
-    else:
-        check("Java 21+", False, "sudo dnf install java-21-openjdk")
+    # 5. Java, as new as the installed signal-cli needs
+    check(*_java_check(_signal_cli_version(cli_bin) if cli_bin else None))
 
     # 6. Signal account configured
     acct = cfg.daemon.account
@@ -418,7 +494,7 @@ def _run_doctor(config_path: Path) -> list[tuple[str, bool, str]]:
     for label, ok, detail in _mcp_doctor_checks(cfg, MCP_STATUS_FILE):
         check(label, ok, detail)
 
-    # 12. home_conversation in allowed_users
+    # 12. home_conversation (optional: start and stop notices) in allowed_users
     hc = cfg.home_conversation
     if hc:
         in_list = (
@@ -428,8 +504,7 @@ def _run_doctor(config_path: Path) -> list[tuple[str, bool, str]]:
         check("home_conversation in allowed_users", in_list,
               "" if in_list else f"add {hc} to access.allowed_users")
     else:
-        check("home_conversation configured", False,
-              "set home_conversation in config")
+        check("home_conversation", True, "not set: no start and stop notices")
 
     return checks
 
@@ -475,12 +550,62 @@ def _mcp_doctor_checks(cfg, status_path: Path) -> list[tuple[str, bool, str]]:
     return checks
 
 
-def _java_major(version_line: str) -> int | None:
+SIGNAL_CLI_HINT = "install it from https://github.com/AsamK/signal-cli/releases"
+JAVA_HINT = ("Java 25 or later from your distribution "
+             "(Fedora: sudo dnf install java-25-openjdk-headless)")
+
+
+def _signal_cli_template() -> Path:
+    """The user unit behind signal-cli@<number>, which the README has you copy."""
+    return Path.home() / ".config" / "systemd" / "user" / "signal-cli@.service"
+
+
+def _signal_cli_version(cli_bin: str) -> tuple[int, int] | None:
+    """(0, 14) from `signal-cli --version` ("signal-cli 0.14.1"), or None if it
+    can't be read (it doesn't run at all under a Java that is too old)."""
     import re
-    m = re.search(r'"(\d+)', version_line)
-    if m:
-        return int(m.group(1))
-    return None
+    try:
+        out = subprocess.run([cli_bin, "--version"], capture_output=True, text=True, timeout=20).stdout
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+    m = re.search(r"^signal-cli\s+v?(\d+)\.(\d+)", out or "", re.MULTILINE)
+    return (int(m.group(1)), int(m.group(2))) if m else None
+
+
+def _java_check(signal_cli: tuple[int, int] | None) -> tuple[str, bool, str]:
+    """Doctor's Java row. signal-cli 0.14 and later need Java 25, older ones 21."""
+    need = 25 if signal_cli is not None and signal_cli >= (0, 14) else 21
+    label = f"Java {need}+"
+    if signal_cli is not None:
+        why = f"signal-cli {signal_cli[0]}.{signal_cli[1]} needs {need}+"
+    else:
+        why = "couldn't read signal-cli's version; 0.14 and later need Java 25"
+    java = shutil.which("java")
+    if not java:
+        return label, False, f"{why}: install {JAVA_HINT}"
+    try:
+        result = subprocess.run([java, "-version"], capture_output=True, text=True, timeout=20)
+    except (OSError, ValueError, subprocess.SubprocessError) as e:
+        return label, False, f"cannot run java -version ({type(e).__name__})"
+    line, major = _java_version(f"{result.stderr or ''}\n{result.stdout or ''}")
+    if major is None:
+        return label, False, f"can't read the version from java -version; {why}"
+    if major < need:
+        return label, False, f"found {line}, but {why}: install {JAVA_HINT}"
+    if signal_cli is None and major >= 25:
+        return label, True, line
+    return label, True, f"{line} ({why})"
+
+
+def _java_version(output: str) -> tuple[str, int | None]:
+    """The version line of `java -version` and its major version. Not always
+    the first line: with JAVA_TOOL_OPTIONS set, java says so before it."""
+    import re
+    for line in output.splitlines():
+        m = re.match(r'\s*\S+ version "(\d+)', line)
+        if m:
+            return line.strip(), int(m.group(1))
+    return "", None
 
 
 # ── channel ───────────────────────────────────────────────────────────────────
@@ -1077,15 +1202,14 @@ def setup(ctx):
 
     if not shutil.which("signal-cli"):
         err_console.print("[red]✗[/red] signal-cli not found.\n"
-                          "  Install: sudo dnf install signal-cli\n"
-                          "  Or: https://github.com/AsamK/signal-cli#installation")
+                          f"  {SIGNAL_CLI_HINT}")
         missing.append("signal-cli")
     else:
         console.print("[green]✓[/green] signal-cli found")
 
     if not shutil.which("java"):
         err_console.print("[red]✗[/red] java not found.\n"
-                          "  Install: sudo dnf install java-21-openjdk")
+                          f"  Install {JAVA_HINT}")
         missing.append("java")
     else:
         console.print("[green]✓[/green] java found")
@@ -1096,7 +1220,14 @@ def setup(ctx):
 
     # Signal account
     console.print("\n[bold]Signal account[/bold]")
-    account = click.prompt("Signal phone number (E.164, e.g. +16125551234)")
+    console.print("The Signal account hollerback runs as: the number registered with signal-cli for\n"
+                  "the gateway itself, not your own number.")
+    while True:
+        account = click.prompt("The gateway's own Signal number, not yours (E.164, e.g. +16125551234)").strip()
+        if is_e164(account):
+            break
+        console.print("[red]Not an E.164 number:[/red] a + followed by the country code and number, "
+                      "7-15 digits, no spaces or dashes")
     from .config import (
         DEFAULT_SIGNAL_CLI_HOST, DEFAULT_SIGNAL_CLI_PORT, SIGNAL_CLI_REMOTE_WARNING,
         is_loopback_host, normalize_signal_cli_host,
@@ -1134,9 +1265,10 @@ def setup(ctx):
     # Home conversation
     console.print("\n[bold]Notifications[/bold]")
     home = click.prompt(
-        "Home conversation (your number, for startup notifications)",
-        default=account,
-    )
+        "Home conversation: your own number, to be told when hollerback starts and stops "
+        "(optional, Enter for none)",
+        default="", show_default=False,
+    ).strip()
     if home and policy == "allowlist" and home not in allowed:
         allowed.append(home)
 
@@ -1148,7 +1280,7 @@ def setup(ctx):
     cfg.daemon.signal_cli_port = signal_cli_port
     cfg.access.dm_policy = policy
     cfg.access.allowed_users = allowed
-    cfg.home_conversation = home
+    cfg.home_conversation = home or None
     cfg.mcp.agents = [AgentEntry(name="default", key=secrets.token_urlsafe(32))]
 
     if config_path.exists():
