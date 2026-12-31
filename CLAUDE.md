@@ -220,10 +220,47 @@ needs `may_answer` at every refresh, and a refused /typing never reaches
 `ChannelTyping.start`, so it can't replace a running entry's check. A
 disabled answerer or `backend` is never the caller, so no key sends there.
 Refusals are logged at INFO with the agent's and the answerers' names; a
-change of answering is logged with classes and names. Not done here: the
-agent backend ignores `answering` (G9.7), and `hears`, the list tools and
-hollerback's own messages are not affected by it. Never put the recipient
-in the named refusal or its log line.
+change of answering is logged with classes and names. Not affected by it:
+`hears`, the list tools and hollerback's own messages (the agent backend
+follows it since G9.7). Never put the recipient in the named refusal or its
+log line.
+
+G9.7 (decisions/integrations.md, 2): the agent backend stays out where the
+answerer is a key. `Gateway._backend_answers(conversation)` is the one place
+that decides it: True with no registry or an empty answering, else
+`agents.answerers` (the registry's `answering()`, asked through
+`asyncio.to_thread`: it stats and may re-read config.yaml; a DM's account is
+the conversation's ACI, a group is `group:<id>`) must be within
+{`backend`}. A key's name there, enabled or not, means False, as does any
+error (logged with its type only); a failed live load leaves the last valid
+answering, so the backend keeps obeying that. It is asked in two places.
+Intake: `_handle` and `_admit_group` buffer as before and call
+`router.submit` only if it holds (INFO `Agent backend stays out of <_label>:
+answered by <names>`); the read receipt, verdicts, guest answers, `status`
+and `explain` come before or outside that branch and are unchanged. The
+router's re-check: `Gateway._agent_sender_trusted`, the `is_allowed` the
+router asks before each turn, reply, progress note (also the waiting note)
+and typing refresh, is now `_sender_trusted` (the trust check as it was) and
+then `_backend_answers` (DEBUG), so a queued message gets no turn and a
+running turn sends no reply or note and its typing is stopped at the next
+refresh; there is no second mechanism in `AgentRouter` (only its log lines
+and docstring changed). The turn is not cancelled, and its permission
+requests still go to the owner. `_group_names` is now filled for every
+heard group message, backend or not. Status: `_handle` passes
+`await Gateway._answering_lines()` to `_status_report(answering)`; the lines
+come from `AgentRegistry.answering_view()` (in a thread): answering and, of
+the same reading, name -> enabled, or None for the names while the file
+can't be loaded (`_valid`). One line per entry, classes sorted, after the
+report's other lines: `Answering <class>: the agent backend.` or `<name>
+(key enabled)` / `(key disabled, so nobody answers there)` / the
+can't-be-loaded wording; `_class_label` shows `group:<id>` as `_label` does
+when `_group_names` has its name, else `group <first 8 of the id>`; nothing
+with answering unset or no registry. `ChannelTyping` needed no change:
+/typing's `still_allowed` (G9.6) already asks `_caller` and `may_answer` at
+each refresh; tests `*answering_channel_typing*` hold it with the real
+`ChannelTyping`. Tests: `tests/test_answering_backend.py` (the gateway from
+`cli._build_gateway`, a fake backend, config.yaml rewritten). Never log a
+key or a config error's text there.
 
 ## MCP usage (HTTP/SSE transport)
 
@@ -397,7 +434,8 @@ reply, and `clear_all` runs when the last `/events` stream closes.
   callback (`Gateway._send_typing`: DM by ACI, group by groupId, signal-cli
   `sendTyping`, `stop` to clear). Started after the turn's trust check,
   refreshed every `TYPING_INTERVAL` (10 s) after re-checking `is_allowed`
-  (stops at once if that fails), stopped once however the turn ends (a
+  (trust, and since G9.7 that the backend still answers the conversation;
+  stops at once if that fails), stopped once however the turn ends (a
   refresh in flight is cancelled, so at most one `TYPING_TIMEOUT` call);
   failures and timeouts are logged at DEBUG only.
   `agent.typing: false` passes no callback.
@@ -416,7 +454,8 @@ reply, and `clear_all` runs when the last `/events` stream closes.
   Failures at DEBUG.
 - Status (G8.6): the owner's DM (`access.owner`) saying exactly `status`
   (trimmed, any case; `Gateway._is_status`, after trust and dedup in
-  `_handle`) gets `Gateway._status_report()`: built from memory only,
+  `_handle`) gets `Gateway._status_report()`: built from memory only (but
+  the `answering` lines, G9.7, read through the registry in a thread),
   plain text, never buffered, never a turn, never a verdict. Version,
   uptime, `signal.status` (StreamStatus), backend `running` (property on
   AcpStdioBackend) and optional `sandbox_status`, MCP state, running turns
@@ -508,7 +547,7 @@ owner-specific style guidance can be appended via `signal.style_prompt` in
 - Trusted inbound messages are buffered in `MessageBuffer` (in-memory, keyed by ACI, 500 messages per sender, 1000 senders) and the sender gets a read receipt.
 - Untrusted senders under `pairing` get a pairing code; they are not buffered and get no read receipt.
 - `get_messages` MCP tool returns buffered messages. The buffer is not persisted.
-- With an agent backend, each trusted message is also submitted to `AgentRouter` (`agent_router.py`), one turn at a time per conversation (the sender's ACI for a DM, `group:<id>` for a group), with a trust re-check before each turn and each reply. While the turn runs the conversation shows Signal's typing indicator (`agent.typing`, default true).
+- With an agent backend, each trusted message is also submitted to `AgentRouter` (`agent_router.py`), one turn at a time per conversation (the sender's ACI for a DM, `group:<id>` for a group), with a re-check before each turn, reply, note and typing refresh: the sender is still trusted and the conversation is still the backend's to answer. A conversation whose `answering` answerer is a key gets no turn at all (G9.7, under MCP auth; the message is buffered and receipted all the same). While the turn runs the conversation shows Signal's typing indicator (`agent.typing`, default true).
 - `approvals.py` is not used by the gateway at the moment.
 - Groups (M5, `groups.py`, `docs/roadmap/decisions/groups.md`): a group message is never a DM. `Gateway._handle_group` buffers it only if it addresses the gateway (`addressed_text`: @mention of the own ACI, a quote of its message, or `access.group_prefix`) and `Gateway._group_role` says the sender is heard there: the owner or a contact in a group that is trusted (`access.trusted_groups`, `TrustedGroups`, re-read live, fails closed) or that the owner is a current member of (G6.5; under dm_policy open only the owner gets the membership rule), or a guest (below). Otherwise it is dropped silently (no pairing code, no receipt). Group entries live in their own buffer store per group. With an agent backend the conversation id is `group:<id>` (`GROUP_PREFIX`), `AgentRouter` re-checks `is_allowed(conversation, sender)` per message, replies go to `send_group`, permission prompts go to the owner's DM, and verdicts are only taken from DMs. The channel uses `chat_id` `group:<id>`. Never render signal-cli's mention `name`: it is the member's phone number.
 - Guests (M6, `guests.py`, `docs/roadmap/decisions/guests.md`): a guest's DM gets `GUEST_DM_MESSAGE` (at most every 10 min), never a pairing code. A guest (guests.json, `GuestStore`) is heard in a group only when it addresses the gateway and the owner and the guest are both current members (`GroupMembers`, signal-cli listGroups, 15 s cache, fail closed); the group need not be trusted. Never in DMs: `TrustPolicy` never reads guests.json. `Gateway._group_role` decides owner/contact/guest for intake and for each agent turn and reply; the MCP server's `_classifier` does the same for `get_messages` and `/events`; the channel re-checks guests.json and relies on `/events` for membership. Group entries carry `role`. Tool approvals (G6.3): `Gateway._ask_permission` wraps `PermissionBroker.ask`; in a guest's running turn (`AgentRouter.turn_sender`) a request whose ACP `kind` is in the guest's tools and in `UNASKED_KINDS` (read, search only: an edit could rewrite shared_cwd/.claude settings for every shared session) is allowed once without asking, re-checking the guest first, only if it names a path (`PermissionRequest.paths`: ACP locations plus path fields of raw_input, none if it holds a command or URL) and every path, realpath'd against the session cwd, is inside the session's own conversation directory (`req.cwd`, which must sit directly under the backend's `shared_cwd`) with no dot-component below it (G6.11, G8.4, `Gateway._in_conversation_dir`). These rules see only requests that reach hollerback: claude-agent-acp's default mode reads/searches inside its cwd (the conversation's own directory for every non-owner conversation; dot paths denied since G8.4) without asking anyone, so a conversation directory must hold nothing private from that conversation; everything else goes to the owner, naming the guest. Guest requests (G6.4, `guest_requests.py`): an unheard stranger addressing the gateway in a group the owner is in gets `Gateway._maybe_request_guest` (limits checked before any lookup) to DM the owner a code (3 letters + 3 digits, unlike 5-letter permission codes); `guest <code> <kinds|none>` / `no <code>` from the owner's own DM (`_take_guest_answer`, before the broker's verdicts) decides. In memory only; nothing goes to the group or the requester; profile and group names are flattened and long digit runs hidden.
