@@ -69,7 +69,12 @@ status = "parked"
 [[milestone]]
 id = "M8"
 title = "Progress on Signal and hardening"
-status = "active"
+# Parked by the owner's decision of 2026-12-31 (rolling M9): release a baseline
+# (0.6.0) from main, then stop. No milestone comes after M9 for now. What M8
+# still owes (`gate.py status --milestone M8`: live checks of the sandbox,
+# progress notes and trust profiles, and reviews) is listed in the release
+# notes as not tested live, and is the place to pick up again.
+status = "parked"
 
 [[milestone]]
 id = "M9"
