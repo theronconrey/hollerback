@@ -340,8 +340,8 @@ name, existing entries too: it is the key file's name), `parse_scope`
 (`--hears`/`--answers`: comma lists, repeatable, `nothing` alone is `[]`,
 classes checked with config's `_is_class`), `_load_keys_or_exit`,
 `plan_enable` -> `Plan`, `check_key_place`. Refusals are `Refused` (whole
-sentences, no value from the file or an option) and exit 1 with "Nothing was
-changed". `KNOWN_INTEGRATIONS` is the table: `pi` (hears/answers owner,
+sentences; of the file and the options at most the name and valid
+conversation classes) and exit 1 with "Nothing was changed". `KNOWN_INTEGRATIONS` is the table: `pi` (hears/answers owner,
 `answerer="owner"`, `needs_answerer`) and `claude-channel` (all/all). A new
 unknown name needs both options; a new known name gets the table (options
 override); an existing entry keeps its rights, a known name too
@@ -355,8 +355,11 @@ the current answerer (the class's entry, else `next_answerer`, else nobody);
 `--answerer`/`--no-answerer` (one tri-state flag) answer it; neither and
 `cli._can_ask()` (stdin a tty) false: exit 1, nothing changed, flags named;
 else `click.confirm` default no. A no where `needs_answerer` changes nothing
-(exit 0), also when it is the answerer already (`Plan.holds`; with no flag
-that case asks nothing and goes on). `integrations.enable(path, plan,
+(exit 0; the message says whether it stays enabled, disabled or without an
+entry), also when it is the answerer already (`Plan.holds`; with no flag
+that case asks nothing and goes on). An answerer whose `hears` doesn't cover
+a class it answers (`scope_covers`) is not refused: `enabled_lines` prints one
+`Warning:` line. `integrations.enable(path, plan,
 answerer)`: `load_document`, deepcopy, `enable_in` (after `explicit_agents`,
 so the legacy `mcp.secret` becomes `default`; a new entry is `{name, key,
 enabled: true, hears, answers}` with `secrets.token_urlsafe(32)`, as setup
@@ -367,10 +370,20 @@ isn't, remembered for undo; the key under a temporary name O_EXCL|O_NOFOLLOW
 0600 through the directory fd, fsync; skipped when the file already holds
 the key with 0600, compared with `compare_digest`), then `write_document`
 only if the document differs from the copy, then `commit` (rename within the
-fd). A failed stage leaves config.yaml alone; a failed config write calls
-`abort` (temp file gone, mode back, a directory it made removed); a failed
-rename writes the old document back (`KeyFileNotPlaced` says which
-happened). The key directory is `key_dir(config_path)`: `agent-keys` beside
+fd). A failed stage leaves config.yaml alone. For any BaseException after
+that the config decides, asked of the file and not of a flag (`_on_disk`:
+the document on disk equals the new one; `write_document` can raise on
+either side of its rename): not the new document means `abort` (temp file
+gone, mode back, a directory it made removed) and the exception goes on; the
+new document means `finish`, never a config written back (it would lose
+comments): rename again, else `os.link` where no key file is in the way. Once
+finished, an Exception is dropped (the result is complete) and an interrupt
+is raised again with a note (`add_note`) that `enable_cmd` prints before
+click's "Aborted!". If `finish` can't, no temp file is left, the directory is
+as found and `KeyFileNotPlaced` says config.yaml has the entry and a second
+run writes the file (`ConfigEditError`, "Nothing was changed", if the config
+needed no change). Never abort the staged key once the config is replaced,
+and never say "Nothing was changed" then. The key directory is `key_dir(config_path)`: `agent-keys` beside
 the config in use (where setup writes `default.key`; setup still makes the
 directory with the umask). config.yaml is the truth: a key file with other
 content or mode is replaced from the entry's key. `enabled_lines` prints

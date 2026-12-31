@@ -284,13 +284,14 @@ NOTHING = "nothing"          # the word for an empty scope on the command line, 
 
 class Refused(Exception):
     """`hollerback enable` won't do this, and nothing was written. Whole
-    sentences for the terminal, without a value from config.yaml or an
-    option's text."""
+    sentences for the terminal. Of config.yaml and the options they repeat at
+    most the entry's name and conversation classes that were found valid
+    (through `show`): never a key, another value or an option's raw text."""
 
 
 class KeyFileNotPlaced(Exception):
-    """config.yaml had been rewritten when the key file could not be put in
-    place. The message says what was done about it."""
+    """config.yaml has the entry, but its key file could not be put in place.
+    The message says so, and what to do."""
 
 
 def check_name(name: str) -> None:
@@ -443,12 +444,12 @@ def check_key_place(config_path: Path, name: str) -> None:
 
 class _StagedKey:
     """The key file, written under a temporary name in the key directory and
-    not yet in place: `commit` renames it, `abort` leaves the directory as it
-    was found. Everything goes through the directory's descriptor, opened
+    not yet in place: `commit` renames it, `finish` completes a commit that
+    was cut short, `abort` leaves the directory as it was found. Everything goes through the directory's descriptor, opened
     without following a symlink."""
 
     def __init__(self, directory: Path, name: str, key: str):
-        self.directory, self.file = directory, f"{name}.key"
+        self.directory, self.file, self.data = directory, f"{name}.key", key.encode()
         self.created = self.replaced = False
         self.old_mode: int | None = None  # the directory's, if it was changed to 0700
         self.tmp: str | None = None       # None: the file already holds this key, 0600
@@ -467,7 +468,7 @@ class _StagedKey:
                 if not self.created:
                     self.old_mode = stat.S_IMODE(st.st_mode)
                 os.fchmod(self.fd, 0o700)
-            data = key.encode()
+            data = self.data
             if self._holds(data):
                 return
             self.tmp = f".{self.file}.{secrets.token_hex(8)}"
@@ -512,17 +513,44 @@ class _StagedKey:
         return same
 
     def commit(self) -> None:
+        if self.tmp is not None:
+            self._rename()
+        self._close()
+
+    def _rename(self) -> None:
+        os.replace(self.tmp, self.file, src_dir_fd=self.fd, dst_dir_fd=self.fd)
+        self.tmp = None
         try:
-            if self.tmp is not None:
-                os.replace(self.tmp, self.file, src_dir_fd=self.fd, dst_dir_fd=self.fd)
-                self.tmp = None
-                try:
-                    os.fsync(self.fd)
-                except OSError:
-                    pass
-        finally:
-            if self.tmp is None:
-                self._close()
+            os.fsync(self.fd)
+        except OSError:
+            pass
+
+    def _link(self) -> None:
+        """Without a rename; only where no key file is in the way."""
+        os.link(self.tmp, self.file, src_dir_fd=self.fd, dst_dir_fd=self.fd, follow_symlinks=False)
+
+    def _placed(self) -> bool:
+        return self.tmp is None or self._holds(self.data)
+
+    def finish(self) -> tuple[bool, BaseException | None]:
+        """Put the key file in place after all, whatever stopped `commit` or
+        kept it from starting. Returns whether it is there, and an interrupt
+        that came meanwhile, for the caller to raise. If it can't be done the
+        directory is left as `abort` leaves it: no temporary file either way."""
+        placed, interrupt = False, None
+        for put in (self._rename, self._link, lambda: None):
+            try:
+                placed = self._placed()
+                if placed:
+                    break
+                put()
+            except BaseException as e:
+                if not isinstance(e, Exception):
+                    interrupt = e
+        if placed:
+            self.created, self.old_mode = False, None  # nothing of the directory to undo
+        self.abort()
+        return placed, interrupt
 
     def abort(self) -> None:
         """Best effort: no temporary file, the directory's mode as found, and
@@ -594,46 +622,63 @@ def enable_in(raw: dict, plan: Plan, answerer: bool) -> tuple[str, bool]:
     return key, migrated
 
 
+def _on_disk(path: Path, raw: dict) -> bool:
+    """Whether config.yaml holds this document now."""
+    try:
+        return load_document(path) == raw
+    except Exception:
+        return False
+
+
 def enable(path: Path, plan: Plan, answerer: bool) -> Enabled:
     """`hollerback enable <name>` on the config at `path`, all or nothing.
 
     The key is first written under a temporary name in the key directory
     (which shows the directory can be written), then config.yaml is replaced
     (`write_document`, only if the document changes), then the key file is
-    renamed into place. If the config can't be written the temporary file is
-    removed and the directory left as found; if the last rename fails the
-    old document is written back."""
+    renamed into place. Whatever stops this, an interrupt included, the
+    config decides: if the file on disk isn't the new document the temporary
+    file is removed and the directory left as found; once it is, the key file
+    is put in place (`_StagedKey.finish`), never the config back (that would
+    lose its comments). An interrupt is raised again afterwards, with a note
+    (`add_note`) for the terminal if config.yaml has the entry."""
     raw = load_document(path)
     before = copy.deepcopy(raw)
     key, migrated = enable_in(raw, plan, answerer)
     changed = raw != before
     staged = _StagedKey(key_dir(path), plan.name, key)
-    result = Enabled(created=not plan.exists, migrated=migrated and changed, config_changed=changed,
-                     answerer_of=plan.wants if answerer else None, key_file=key_file(path, plan.name),
-                     key_written=staged.tmp is not None, key_replaced=staged.replaced,
-                     dir_mode_was=staged.old_mode)
     try:
+        result = Enabled(created=not plan.exists, migrated=migrated and changed, config_changed=changed,
+                         answerer_of=plan.wants if answerer else None, key_file=key_file(path, plan.name),
+                         key_written=staged.tmp is not None, key_replaced=staged.replaced,
+                         dir_mode_was=staged.old_mode)
         if changed:
             write_document(path, raw)
-    except BaseException:
-        staged.abort()
-        raise
-    try:
         staged.commit()
-    except OSError as e:
-        staged.abort()
-        if not changed:
-            raise ConfigEditError(f"the key file could not be put in place ({type(e).__name__})") from None
-        try:
-            write_document(path, before)
-        except Exception:
+    except BaseException as e:
+        # Asked of the file, not of a flag: the exception can come from inside
+        # write_document, on either side of its rename.
+        if not _on_disk(path, raw):
+            staged.abort()
+            raise
+        placed, interrupt = staged.finish()
+        if not isinstance(e, Exception):
+            interrupt = e
+        shown = show(plan.name)
+        if interrupt is not None:
+            interrupt.add_note(
+                f"Interrupted, but {shown} is enabled: config.yaml has its entry and the key file is in "
+                "place. Run the command again to see its rights and the next step." if placed else
+                f"Interrupted: config.yaml has {shown} enabled, but its key file is not in place. "
+                "Run the command again to write it.")
+            raise interrupt
+        if not placed:
+            if not changed:
+                raise ConfigEditError(
+                    f"the key file could not be put in place ({type(e).__name__})") from None
             raise KeyFileNotPlaced(
-                f"config.yaml was rewritten, but the key file could not be put in place "
-                f"({type(e).__name__}) and config.yaml could not be put back. Run the command again "
-                "to write the key file.") from None
-        raise KeyFileNotPlaced(
-            f"The key file could not be put in place ({type(e).__name__}). config.yaml was put back "
-            "with the values it had (its comments are not kept).") from None
+                f"config.yaml was rewritten and has {shown} enabled, but its key file could not be put in "
+                f"place ({type(e).__name__}). Run the command again to write it.") from None
     return result
 
 
@@ -661,6 +706,11 @@ def enabled_lines(cfg: Config, config_path: Path, plan: Plan, result: Enabled) -
         lines.append(f"These are the rights its entry has, not the usual ones for {shown} (hears "
                      f"{_scope(known.hears)}, answers {_scope(known.answers)}): an existing entry is "
                      "only changed by --hears and --answers.")
+    deaf = [c for c in answerer_of(answering, plan.name) if not scope_covers(plan.hears, c, cfg.access.owner)]
+    if deaf:
+        lines.append(f"Warning: {shown} is the answerer of {', '.join(map(show, deaf))} but does not hear "
+                     "all of that: it is not shown messages that only it may answer. Give it the missing "
+                     "classes with --hears.")
     if result.answerer_of:
         cls = show(result.answerer_of)
         if plan.current is None:

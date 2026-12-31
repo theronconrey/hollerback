@@ -518,7 +518,52 @@ def test_integrations_cli_enable_pi_no_answerer_changes_nothing(tmp_path):
     result = run(path, "enable", "pi", "--no-answerer")
     assert result.exit_code == 0 and "Nothing was changed" in result.output
     assert "hollerback disable pi" in result.output
+    assert "pi stays enabled" in result.output
     assert same and not keys_dir(path).exists()
+
+
+def test_integrations_cli_enable_no_answerer_says_what_pi_is(tmp_path, monkeypatch):
+    """Declined: absent, disabled or enabled, the message says which it stays."""
+    def pi_on_but_not_answerer(d):
+        d["answering"] = {"groups": "backend", "contacts": "claude-channel"}
+
+    def pi_off_but_answerer(d):
+        d["mcp"]["agents"][0]["enabled"] = False
+    monkeypatch.setattr(cli_module, "_can_ask", lambda: True)
+    for change, says, never in ((without_pi, "it is not enabled. It has no entry.", "stays"),
+                                (pi_off, "it is not enabled. It stays disabled.", "stays enabled"),
+                                (pi_on_but_not_answerer, "pi was already enabled and stays so", "not enabled"),
+                                (pi_off_but_answerer, "pi stays disabled, and the answerer of owner", "enabled")):
+        path = edit(write(tmp_path), change)
+        same = Untouched(path)
+        results = [run(path, "enable", "pi", "--no-answerer")]
+        if change is not pi_off_but_answerer:  # that one is not asked anything
+            results.append(CliRunner().invoke(cli, ["--config", str(path), "enable", "pi"], input="n\n"))
+        for result in results:
+            assert result.exit_code == 0 and same and quiet(result), result.output
+            said = result.output[result.output.index("Nothing was changed"):]
+            assert says in said and never not in said
+
+
+def test_integrations_cli_enable_warns_of_an_answerer_that_does_not_hear(tmp_path):
+    def deaf(d):
+        pi_off(d)
+        d["mcp"]["agents"][0]["hears"] = []
+    for change, args, warned in ((deaf, [], True), (without_pi, ["--hears", "contacts"], True),
+                                 (deaf, ["--hears", "owner"], False), (without_pi, ["--hears", "all"], False),
+                                 (without_pi, [], False)):
+        path = edit(write(tmp_path), change)
+        result = run(path, "enable", "pi", "--answerer", *args)
+        assert result.exit_code == 0 and doc(path)["answering"]["owner"] == "pi"  # not refused
+        lines = [ln for ln in result.output.splitlines() if ln.startswith("Warning:")]
+        assert len(lines) == warned, result.output
+        assert not warned or "pi is the answerer of owner but does not hear" in lines[0]
+        assert quiet(result, path)
+        # also where it is the answerer already, and not for a key that answers nothing
+        again = run(path, "enable", "pi")
+        assert ("Warning:" in again.output) == warned
+    result = run(path, "enable", "cursor", "--hears", "nothing", "--answers", "all")
+    assert result.exit_code == 0 and "Warning:" not in result.output
 
 
 def test_integrations_cli_enable_asks_naming_the_current_answerer(tmp_path, monkeypatch):
@@ -780,23 +825,7 @@ def test_integrations_cli_enable_nothing_half_done(tmp_path, monkeypatch):
         m.setattr(integrations.os, "mkdir", boom)
         failed(run(path, "enable", "pi", "--answerer"))
 
-    # the last step, the key file's rename, fails after the config was written: the config's
-    # values are put back, and no key file or directory is left
-    real_replace = os.replace
     before = doc(path)
-
-    def no_key_rename(src, dst, **kw):
-        if kw:  # the key file is renamed inside its directory's descriptor
-            raise OSError(f"no rename near {KEY_CHAN}")
-        return real_replace(src, dst)
-
-    with monkeypatch.context() as m:
-        m.setattr(integrations.os, "replace", no_key_rename)
-        result = run(path, "enable", "pi", "--answerer")
-    assert result.exit_code == 1 and quiet(result, path) and "no rename" not in result.output
-    assert "config.yaml was put back" in result.output
-    assert doc(path) == before and not d.exists()
-    assert sorted(p.name for p in tmp_path.iterdir()) == ["config.yaml"]
 
     # an existing, wider key directory is as it was after a failure
     d.mkdir()
@@ -807,6 +836,116 @@ def test_integrations_cli_enable_nothing_half_done(tmp_path, monkeypatch):
     assert mode(d) == 0o750 and list(d.iterdir()) == [] and doc(path) == before
 
     assert run(path, "enable", "pi", "--answerer").exit_code == 0  # and it works afterwards
+    assert key_file_is(path, "pi", entry(path, "pi")["key"])
+
+
+def stop(error, always, real, when=lambda *a, **kw: True, after=False):
+    """`real`, raising at the first call that `when` picks or at every one,
+    before or after doing its work; and the list of times it did."""
+    fired = []
+
+    def patched(*a, **kw):
+        if not when(*a, **kw) or (fired and not always):
+            return real(*a, **kw)
+        fired.append(1)
+        if after:
+            real(*a, **kw)
+        raise error(f"near {KEY_CHAN}")
+    return patched, fired
+
+
+STOPS = {
+    # where -> (function of `os`, which calls, whether the real one runs first, the state it must end in)
+    "before the config's rename": ("replace", lambda *a, **kw: not kw, False, "untouched"),
+    "after the config's rename": ("replace", lambda *a, **kw: not kw, True, "complete"),
+    "at the sync after it": ("fsync", lambda fd: stat.S_ISDIR(os.fstat(fd).st_mode), False, "complete"),
+    "at the key file's rename": ("replace", lambda *a, **kw: bool(kw), False, "complete"),
+    "after the key file's rename": ("replace", lambda *a, **kw: bool(kw), True, "complete"),
+}
+
+
+@pytest.mark.parametrize("always", [False, True], ids=["once", "always"])
+@pytest.mark.parametrize("wider", [False, True], ids=["new-dir", "wider-dir"])
+@pytest.mark.parametrize("error", [KeyboardInterrupt, RuntimeError, OSError])
+@pytest.mark.parametrize("where", STOPS)
+def test_integrations_cli_enable_stopped_is_untouched_or_complete(tmp_path, monkeypatch, where, error,
+                                                                  wider, always):
+    path = edit(write(tmp_path), without_pi)
+    d = keys_dir(path)
+    if wider:
+        d.mkdir()
+        os.chmod(d, 0o755)
+    same = Untouched(path)
+    function, when, after, state = STOPS[where]
+    patched, fired = stop(error, always, getattr(os, function), when, after)
+    with monkeypatch.context() as m:
+        m.setattr(integrations.os, function, patched)
+        result = run(path, "enable", "pi", "--answerer")
+    assert fired
+    out = result.output
+    assert quiet(result, path) and "near" not in out
+    if state == "untouched":
+        assert same and d.exists() == wider  # bytes, inode, modes, nothing beside them
+        assert result.exit_code == 1 and "Nothing was changed" in out
+    else:
+        pi = entry(path, "pi")
+        assert pi["enabled"] is True and doc(path)["answering"]["owner"] == "pi"
+        assert key_file_is(path, "pi", pi["key"])
+        assert sorted(p.name for p in d.iterdir()) == ["pi.key"]
+        assert sorted(p.name for p in tmp_path.iterdir()) == ["agent-keys", "config.yaml"]
+        assert "Nothing was changed" not in out
+        if error is KeyboardInterrupt:
+            assert result.exit_code == 1 and "Interrupted, but pi is enabled" in out
+        else:  # it was completed, and says what a run without a hitch says
+            assert result.exit_code == 0 and "Enabled pi: a new mcp.agents entry with a new key." in out
+    if error is KeyboardInterrupt:
+        assert "Aborted!" in out  # raised again, not swallowed
+
+
+@pytest.mark.parametrize("error", [KeyboardInterrupt, RuntimeError, OSError])
+def test_integrations_cli_enable_stopped_with_an_old_key_file_there(tmp_path, monkeypatch, error):
+    """The rename is tried again: an old key file is replaced all the same."""
+    path = edit(write(tmp_path), without_pi)
+    d = keys_dir(path)
+    d.mkdir()
+    (d / "pi.key").write_text("another-key-0123456789abcdef")
+    patched, fired = stop(error, False, os.replace, lambda *a, **kw: bool(kw))
+    with monkeypatch.context() as m:
+        m.setattr(integrations.os, "replace", patched)
+        result = run(path, "enable", "pi", "--answerer")
+    assert fired and quiet(result, path) and "Nothing was changed" not in result.output
+    assert key_file_is(path, "pi", entry(path, "pi")["key"])
+
+
+@pytest.mark.parametrize("error", [KeyboardInterrupt, RuntimeError, OSError])
+def test_integrations_cli_enable_key_file_that_cannot_be_placed(tmp_path, monkeypatch, error):
+    """Neither way of putting the key file in place works: no temporary file
+    is left, the message says what config.yaml has, and a second run repairs it."""
+    path = edit(write(tmp_path), without_pi)
+    d = keys_dir(path)
+    d.mkdir()
+    os.chmod(d, 0o755)
+    no_rename, _ = stop(error, True, os.replace, lambda *a, **kw: bool(kw))
+    no_link, _ = stop(error, True, os.link)
+
+    def broken(*args):
+        with monkeypatch.context() as m:
+            m.setattr(integrations.os, "replace", no_rename)
+            m.setattr(integrations.os, "link", no_link)
+            result = run(path, "enable", "pi", *args)
+        assert result.exit_code == 1 and quiet(result, path) and "near" not in result.output
+        assert mode(d) == 0o755 and list(d.iterdir()) == []
+        return result.output
+
+    out = broken("--answerer")
+    assert entry(path, "pi")["enabled"] is True
+    assert "config.yaml" in out and "key file" in out and "Run the command again" in out
+    assert "Nothing was changed" not in out
+    assert ("its key file is not in place" if error is KeyboardInterrupt else "could not be put in place") in out
+    same = Untouched(path)
+    out = broken()  # the config needs no change now: this time nothing is
+    assert same and ("Aborted!" in out if error is KeyboardInterrupt else "Nothing was changed" in out)
+    assert run(path, "enable", "pi").exit_code == 0
     assert key_file_is(path, "pi", entry(path, "pi")["key"])
 
 
@@ -952,6 +1091,9 @@ def test_integrations_cli_refuses_key_place_of_another_user(tmp_path, monkeypatc
         refused(path, "pi", "--answerer")
     (d / "pi.key").unlink()
     refused(path, "pi", "--answerer", says=f"{d} belongs to another user")
+    with monkeypatch.context() as m:  # the directory's owner, by the write itself
+        m.setattr(integrations, "check_key_place", lambda *a: None)
+        refused(path, "pi", "--answerer", says="the key directory belongs to another user")
     assert list(d.iterdir()) == []
 
 

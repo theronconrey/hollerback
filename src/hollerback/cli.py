@@ -1035,13 +1035,21 @@ def enable_cmd(ctx, name, hears, answers, answerer):
             f"Make {shown} the answerer of {show(plan.wants)}? Then only {shown} answers there: other "
             "keys' sends are refused and the agent backend stays out", default=False)
     if cls and answerer is False and plan.needs_answerer:
-        still = (f" It stays the answerer of {show(cls)}; `hollerback disable {shown}` ends that."
-                 if plan.holds else "")
-        click.echo(f"Nothing was changed: {shown} only answers where it is the answerer of {show(cls)}, "
-                   f"so without that it is not enabled.{still}")
+        if plan.holds:
+            now = (f"{shown} stays {'enabled' if plan.was_enabled else 'disabled'}, and the answerer of "
+                   f"{show(cls)}; `hollerback disable {shown}` ends that.")
+        elif plan.was_enabled:
+            now = f"{shown} was already enabled and stays so, without being the answerer of {show(cls)}."
+        else:
+            now = (f"{shown} only answers where it is the answerer of {show(cls)}, so without that it is "
+                   f"not enabled. {'It stays disabled.' if plan.exists else 'It has no entry.'}")
+        click.echo(f"Nothing was changed: {now}")
         return
     try:
         result = enable(config_path, plan, bool(answerer))
+    except KeyboardInterrupt as e:  # the note says what config.yaml has, if it was written
+        click.echo("\n".join(getattr(e, "__notes__", None) or ["Interrupted. Nothing was changed."]), err=True)
+        raise
     except KeyFileNotPlaced as e:
         click.echo(str(e), err=True)
         sys.exit(1)
