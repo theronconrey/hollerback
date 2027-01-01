@@ -1,6 +1,6 @@
 [project]
 name = "hollerback"
-version = "0.5.9"
+version = "0.6.0"
 description = "A Signal Messenger gateway for the AI agents you already run, over MCP"
 readme = "README.md"
 requires-python = ">=3.12"
@@ -32,6 +32,8 @@ dependencies = [
 [project.urls]
 Homepage = "https://github.com/theronconrey/hollerback"
 Source = "https://github.com/theronconrey/hollerback"
+Documentation = "https://github.com/theronconrey/hollerback#guides"
+Changelog = "https://github.com/theronconrey/hollerback/blob/main/CHANGELOG.md"
 "Bug Tracker" = "https://github.com/theronconrey/hollerback/issues"
 
 [project.scripts]
@@ -54,10 +56,17 @@ requires = ["hatchling"]
 build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.sdist]
-# local or historical material that has no place in a published package
-exclude = [
-    ".claude/",
-    "spikes/",
-    "docs/roadmap/receipts/",
-    "HANDOFF_REPORT.md",
+# The package, the guides for people who run it and the two units. Tests, the
+# roadmap, notes for agents and images stay in the repository. hatchling adds
+# pyproject.toml, .gitignore, README.md and LICENSE itself.
+only-include = [
+    "src/hollerback",
+    "systemd",
+    "CHANGELOG.md",
+    "SECURITY.md",
+    "docs/agent-backends.md",
+    "docs/mcp-clients.md",
+    "docs/sandbox.md",
+    "docs/security.md",
+    "docs/trust.md",
 ]
