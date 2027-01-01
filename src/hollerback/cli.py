@@ -879,7 +879,7 @@ def guests_list(ctx):
         console.print("[dim]No guests.[/dim]")
         return
     table = Table("Number", "Approved tools", "Added by")
-    table.add_column("Signal account (ACI)", no_wrap=True)
+    table.add_column("Signal account (ACI)", overflow="fold", min_width=36)
     for g in found:
         table.add_row(g.number or "(hidden)", ", ".join(g.tools) or "(none: every tool asks you)",
                       g.added_by, g.aci)
