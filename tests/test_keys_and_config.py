@@ -250,6 +250,26 @@ def test_keys_and_config_disable_names_the_key_file(tmp_path):
     assert (tmp_path / "agent-keys" / "pi.key").exists()
 
 
+def test_keys_and_config_disable_looks_for_no_other_file(tmp_path):
+    """A hand-made name that `enable` would refuse is no file name."""
+    path = edit(write(tmp_path), lambda d: d["mcp"]["agents"][2].update(name="../old"))
+    (tmp_path / "agent-keys").mkdir()
+    (tmp_path / "old.key").write_text("x")
+    result = run(path, "disable", "../old")
+    assert result.exit_code == 0 and "key file" not in result.output
+
+
+def test_keys_and_config_commands_close_their_files(tmp_path):
+    path = edit(write(tmp_path), without_pi)
+    before = len(os.listdir("/proc/self/fd"))
+    cfg = load_config(path)
+    plan = integrations.plan_enable(cfg, "pi", None, None, True)
+    integrations.enable(path, plan, True)
+    integrations.disable(path, "pi")
+    integrations.remove_leftovers(path)
+    assert len(os.listdir("/proc/self/fd")) == before
+
+
 def test_keys_and_config_disable_warns_without_an_enabled_key(tmp_path):
     path = write(tmp_path)
     warning = "no enabled key is left"
@@ -439,6 +459,7 @@ OK = {"name": "ok", "key": KEY_CHAN}
     ([OK, {"name": " ", "key": SECRET}], "mcp.agents entry 2 has no name"),
     ([OK, {"name": "b"}], "mcp.agents 'b' has no key"),
     ([OK, {"name": "b", "key": None}], "mcp.agents 'b' has no key"),
+    ([OK, {"name": "b\x1b[2J"}], "mcp.agents entry 2 has no key"),
     ([OK, {"name": SECRET}], "mcp.agents entry 2 has no key"),
     ([OK, {"name": SECRET, "key": "short"}], "mcp.agents key for entry 2 must be a string of at least 16"),
     ([OK, {"name": "b", "key": 1234567890123456}], "mcp.agents key for 'b' must be a string"),
@@ -564,6 +585,27 @@ async def test_keys_and_config_get_stream_wrapper_leaves_the_rest_alone():
                   {"type": "http", "method": "GET", "path": "/events"}):
         await wrapped(scope, receive, send)
     assert seen == [(receive, send)] * 3
+
+
+@pytest.mark.parametrize("finishes", [True, False])
+async def test_keys_and_config_get_stream_response_is_finished_once(monkeypatch, finishes):
+    monkeypatch.setattr(mcp_server, "EVENTS_HEARTBEAT", 0.01)
+    sent = []
+
+    async def app(scope, receive, send):
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        await send({"type": "http.response.body", "body": b": hi\n\n", "more_body": True})
+        assert await receive() == {"type": "http.disconnect"}
+        if finishes:  # an SDK that ends its response itself
+            await send({"type": "http.response.body", "body": b"", "more_body": False})
+
+    async def send(message):
+        sent.append(message)
+    scope = {"type": "http", "method": "GET", "path": "/mcp", "headers": [(b"authorization", b"Bearer dead")]}
+    asked = []
+    wrapped = mcp_server.StreamsEndWithKey(app, asked.append, "/mcp")  # append returns None: refused
+    await asyncio.wait_for(wrapped(scope, asyncio.Event().wait, send), 5)
+    assert asked == ["dead"] and [m.get("more_body") for m in sent] == [None, True, False]
 
 
 # ── hollerback channel ───────────────────────────────────────────────────────
