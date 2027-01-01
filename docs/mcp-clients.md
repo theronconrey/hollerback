@@ -1,6 +1,6 @@
 # Connecting an MCP client
 
-[hollerback](../README.md) · Claude CLI, Goose Desktop, Cursor and others; the Claude Code channel; several agents on one number; the tools they get.
+[hollerback](../README.md) · Claude CLI, Goose Desktop, Claude Desktop, Cursor and others; the Claude Code channel; the Pi extension; several agents on one number; the tools they get.
 
 hollerback accepts connections from any MCP client. Auth is a Bearer token; each agent gets its own key.
 
@@ -10,7 +10,7 @@ claude mcp add --transport http hollerback http://127.0.0.1:7322/mcp \
   --header "Authorization: Bearer $(cat ~/.config/hollerback/agent-keys/default.key)"
 ```
 
-**Goose Desktop extension:**
+**Goose Desktop extension** (not tested for a long time):
 
 1. Select **Extensions** in the left column
 2. Click **Add custom extension**
@@ -28,7 +28,33 @@ claude mcp add --transport http hollerback http://127.0.0.1:7322/mcp \
 
 4. Click **Add Extension**
 
-**Claude Desktop / Cursor / others:** standard HTTP MCP connection to `http://127.0.0.1:7322/mcp` with `Authorization: Bearer <key>`.
+**Cursor and others:** standard HTTP MCP connection to `http://127.0.0.1:7322/mcp` with `Authorization: Bearer <key>`.
+
+## Claude Desktop
+
+Don't add the gateway as a custom connector in Claude Desktop. [Custom connectors connect from Anthropic's servers](https://support.claude.com/en/articles/11175166-getting-started-with-custom-connectors), not from your machine, so they can't reach `127.0.0.1`. Servers in `claude_desktop_config.json` do run on your machine, over stdio. [mcp-remote](https://www.npmjs.com/package/mcp-remote), a third-party program that needs Node, bridges from there to the gateway:
+
+```json
+{
+  "mcpServers": {
+    "hollerback": {
+      "command": "npx",
+      "args": [
+        "-y",
+        "mcp-remote@0.21.3",
+        "http://127.0.0.1:7322/mcp",
+        "--no-oauth",
+        "--header-command",
+        "printf 'Authorization: Bearer '; cat ~/.config/hollerback/agent-keys/default.key"
+      ]
+    }
+  }
+}
+```
+
+The last argument is a shell command that reads the key from its file, so the key is not in Claude Desktop's settings. Claude Desktop must run on the gateway's machine.
+
+This was checked with mcp-remote 0.21.3 and a stand-in for Claude Desktop, which listed the tools and called one. It has not been tried in Claude Desktop itself.
 
 ## Claude Code channel
 
@@ -85,6 +111,27 @@ When Claude Code asks permission for a tool, the channel sends the request to th
 Requests reach your phone only when Claude Code would ask you. A permission mode that approves a tool without asking, such as `auto`, sends nothing; `--permission-mode manual` in the command above makes it ask.
 
 **Typing indicator.** Once the channel has handed a message to Claude Code, the conversation shows Signal's "typing..." until the reply is sent, or for 2 minutes if none is: the channel can't see whether Claude is still working, so on a long task the indicator ends before the reply arrives. A newer message starts the 2 minutes again. If you send a second message before Claude replies to the first, the indicator shows again after Claude's first reply, for the second message (the channel can't tell which one a reply answers, so if one reply answered both, it lingers until the 2 minutes are up). It also ends when Claude Code's channel disconnects (unless another client is following the gateway's `/events` stream), and when a reply's send timed out (it may still have been delivered). Permission answers and messages replayed after a reconnect don't show it. Set `agent.typing: false` to turn it off. With an agent backend set, only the backend's own indicator is used.
+
+## Pi extension
+
+An optional extension for the [Pi](https://www.npmjs.com/package/@earendil-works/pi-coding-agent) coding agent. It lets one running Pi session answer your own direct messages: a message from `access.owner` starts a turn in Pi, and the reply goes back on Signal. It hears no one else. It works only while Pi is open, and only once hollerback has made its key the answerer of your DM.
+
+It is not part of the Python package. It was made for Pi 1.11.0 and needs Node 22.18 or later. Get it from the repository at the version of your gateway:
+
+```bash
+git clone --branch v0.6.0 https://github.com/theronconrey/hollerback
+pi install ./hollerback/integrations/pi
+```
+
+Pi runs the extension from that directory, so keep it. Then, on the gateway's machine, with `access.owner` set:
+
+```bash
+hollerback enable pi
+```
+
+Answer yes when it asks whether pi should be the answerer of `owner`. It prints three settings; put them in `~/.config/hollerback/pi.env` and run `chmod 600` on that file. New Pi sessions then answer your direct messages on their own. In Pi, `/hollerback off` stops that for the session and `/hollerback status` shows the state. To switch it off in the gateway, run `hollerback disable pi`.
+
+Its modes and limits are in [its README](../integrations/pi/README.md).
 
 ## Multi-agent access ("party line")
 
@@ -269,7 +316,10 @@ owner: pi is the answerer now (nobody was assigned). Other keys' sends there are
 Key file: /home/you/.config/hollerback/agent-keys/pi.key (mode 0600, written). The key is not shown; it is a secret, like config.yaml.
 Rewrote /home/you/.config/hollerback/config.yaml: every other value is kept, comments are not. A running gateway follows without a restart.
 
-Next, in Pi: the extension (integrations/pi) takes three settings, as environment variables or as lines of ~/.config/hollerback/pi.env (a file of yours, mode 0600):
+Next, in Pi: install the extension from hollerback's repository, if you haven't. Pi runs it from that directory, so keep it:
+    git clone --branch v0.6.0 https://github.com/theronconrey/hollerback
+    pi install ./hollerback/integrations/pi
+It takes three settings, as environment variables or as lines of ~/.config/hollerback/pi.env (a file of yours, mode 0600):
     HOLLERBACK_PI_URL=http://127.0.0.1:7322
     HOLLERBACK_PI_OWNER_ACI=aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa
     HOLLERBACK_PI_KEY_FILE=/home/you/.config/hollerback/agent-keys/pi.key
