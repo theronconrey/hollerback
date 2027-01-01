@@ -107,7 +107,7 @@ jobs:
         with:
           name: notes
           path: .
-      - uses: softprops/action-gh-release@81bcb42c54f46a088f17b147b5c05d4110f4e171 # v2
+      - uses: softprops/action-gh-release@68548d16fef1848a358cdd0ebde4a2d4e623b261 # v2
         with:
           tag_name: ${{ github.ref_name }}
           name: hollerback ${{ needs.build.outputs.version }}
