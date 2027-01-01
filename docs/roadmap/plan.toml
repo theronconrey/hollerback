@@ -84,7 +84,7 @@ status = "done"
 [[milestone]]
 id = "M10"
 title = "Release baseline 0.6.0, for people other than the owner"
-status = "active"
+status = "done"
 
 # ============================================================== M0
 
@@ -3001,13 +3001,13 @@ paths = ["src/hollerback", "pyproject.toml"]
 title = "From the 0.6.0 release reviews, starting the agent: with node missing from the service's PATH (nvm) `hollerback start` still ends in a traceback and doctor passes (docs/agent-backends.md has the symptom and the fix, but quotes one of the two errors seen: also `ConnectionResetError: Connection lost` after `ACP agent exited with code 127`); the one-line start errors do not cover the sandboxed agent or an unreachable goose serve; doctor fails the agent.cwd row with the sandbox on and access.owner unset, though the gateway starts; `./agent` as agent.command loses its `./`"
 
 [[backlog]]
-title = "From the 0.6.0 release reviews, setup and CLI: setup and doctor require java though signal-cli also ships a native Linux build; install hints are for dnf only; setup makes agent-keys 0755 until `hollerback enable` tightens it; `pairing list` leaves the Code column empty at 50 columns or less; mcp.host on a public address starts without a warning"
+title = "From the 0.6.0 release reviews, setup and CLI: setup and doctor require java though signal-cli also ships a native Linux build; the Java install hint names dnf only; setup makes agent-keys 0755 until `hollerback enable` tightens it; `pairing list` leaves the Code column empty at 50 columns or less; mcp.host on a public address starts without a warning"
 
 [[backlog]]
 title = "From the 0.6.0 release reviews, agent modes and group turns (G10.2): with `busy: cancel` a newer message that arrives during the owner-turn lookup does not replace the older one; four mode switches less than 1 s apart count as the agent insisting, whatever the reason, and can drop the session; an agent that insists more slowly is corrected without end, one WARNING each; no test holds that a dropped turn that ended with text keeps its reply; a hand-edited sender record is believed"
 
 [[backlog]]
-title = "From the 0.6.0 release reviews, logs (G10.1): a few lines still log a file or settings error with %s against CLAUDE.md's Logs section (gateway.py, acp_stdio.py session store and settings check); claude-agent-acp 0.120.1 sends auth/status_update and quota/status_update, and the ACP library logs a `Method not found` traceback for each (seen live 2026-12-31)"
+title = "From the 0.6.0 release reviews, logs (G10.1): a few lines still log a file or settings error with %s against CLAUDE.md's Logs section (gateway.py, acp_stdio.py session store and settings check); claude-agent-acp 0.120.1 sends auth/status_update and quota/status_update, and the ACP library logs a traceback for each (seen live 2026-12-31)"
 
 [[backlog]]
 title = "Private replies (G9.14 reviews): during a private turn the group can still get the generic progress and waiting notes, though the guide says it is told nothing; no test covers the turn token on the path where the sender is no longer heard in the group"
