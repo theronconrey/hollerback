@@ -382,10 +382,12 @@ def test_keys_and_config_ipv6_host_in_brackets(tmp_path, host, shown):
 
 
 async def test_keys_and_config_ipv6_host_in_brackets_when_it_cannot_listen(tmp_path):
-    async with Rig(tmp_path) as rig:
-        rig.gw._mcp_host = "2001:db8::1"  # documentation range: not an address of this host
-        with pytest.raises(OSError, match=r"cannot listen on \[2001:db8::1\]:0: "):
-            await rig.gw._serve_mcp(rig.gw._mcp_agents)
+    path = write_rig(tmp_path / "config.yaml")
+    cfg = load_config(path)
+    gw = cli_module._build_gateway(cfg, "+12025550100", path)
+    gw._mcp_host = "2001:db8::1"  # documentation range: not an address of this host
+    with pytest.raises(OSError, match=r"cannot listen on \[2001:db8::1\]:0: "):
+        await gw._serve_mcp(cfg.mcp.agents)
 
 
 # ── a key in two entries ─────────────────────────────────────────────────────
