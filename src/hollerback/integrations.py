@@ -809,6 +809,15 @@ def _base_url(cfg: Config) -> str:
     return f"http://{host}:{cfg.mcp.port}"
 
 
+def _release_tag() -> str:
+    """The repository's tag for the hollerback that is running."""
+    import importlib.metadata
+    try:
+        return "v" + importlib.metadata.version("hollerback")
+    except importlib.metadata.PackageNotFoundError:
+        return "main"
+
+
 def next_step(cfg: Config, config_path: Path, name: str, key_path: Path) -> list[str]:
     """The client's side, which hollerback can't do: where the key goes."""
     import json
@@ -816,8 +825,12 @@ def next_step(cfg: Config, config_path: Path, name: str, key_path: Path) -> list
     import shutil
     if name == "pi":
         return [
-            "Next, in Pi: the extension (integrations/pi) takes three settings, as environment "
-            "variables or as lines of ~/.config/hollerback/pi.env (a file of yours, mode 0600):",
+            "Next, in Pi: install the extension from hollerback's repository, if you haven't. Pi runs "
+            "it from that directory, so keep it:",
+            f"    git clone --branch {_release_tag()} https://github.com/theronconrey/hollerback",
+            "    pi install ./hollerback/integrations/pi",
+            "It takes three settings, as environment variables or as lines of "
+            "~/.config/hollerback/pi.env (a file of yours, mode 0600):",
             f"    HOLLERBACK_PI_URL={_base_url(cfg)}",
             f"    HOLLERBACK_PI_OWNER_ACI={show(cfg.access.owner)}",
             f"    HOLLERBACK_PI_KEY_FILE={key_path}",
@@ -833,7 +846,8 @@ def next_step(cfg: Config, config_path: Path, name: str, key_path: Path) -> list
             "Next, in Claude Code: `hollerback channel` reads the key from config.yaml itself, by the "
             "entry's name. In .mcp.json in your project directory:",
             *("    " + ln for ln in json.dumps(entry, indent=2).splitlines()),
-            "Then start Claude Code there as docs/mcp-clients.md describes (Claude Code channel).",
+            "Then start Claude Code there as this page describes: "
+            "https://github.com/theronconrey/hollerback/blob/main/docs/mcp-clients.md#claude-code-channel",
         ]
     return [
         f"Next, in the client: send the key as a Bearer token to {_base_url(cfg)}/mcp, reading it "

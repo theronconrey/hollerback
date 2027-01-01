@@ -65,6 +65,21 @@ def test_pairing_list_empty(tmp_path):
     assert "No pending" in result.output
 
 
+def test_pairing_list_shows_the_whole_account_id_in_a_narrow_terminal(tmp_path, monkeypatch):
+    # it is what the README has you put in access.owner
+    from hollerback.config import load_config
+    monkeypatch.setenv("COLUMNS", "80")
+    cfg_path = write_config(tmp_path)
+    store = PairingStore(load_config(cfg_path).pairing.storage)
+    account = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+    code = store.request_code(account, "+15551234567")
+    for _ in range(2):  # pending, then approved
+        result = make_runner().invoke(cli, ["--config", str(cfg_path), "pairing", "list"])
+        assert account in result.output and "+15551234567" in result.output
+        assert max(map(len, result.output.splitlines())) <= 80
+        store.approve(code)
+
+
 def test_pairing_approve_deny_cycle(tmp_path):
     cfg_path = write_config(tmp_path)
 

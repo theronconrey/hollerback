@@ -39,7 +39,12 @@ detail out of it. How a feature behaves goes in its guide: `docs/trust.md`
 tools), `docs/agent-backends.md` (agent backends, permission prompts, status,
 trust profiles), `docs/sandbox.md`, `docs/security.md`. Every change a user
 can notice gets a row in `CHANGELOG.md` (what changed, what to do), under
-"Unreleased" until it is tagged. Put new text in the section it belongs to,
+"Unreleased" until it is tagged. A version's section is also its GitHub
+release notes (`release.yml`), so its links are absolute and it opens with
+what hollerback is. README links are absolute too, to `main` (PyPI shows the
+README; the one tag in it is in the `signal-cli.service` URL and the version
+in the status line: bump both at a release, and the `git clone --branch` in
+`docs/mcp-clients.md`). Put new text in the section it belongs to,
 and update what it contradicts elsewhere ("What doesn't work yet" and "Where
 this is going" in the README, this file). Describe what the code does, not
 what the goal's outcome says it should do. The `docs` checks in `plan.toml`
@@ -71,7 +76,7 @@ message is buffered, acknowledged, or shown to an agent.
 - `allowlist`: only `access.allowed_users`; everyone else is dropped silently.
 - `open`: everyone.
 
-`access.allowed_users` must be quoted E.164 strings; config loading rejects anything else. Those numbers are trusted straight from config and never written to `pairing.json`. 0.1.x `pairing.json` approvals are plain strings: UUID-shaped ones (senders who hid their number) load as ACI approvals; the rest load as number-only legacy entries, rekeyed to the sender's ACI on their first message (see `PairingStore._load` in `pairing.py`).
+`access.allowed_users` must be quoted E.164 strings; config loading rejects anything else. Its errors name the entry's place, and the one for `access.owner` no value: both may hold a phone number, and a config error ends in the journal. Those numbers are trusted straight from config and never written to `pairing.json`. 0.1.x `pairing.json` approvals are plain strings: UUID-shaped ones (senders who hid their number) load as ACI approvals; the rest load as number-only legacy entries, rekeyed to the sender's ACI on their first message (see `PairingStore._load` in `pairing.py`).
 
 ## MCP auth
 
@@ -610,31 +615,64 @@ reply, and `clear_all` runs when the last `/events` stream closes.
   kind only (`_label`: your DM / contact <ACI prefix> / group "<scrubbed
   name>"); no message text, tool input or phone numbers. Anyone else, or a
   group, saying `status` is ordinary chat.
-- Owner's turns in a group (G8.5, on main after 0.5.9, no review yet;
-  `docs/roadmap/decisions/owner_group_mode.md`): `AgentRouter` asks
+- Owner's turns in a group (G8.5, opt-in since G10.2;
+  `docs/roadmap/decisions/owner_group_mode.md`): only with
+  `agent.owner_mode_in_groups` (bool, default false; `load_config` warns when
+  on with a mode that doesn't ask). `AgentRouter` asks
   `owner_turn_ok(conversation, sender)` (`Gateway._owner_group_turn_ok`)
-  before each turn and passes `owner_turn` to `backend.prompt`. True only for
+  before each turn and passes `owner_turn` to `backend.prompt`. The setting is
+  checked first (off: no lookup). True only for
   a `group:<id>` turn sent by `access.owner` when the owner is in the member
-  list (`GuestAccess.member_acis`, the 15 s `GroupMembers` cache), the
+  list (`GuestAccess.member_acis` -> `GroupMembers.current`: one uncached
+  `listGroups` per such turn, None when it fails or when the group has
+  `unidentified` members in `SignalClient.list_groups`; guests' checks keep
+  the 15 s cache and ignore `unidentified`), the
   gateway's own ACI is known, and every other member passes
-  `TrustPolicy.is_contact(aci)`: a pairing approval, or the account in
+  `Gateway._all_standing`, i.e. `TrustPolicy.is_contact(aci)`: a pairing approval, or the account in
   `_holders` for an `allowed_users` number (learned from DMs, lost at
   restart). Never `is_trusted`: under `open` that is everyone. Anything
-  unknown means False. In the backend, `_enter_owner_mode` sets
+  unknown means False. The backend then refuses it in a turn with a trust
+  profile, and unless `_senders_ok`: every account whose turns this group
+  session has taken passes `_all_standing` too (`set_sender_check`, kept by
+  `SandboxedBackend` for the backend it makes in `start()`; none set: refuse).
+  `_note_sender` records the sender before each group turn, in `_senders` and
+  in `SessionStore` (`senders` beside `agents` in the sessions file, each
+  record naming its session, begun only by `set(fresh=True)` for a new
+  session), whatever the setting says; a record that can't be written fails
+  the turn; a missing or malformed one (0.5.9's sessions) is "not known",
+  stays so and refuses, never a fresh session. `_enter_owner_mode` sets
   `owner_permission_mode` for the turn (not when it equals the conversation's
   mode, either is `agent`, or the agent doesn't offer it:
   `_available_modes`), and `_leave_owner_mode` ALWAYS calls
-  `set_session_mode` back; if that isn't confirmed (error or cancellation)
-  the session goes to `_abandoned` and is never reused. Don't decide from
+  `set_session_mode` back; if that isn't confirmed (error, cancellation or
+  `MODE_TIMEOUT`, 10 s; the reply is still returned)
+  the session goes to `_abandoned` and is never reused. So does one whose
+  switch into the owner's mode timed out, without a reset (the switch could
+  land after it), and that turn fails. `_set_mode` has the same timeout: a
+  resumed session is then forgotten for a new one, a new one fails the turn.
+  So has `_restore_mode` (the agent switched by itself): unconfirmed, the
+  session is abandoned and `session/cancel` sent; a turn not ended
+  `MODE_TIMEOUT` later is failed here (`_stop_turn`), the process is not
+  killed. `_mode_fixes` holds the restores under way: no turn starts in that
+  session, also one just opened, before they end (`_mode_settled`; an
+  abandoned one fails the turn), and `_leave_owner_mode` waits for them before
+  its reset. After `MODE_RESTORES` (3) in a row, each answered by a new switch
+  (while under way or within `MODE_ROW_GAP`; entering plan mode often is not
+  that), `_mode_changed` stops: the agent's mode is accepted for that wanted mode if `asks_no_less`
+  (owner's `auto` -> `acceptEdits`, claude-agent-acp on a model without auto
+  mode), else the session is dropped. Abandoning also deletes the stored
+  session.
+  Don't decide from
   the mode the agent reported at creation: claude-agent-acp starts in
   `default`.
-- Trust profiles (G8.8, G8.17, on main after 0.5.9, no review yet, never run
+- Trust profiles (G8.8, G8.17, G10.2; experimental, never run
   against a real claude-agent-acp; `profiles.py`,
   `docs/roadmap/decisions/connectors.md`): `agent.mcp_catalog`,
   `agent.profiles` and `agent.profile_bindings`, validated by `_profiles` in
-  `config.py` (errors never echo a catalog value). `TrustProfiles.resolve`
+  `config.py` (errors name the place, never a value found there). `TrustProfiles.resolve`
   gives a turn's `SessionProfile` (servers, deny globs) or None: unbound,
-  surface (`Gateway._profile_surface` from `_group_role`) not listed,
+  surface (`Gateway._profile_surface` from `_group_role`; `group` needs the
+  owner or `TrustPolicy.is_contact`, `dm` the latter, never just dm_policy open) not listed,
   expired, or anything unresolvable. `Gateway._profile_for` is the backend's
   resolver; `SandboxedBackend` keeps it for the shared backend it makes in
   `start()`. `AcpStdioBackend.prompt` holds the turn's profile in
@@ -646,7 +684,8 @@ reply, and `clear_all` runs when the last `/events` stream closes.
   turn never runs with a contact's servers). Nothing runs unasked: `allow`
   only produces a start-up warning, and the read/write/delete defaults don't
   exist. Expiry: `FirstUse` file (`PROFILE_FIRST_USE_FILE`, 0600, wall
-  clock), unreadable = no profile. Never log or print a catalog config.
+  clock; read and written under a lock and flock), unreadable or an entry
+  that is malformed, non-finite or in the future = no profile. Never log or print a catalog config.
 - `explain` (G8.17): `Gateway._explain_request`, right after `_is_status` in
   `_handle`: only with bindings configured, only the owner's DM, only
   `explain` alone or `explain <key>` where the key is a binding or shaped
@@ -744,6 +783,9 @@ by length after it. ACIs, group ids and group names may be logged.
 - Python 3.12+ managed with `uv`
 - signal-cli running as HTTP daemon, default `127.0.0.1:8080` (`daemon.signal_cli_host` / `daemon.signal_cli_port` in config.yaml; keep it on loopback)
 - Any MCP client over streamable HTTP
+
+- `systemd/signal-cli.service` is a template (`signal-cli@.service`): use `%I`, never `%i`, for the number, since systemd escapes its `+`.
+- The sdist is a whitelist (`only-include` in `pyproject.toml`): add a new guide there.
 
 ## Running
 

@@ -7,6 +7,7 @@ Atomic writes. Missing keys fall back to defaults.
 
 import ipaddress
 import logging
+import math
 import re
 import os
 import tempfile
@@ -17,6 +18,7 @@ from typing import Literal
 import httpx
 import yaml
 
+from .logsafe import mask_numbers
 from .profiles import ACTIONS as PROFILE_ACTIONS
 from .profiles import SURFACES as PROFILE_SURFACES
 from .profiles import conversation_key, looks_like_key
@@ -91,7 +93,7 @@ def _dm_policy(value) -> str:
     if value is None or value == "":
         return "pairing"
     if value not in DM_POLICIES:
-        raise ValueError(f"access.dm_policy must be one of {', '.join(DM_POLICIES)}, got {value!r}")
+        raise ValueError(f"access.dm_policy must be one of {', '.join(DM_POLICIES)}")
     return value
 
 
@@ -111,13 +113,13 @@ def _group_prefix(value) -> str | None:
     if value is None:
         return None
     if not isinstance(value, str) or not value.strip():
-        raise ValueError(f"access.group_prefix must be a non-empty string, got {value!r}")
+        raise ValueError('access.group_prefix must be a non-empty string, in quotes, e.g. "hb"')
     return value.strip()
 
 
 def parse_allowed_users(value) -> list[str]:
-    """Public alias used by `hollerback setup` to validate typed input."""
-    return _allowed_users(value)
+    """The same check for the numbers typed at `hollerback setup`."""
+    return _allowed_users(value, entry="number")
 
 
 _UUID = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
@@ -131,30 +133,34 @@ def _owner(value) -> str | None:
         return None
     if not isinstance(value, str) or not _UUID.fullmatch(value.strip()):
         raise ValueError(
-            f"access.owner must be a Signal account ID (UUID) from `hollerback pairing list`, got {value!r}")
+            "access.owner must be a Signal account ID (UUID) from `hollerback pairing list`, "
+            "not a phone number")
     return value.strip().lower()
 
 
-def _allowed_users(value) -> list[str]:
+def _allowed_users(value, entry: str = "access.allowed_users entry") -> list[str]:
     """access.allowed_users: a list of phone-number strings. Anything else
-    would fail closed but lock the owner out without saying why."""
+    would fail closed but lock the owner out without saying why. An error says
+    which entry it is, counted from 1, and not what it holds: that may be a
+    phone number, and the error ends in the journal."""
     if value is None:
         return []
     if not isinstance(value, list):
         raise ValueError(
-            f"access.allowed_users must be a list of phone numbers, got {type(value).__name__}: {value!r}"
+            f"access.allowed_users must be a list of phone numbers, got {type(value).__name__}; write each one "
+            f'on a line of its own, quoted, e.g. - "+15551234567"'
         )
     out = []
-    for item in value:
+    for place, item in enumerate(value, 1):
         if not isinstance(item, str):
             raise ValueError(
-                f"access.allowed_users entry {item!r} is not a string; quote phone numbers "
+                f"{entry} {place} is not a string; quote phone numbers "
                 f'in config.yaml, e.g. - "+15551234567"'
             )
         item = item.strip()
         if not _E164.fullmatch(item):
             raise ValueError(
-                f"access.allowed_users entry {item!r} is not an E.164 number "
+                f"{entry} {place} is not an E.164 number "
                 f'(a + followed by 7-15 digits, no spaces or dashes, e.g. "+15551234567")'
             )
         out.append(item)
@@ -283,6 +289,9 @@ class AgentConfig:
     # None: the backend's own prompting mode (default / approve)
     permission_mode: str | None = None
     owner_permission_mode: str | None = None
+    # the owner's turns in a group of their own contacts run in
+    # owner_permission_mode too (G8.5; opt-in since G10.2)
+    owner_mode_in_groups: bool = False
     # a permission_mode for others that never asks is refused unless this is set
     unprompted_others: bool = False
     permission_timeout: float = 300.0
@@ -512,6 +521,12 @@ def load_config(path: Path = DEFAULT_CONFIG_PATH) -> Config:
         logging.getLogger(__name__).warning(
             "agent.owner_permission_mode is set but access.owner is not, so it is unused: "
             "every conversation gets agent.permission_mode")
+    elif (config.agent.owner_mode_in_groups and config.agent.owner_permission_mode in UNPROMPTED_MODES
+          and config.agent.owner_permission_mode != "agent"):  # "agent" is never switched to
+        logging.getLogger(__name__).warning(
+            "agent.owner_mode_in_groups is true: your own turns in groups where everyone else is a contact "
+            "of yours may run tools without asking you (agent.owner_permission_mode %r), with everything "
+            "said in the group's session in context", config.agent.owner_permission_mode)
     return config
 
 
@@ -600,6 +615,9 @@ def _agent(ag: dict) -> AgentConfig:
     unprompted = ag.get("unprompted_others", False)
     if not isinstance(unprompted, bool):
         raise ValueError(f"agent.unprompted_others must be true or false, got {unprompted!r}")
+    in_groups = ag.get("owner_mode_in_groups", False)
+    if not isinstance(in_groups, bool):
+        raise ValueError(f"agent.owner_mode_in_groups must be true or false, got {in_groups!r}")
     if mode in UNPROMPTED_MODES and not unprompted:
         raise ValueError(
             f"agent.permission_mode {mode!r} does not ask before every tool use, and it covers every "
@@ -648,6 +666,7 @@ def _agent(ag: dict) -> AgentConfig:
     return AgentConfig(backend=backend, busy=busy, typing=typing, **progress, command=command, cwd=cwd, inherit_env=inherit,
                        mcp_catalog=mcp_catalog, profiles=profiles, profile_bindings=profile_bindings,
                        permission_mode=mode, owner_permission_mode=owner_mode,
+                       owner_mode_in_groups=in_groups,
                        unprompted_others=unprompted, permission_timeout=float(timeout),
                        shared_cwd=Path(os.path.expanduser(shared_cwd)) if shared_cwd
                        else _STATE / "agent-shared",
@@ -684,12 +703,20 @@ def _catalog_server(name, server) -> None:
             raise ValueError(f"{where}.{key} must be a mapping of strings to strings")
 
 
+def _finite(n: int | float) -> bool:
+    try:
+        return math.isfinite(n)
+    except OverflowError:  # an int no float can hold
+        return False
+
+
 def _profiles(ag: dict) -> tuple[dict[str, dict], dict[str, dict], dict[str, str]]:
     """G8.8: agent.mcp_catalog / agent.profiles / agent.profile_bindings,
     validated; see profiles.py for what they do. A profile names only catalog
     servers, surfaces dm/group/guest (all three when unset, never an empty
     list) and allow/ask/deny per tool glob; a binding's key is a contact's ACI
-    or group:<id> and names a known profile."""
+    or group:<id> and names a known profile. Errors name the place, never the
+    value found there: a server written inline would bring its credential."""
     catalog = ag.get("mcp_catalog") or {}
     if not isinstance(catalog, dict):
         raise ValueError("agent.mcp_catalog must be a mapping of server name to its config")
@@ -705,23 +732,23 @@ def _profiles(ag: dict) -> tuple[dict[str, dict], dict[str, dict], dict[str, str
         where = f"agent.profiles.{name}"
         servers = prof.get("servers") or []
         if not isinstance(servers, list) or not all(isinstance(s, str) and s in catalog for s in servers):
-            raise ValueError(f"{where}.servers must list names from agent.mcp_catalog, got {servers!r}")
+            raise ValueError(f"{where}.servers must list names from agent.mcp_catalog "
+                             "(a server's own settings go there, not here)")
         surfaces = prof.get("surfaces")
         if surfaces is None:
             surfaces = list(PROFILE_SURFACES)
         if not isinstance(surfaces, list) or not surfaces or not all(s in PROFILE_SURFACES for s in surfaces):
-            raise ValueError(f"{where}.surfaces must list one or more of {', '.join(PROFILE_SURFACES)}, "
-                             f"got {surfaces!r}")
+            raise ValueError(f"{where}.surfaces must list one or more of {', '.join(PROFILE_SURFACES)}")
         tools = prof.get("tools") or {}
         if not isinstance(tools, dict):
             raise ValueError(f"{where}.tools must be a mapping of tool glob to allow, ask or deny")
         for glob, action in tools.items():
             if not isinstance(glob, str) or not glob or action not in PROFILE_ACTIONS:
-                raise ValueError(f"{where}.tools.{glob!r} must be allow, ask or deny, got {action!r}")
+                raise ValueError(f"{where}.tools.{glob!r} must be allow, ask or deny")
         expires = prof.get("expires_after")
         if expires is not None and (isinstance(expires, bool) or not isinstance(expires, (int, float))
-                                    or expires <= 0):
-            raise ValueError(f"{where}.expires_after must be a positive number of seconds")
+                                    or expires <= 0 or not _finite(expires)):
+            raise ValueError(f"{where}.expires_after must be a positive, finite number of seconds")
         profiles[name] = {"servers": list(servers), "surfaces": list(surfaces),
                           "tools": dict(tools), "expires_after": expires}
     bindings_raw = ag.get("profile_bindings") or {}
@@ -730,9 +757,9 @@ def _profiles(ag: dict) -> tuple[dict[str, dict], dict[str, dict], dict[str, str
     bindings: dict[str, str] = {}
     for key, prof in bindings_raw.items():
         if not isinstance(key, str) or not looks_like_key(key.strip()):
-            raise ValueError(f"agent.profile_bindings key {key!r} must be a contact's ACI or group:<group id>")
-        if prof not in profiles:
-            raise ValueError(f"agent.profile_bindings.{key!r} must name a profile from agent.profiles, got {prof!r}")
+            raise ValueError(f"agent.profile_bindings key {mask_numbers(repr(key))} must be a contact's ACI or group:<group id>")
+        if not isinstance(prof, str) or prof not in profiles:
+            raise ValueError(f"agent.profile_bindings.{key!r} must name a profile from agent.profiles")
         key = conversation_key(key)
         if key in bindings:
             raise ValueError(f"agent.profile_bindings has {key!r} more than once")
@@ -828,6 +855,8 @@ def save_config(config: Config, path: Path = DEFAULT_CONFIG_PATH) -> None:
             "inherit_env": config.agent.inherit_env,
             "permission_mode": config.agent.permission_mode,
             "owner_permission_mode": config.agent.owner_permission_mode,
+            # written only when on, so other files stay as they were
+            **({"owner_mode_in_groups": True} if config.agent.owner_mode_in_groups else {}),
             "unprompted_others": config.agent.unprompted_others,
             "permission_timeout": config.agent.permission_timeout,
             "shared_cwd": str(config.agent.shared_cwd),

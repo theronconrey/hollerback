@@ -102,6 +102,27 @@ def test_first_run_setup_home_conversation_asks_until_valid(home, tmp_path, monk
     assert load_config(path).home_conversation == ME and out.count("Not an E.164 number") == 2
 
 
+def test_first_run_setup_says_which_allowed_number_is_wrong(home, tmp_path, monkeypatch):
+    out, path = run_setup(tmp_path, monkeypatch,
+                          [BOT, "", "", "allowlist", f"{C_NUM}, 202-555-0177", C_NUM, ""])
+    assert load_config(path).access.allowed_users == [C_NUM]
+    assert "number 2 is not an E.164 number (a + followed by 7-15 digits" in " ".join(out.split())
+
+
+def test_first_run_setup_says_how_to_approve_yourself(home, tmp_path, monkeypatch):
+    out, _ = run_setup(tmp_path, monkeypatch, [BOT, "", "", "", ""])
+    assert "hollerback pairing approve <code>" in out and "access.owner" in out
+
+
+def test_first_run_signal_cli_unit_passes_the_number_unescaped():
+    """systemd escapes the + in signal-cli@+1...: %i would hand signal-cli
+    \\x2b1... as its account, %I is the number."""
+    unit = (ROOT / "systemd" / "signal-cli.service").read_text()
+    lines = [ln for ln in unit.splitlines() if not ln.startswith("#")]
+    assert "ExecStart=/usr/bin/signal-cli --account %I daemon --http 127.0.0.1:8080" in lines
+    assert not any("%i" in ln for ln in lines)
+
+
 @pytest.mark.parametrize("missing", ["signal-cli", "java"])
 def test_first_run_setup_says_where_to_get_what_is_missing(home, tmp_path, missing):
     script(tmp_path, {"signal-cli": "java", "java": "signal-cli"}[missing], "exit 0")
@@ -316,7 +337,7 @@ async def test_first_run_mcp_exit_does_not_end_the_gateway(tmp_path, fake_signal
 
 # ── doctor ───────────────────────────────────────────────────────────────────
 
-def doctor(tmp_path, monkeypatch, home_conversation=None):
+def doctor(tmp_path, monkeypatch, home_conversation=None, agent=None):
     monkeypatch.setattr(cli_mod, "MCP_STATUS_FILE", tmp_path / "none.json")
     script(tmp_path, "systemctl", "exit 3")
     cfg = Config()
@@ -324,6 +345,10 @@ def doctor(tmp_path, monkeypatch, home_conversation=None):
     cfg.daemon.signal_cli_port, cfg.mcp.enabled = free_port(), False
     cfg.pairing.storage = tmp_path / "pairing.json"
     save_config(cfg, tmp_path / "config.yaml")
+    if agent:
+        raw = yaml.safe_load((tmp_path / "config.yaml").read_text())
+        raw["agent"].update(agent)
+        (tmp_path / "config.yaml").write_text(yaml.safe_dump(raw))
     return {label: (ok, detail) for label, ok, detail in _run_doctor(tmp_path / "config.yaml")}
 
 
@@ -353,7 +378,7 @@ def test_first_run_doctor_java_fits_signal_cli(home, tmp_path, monkeypatch, sign
     java(tmp_path, java_version)
     [(shown, (passed, detail))] = [(k, v) for k, v in doctor(tmp_path, monkeypatch).items() if "Java" in k]
     assert (shown, passed) == (label, ok) and says in detail and java_version in detail
-    assert ok or "java-25-openjdk-headless" in detail
+    assert ok or "install Java 25 or later" in detail and "java-25-openjdk-headless" in detail
 
 
 @pytest.mark.parametrize("built_as, java_version, label, ok", [
@@ -371,6 +396,9 @@ def test_first_run_doctor_java_too_old_to_run_signal_cli(home, tmp_path, monkeyp
     java(tmp_path, java_version)
     [(shown, (passed, detail))] = [(k, v) for k, v in doctor(tmp_path, monkeypatch).items() if "Java" in k]
     assert (shown, passed) == (label, ok) and f"the installed signal-cli needs {label[5:]}" in detail
+    # the version to install is the one it needs; the package name is Java 25's
+    assert f"install Java {max(25, int(label[5:-1]))} or later" in detail
+    assert ("java-25-openjdk-headless" in detail) == (label != "Java 26+")
 
 
 def test_first_run_doctor_finds_the_java_version_on_any_line(home, tmp_path, monkeypatch):
@@ -747,7 +775,7 @@ def test_first_run_quiet_libraries_clamps_debug(monkeypatch):
 
 async def test_first_run_starting_an_agent_quiets_its_libraries(tmp_path, monkeypatch):
     monkeypatch.setattr(logging.getLogger("acp.connection"), "filters", [])
-    backend = AcpStdioBackend(["/nonexistent/agent"], cwd=tmp_path)
+    backend = AcpStdioBackend(["false"], cwd=tmp_path)  # starts, and ends at once
     with pytest.raises(Exception):
         await asyncio.wait_for(backend.start(), 30)
     await backend.close()
@@ -952,3 +980,106 @@ def test_first_run_ci_tests_the_newest_dependencies():
     assert "--upgrade" in runs(newest) and "--frozen" not in runs(newest)
     assert re.search(r'-k "(.*)"', runs(newest)).group(1) == re.search(r'-k "(.*)"', runs(locked)).group(1)
     assert {s["uses"] for s in newest["steps"] if "uses" in s} <= {s["uses"] for s in locked["steps"] if "uses" in s}
+
+
+# ── an agent backend that can't start as configured ───────────────────────────
+
+def start_with_agent(tmp_path, command, cwd):
+    """`hollerback start` with acp-stdio, no Signal and no MCP."""
+    path = tmp_path / "config.yaml"
+    path.write_text(yaml.safe_dump({
+        "daemon": {"account": BOT, "signal_cli_port": free_port()}, "mcp": {"enabled": False},
+        "access": {"owner": OWNER}, "pairing": {"storage": str(tmp_path / "state" / "pairing.json")},
+        "agent": {"backend": "acp-stdio", "command": command, "cwd": str(cwd), "sandbox": "none",
+                  "shared_cwd": str(tmp_path / "shared"), "sessions_file": str(tmp_path / "sessions.json")},
+        "logging": {"file": str(tmp_path / "gateway-log.txt")}}))
+    return subprocess.run([sys.executable, "-m", "hollerback.cli", "--config", str(path), "start"],
+                          capture_output=True, text=True, timeout=60)
+
+
+def agent_env(tmp_path):
+    """setpriv is what starts the agent: the rest of the PATH is tmp_path/bin."""
+    (tmp_path / "bin" / "setpriv").symlink_to(shutil.which("setpriv", path="/usr/bin:/bin"))
+
+
+@pytest.mark.parametrize("command, make_cwd, says", [
+    (["no-such-agent", "+12025550123"], "dir",
+     "agent.command no-such-agent was not found on the gateway's PATH: install it, or write its full path in "
+     "config.yaml (`command -v no-such-agent` shows it)"),
+    (["/nowhere/agent"], "dir",
+     "agent.command /nowhere/agent is not there or is not an executable file: correct it in config.yaml"),
+    (["agent"], None, "agent.cwd {cwd} does not exist: create it (mkdir -p), or change agent.cwd in config.yaml"),
+    (["agent"], "file", "agent.cwd {cwd} is not a directory: change agent.cwd in config.yaml"),
+])
+def test_first_run_agent_that_cannot_start_is_one_line(home, tmp_path, command, make_cwd, says):
+    agent_env(tmp_path)
+    script(tmp_path, "agent", "exit 0")
+    cwd = tmp_path / "work"
+    if make_cwd:
+        cwd.mkdir() if make_cwd == "dir" else cwd.write_text("")
+    result = start_with_agent(tmp_path, command, cwd)
+    says = says.format(cwd=logsafe.mask_numbers(str(cwd)))
+    assert result.returncode == 1
+    for text in (result.stderr, (tmp_path / "gateway-log.txt").read_text()):
+        assert text.splitlines()[-1].endswith(f"Cannot start: {says}"), text
+        assert "Traceback" not in text and "0123" not in text
+    assert "Traceback" not in result.stdout
+
+
+def test_first_run_doctor_names_the_agents_command_and_directory(home, tmp_path, monkeypatch):
+    def rows(command, cwd):
+        found = doctor(tmp_path, monkeypatch, agent={"backend": "acp-stdio", "command": command, "cwd": str(cwd)})
+        return found["agent command found"], found["agent working directory"]
+    command, cwd = rows("no-such-agent", tmp_path / "work")
+    assert command[0] is False and command[1].startswith("agent.command no-such-agent was not found")
+    assert cwd[0] is False and cwd[1].startswith(f"agent.cwd {tmp_path / 'work'} does not exist")
+    where = script(tmp_path, "agent", "exit 0")
+    command, cwd = rows("agent --flag", tmp_path)
+    assert command[0] is True and str(where) in command[1] and "full path" in command[1]
+    assert cwd == (True, str(tmp_path))
+    assert rows(str(where), tmp_path)[0] == (True, str(where))
+    where.chmod(0o644)
+    assert rows(str(where), tmp_path)[0][0] is False
+    assert "agent command found" not in doctor(tmp_path, monkeypatch)  # no backend, no rows
+
+
+def test_first_run_agent_command_is_looked_up_from_its_directory(tmp_path):
+    from hollerback.backends.acp_stdio import command_problem
+    (tmp_path / "bin").mkdir()
+    script(tmp_path, "agent", "exit 0")
+    assert command_problem("./bin/agent", str(tmp_path)) is None
+    assert command_problem("agent", str(tmp_path), "bin") is None  # a relative PATH entry
+    assert command_problem("./bin", str(tmp_path))  # a directory is no command
+    assert command_problem("./agent", str(tmp_path)) and command_problem("agent", str(tmp_path), "/nowhere")
+
+
+async def test_first_run_agent_command_is_looked_up_on_the_agents_path(tmp_path):
+    from hollerback.backends.acp_stdio import AgentSetupError
+    with pytest.raises(AgentSetupError, match="agent.command sh was not found"):
+        await AcpStdioBackend(["sh"], cwd=tmp_path, env={"PATH": str(tmp_path)}).start()
+
+
+def test_first_run_agent_that_cannot_start_hides_a_phone_number(home, tmp_path):
+    agent_env(tmp_path)
+    result = start_with_agent(tmp_path, ["agent"], tmp_path / "+12025550123")
+    assert "agent.cwd" in result.stderr and "does not exist" in result.stderr and "2025550123" not in result.stderr
+
+
+async def test_first_run_only_the_unsandboxed_agent_is_checked(tmp_path):
+    # the sandbox's launcher checks its own command line, and goose serve has none
+    from hollerback.backends.acp_goose import AcpGooseBackend
+    sandboxed = AcpStdioBackend(["no-such-agent"], cwd=tmp_path / "gone", spawn=[sys.executable, FAKE_AGENT],
+                                process_cwd=str(tmp_path), serves="others", owner=OWNER)
+    await sandboxed.start()
+    await sandboxed.close()
+    AcpGooseBackend(url="ws://127.0.0.1:1/acp", cwd=str(tmp_path / "gone"))._check_setup()
+
+
+def test_first_run_access_errors_name_what_is_allowed_not_the_value(tmp_path):
+    for key, bad, says in (("dm_policy", "+12025550123", "pairing, allowlist, open"),
+                           ("group_prefix", 12025550123, "non-empty string")):
+        path = tmp_path / "config.yaml"
+        path.write_text(yaml.safe_dump({"access": {key: bad}}))
+        with pytest.raises(ValueError, match=f"access.{key} must be") as e:
+            load_config(path)
+        assert says in str(e.value) and "0123" not in str(e.value)
