@@ -699,6 +699,13 @@ def _catalog_server(name, server) -> None:
             raise ValueError(f"{where}.{key} must be a mapping of strings to strings")
 
 
+def _finite(n: int | float) -> bool:
+    try:
+        return math.isfinite(n)
+    except OverflowError:  # an int no float can hold
+        return False
+
+
 def _profiles(ag: dict) -> tuple[dict[str, dict], dict[str, dict], dict[str, str]]:
     """G8.8: agent.mcp_catalog / agent.profiles / agent.profile_bindings,
     validated; see profiles.py for what they do. A profile names only catalog
@@ -736,7 +743,7 @@ def _profiles(ag: dict) -> tuple[dict[str, dict], dict[str, dict], dict[str, str
                 raise ValueError(f"{where}.tools.{glob!r} must be allow, ask or deny")
         expires = prof.get("expires_after")
         if expires is not None and (isinstance(expires, bool) or not isinstance(expires, (int, float))
-                                    or expires <= 0 or isinstance(expires, float) and not math.isfinite(expires)):
+                                    or expires <= 0 or not _finite(expires)):
             raise ValueError(f"{where}.expires_after must be a positive, finite number of seconds")
         profiles[name] = {"servers": list(servers), "surfaces": list(surfaces),
                           "tools": dict(tools), "expires_after": expires}

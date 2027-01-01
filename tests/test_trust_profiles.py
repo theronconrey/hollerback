@@ -447,6 +447,12 @@ async def test_profile_fails_closed_group_surface_needs_a_contact_in_their_own_r
     assert await g._profile_surface(GROUP, CONTACT) is None
     g._trust.observe(CONTACT, NUMBER, dm=True)  # the account holding a listed number is one
     assert await g._profile_surface(GROUP, CONTACT) == "group"
+    # a DM's too: bound, but let in only because everyone is
+    bindings.update({STRANGER: "all", CONTACT: "all"})
+    g = gw("open", allowed_users=[NUMBER])
+    assert await g._profile_for(STRANGER, STRANGER) is None
+    g._trust.observe(CONTACT, NUMBER, dm=True)  # as intake does with the DM itself
+    assert (await g._profile_for(CONTACT, CONTACT)).name == "all"
     # paired: a contact
     g = gw("pairing")
     g._pairing.approve(g._pairing.request_code(CONTACT, None))
@@ -539,7 +545,7 @@ def test_profile_fails_closed_config_errors_never_show_a_value(tmp_path, extra):
     assert SECRET not in str(e.value)
 
 
-@pytest.mark.parametrize("value", [float("nan"), float("inf"), float("-inf")])
+@pytest.mark.parametrize("value", [float("nan"), float("inf"), float("-inf"), 10 ** 400])
 def test_profile_fails_closed_expiry_must_be_finite(tmp_path, value):
     extra = {"mcp_catalog": CATALOG, "profiles": {"p": {"servers": ["calendar"], "expires_after": value}}}
     with pytest.raises(ValueError) as e:
