@@ -3073,28 +3073,10 @@ title = "Removing the gateway's @mention from mid-sentence leaves a double space
 title = "Guest groups stay open for MCP/channel sends until the guest's message leaves the buffer (500 newer or restart); consider a recency window, e.g. 24 h on the entry timestamp (G6.2 review)"
 
 [[backlog]]
-title = "The MCP server task's failure is only logged at shutdown (asyncio \"Task exception was never retrieved\"); log it when it happens and report it in status (found with mcp 2.3.0 in G6.7)"
-
-[[backlog]]
 title = "Install the owner host from the lock: uv export --frozen --no-dev to a constraints file, then uv tool install --constraints, so the host runs the versions the gate tested (uv tool install of a wheel ignores uv.lock; that is how mcp 2.3.0 got in, G6.7). Document in PROCESS.md. Owner: wait (2026-12-13)."
 
 [[backlog]]
 title = "Parked by the owner 2026-12-13 (was G6.9): one approval per ask. The owner's answer to the first tool request in a turn stands for the rest of that turn; scope (owner's DM turns only, same tool kind only) to be decided by the owner first; changes the allow_once rule, so it needs a decision record. Revisit only if prompts pile up again despite auto mode and reply-to-answer (G6.8)."
-
-[[backlog]]
-title = "Owner request 2026-12-13, first candidate when rolling the next milestone: long agent turns look hung on Signal because the reply only comes when the turn ends. Gateway-side progress: while a turn runs, a short note to the sender after N seconds and on each tool use, and a `status` DM the gateway answers itself (running turns, open permission requests). Meanwhile CLAUDE.md asks Signal-driven agents to delegate long work and reply first."
-
-[[backlog]]
-title = "Owner request 2026-12-13, candidate for the next milestone: sandbox the agent for everyone but the owner. G6.10 gives contacts, groups and guests a prompting mode and their own working directory, but their sessions still run in the owner's agent process, as the owner's Linux user, with the owner's files, keys (~/.ssh, ~/.config/hollerback/config.yaml) and network reachable by any tool the owner approves. Run a second agent process for non-owner conversations inside a sandbox (bubblewrap or systemd-run with ProtectHome/PrivateTmp/ReadOnlyPaths, or a separate OS user or container) that sees only agent.shared_cwd, has no access to the owner's home or the gateway's state and MCP keys, and optionally no network. Needs: a backend that routes conversations to one of two agent processes, the sandbox launcher and its fail-closed check at start (refuse if the sandbox can't be set up), the claude-agent-acp auth it needs inside the sandbox, a decision record, and a live test that a guest's approved read cannot see the owner's home."
-
-[[backlog]]
-title = "Found by the G6.11 rehearsal 2026-12-13: claude-agent-acp's default mode reads anything inside a session's cwd without asking, so every non-owner conversation (contacts, groups, guests) can read whatever is in the one shared agent.shared_cwd, dot-directories included, and what one conversation writes there (with the owner's approval) the others can read. Give each non-owner conversation its own directory under shared_cwd (group:<id> and contact ACIs, hashed), and consider a hollerback-owned settings file with deny rules for dot paths in each. Goes with the sandbox item."
-
-[[backlog]]
-title = "Found in the G6.12 live check 2026-12-14: non-owner sessions still load the owner's claude.ai connectors (Gmail, Calendar, Drive, Docs); their tools ask the owner, but the agent tells groups about them ('connectors aren't authorized'), which is noise and leaks what the owner has connected. Give non-owner sessions no MCP servers or connectors (per-session option such as strictMcpConfig / empty mcpServers via _meta.claudeCode.options), with a live check. Goes with the sandbox item."
-
-[[backlog]]
-title = "Flaky test seen 2026-12-15 in a full run during G8.2: tests/test_agent_permissions.py::test_acp_permission_timeout_and_cancel_cancel_answers_cancelled failed once and passed alone 3 times and in the rerun; find the timing dependency."
 
 [[backlog]]
 title = "Container launcher for the sandbox (decisions/sandbox.md 7): agent.sandbox: container runs the shared agent under podman run -i / docker run -i with only shared_cwd mounted and its own API key, for macOS, Windows and hosts where bubblewrap is blocked (containers, locked-down servers)."
