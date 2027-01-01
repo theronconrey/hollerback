@@ -1049,7 +1049,20 @@ def test_first_run_agent_command_is_looked_up_from_its_directory(tmp_path):
     script(tmp_path, "agent", "exit 0")
     assert command_problem("./bin/agent", str(tmp_path)) is None
     assert command_problem("agent", str(tmp_path), "bin") is None  # a relative PATH entry
+    assert command_problem("./bin", str(tmp_path))  # a directory is no command
     assert command_problem("./agent", str(tmp_path)) and command_problem("agent", str(tmp_path), "/nowhere")
+
+
+async def test_first_run_agent_command_is_looked_up_on_the_agents_path(tmp_path):
+    from hollerback.backends.acp_stdio import AgentSetupError
+    with pytest.raises(AgentSetupError, match="agent.command sh was not found"):
+        await AcpStdioBackend(["sh"], cwd=tmp_path, env={"PATH": str(tmp_path)}).start()
+
+
+def test_first_run_agent_that_cannot_start_hides_a_phone_number(home, tmp_path):
+    agent_env(tmp_path)
+    result = start_with_agent(tmp_path, ["agent"], tmp_path / "+12025550123")
+    assert "agent.cwd" in result.stderr and "does not exist" in result.stderr and "2025550123" not in result.stderr
 
 
 async def test_first_run_only_the_unsandboxed_agent_is_checked(tmp_path):
