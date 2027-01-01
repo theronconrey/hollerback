@@ -654,8 +654,14 @@ reply, and `clear_all` runs when the last `/events` stream closes.
   session is abandoned and `session/cancel` sent; a turn not ended
   `MODE_TIMEOUT` later is failed here (`_stop_turn`), the process is not
   killed. `_mode_fixes` holds the restores under way: no turn starts in that
-  session before they end (`_mode_settled`), and `_leave_owner_mode` abandons
-  a session that has one to another mode than its own.
+  session, also one just opened, before they end (`_mode_settled`; an
+  abandoned one fails the turn), and `_leave_owner_mode` waits for them before
+  its reset. After `MODE_RESTORES` (3) in a row, each answered by a new switch
+  (while under way or within `MODE_ROW_GAP`; entering plan mode often is not
+  that), `_mode_changed` stops: the agent's mode is accepted for that wanted mode if `asks_no_less`
+  (owner's `auto` -> `acceptEdits`, claude-agent-acp on a model without auto
+  mode), else the session is dropped. Abandoning also deletes the stored
+  session.
   Don't decide from
   the mode the agent reported at creation: claude-agent-acp starts in
   `default`.
@@ -666,7 +672,7 @@ reply, and `clear_all` runs when the last `/events` stream closes.
   `config.py` (errors name the place, never a value found there). `TrustProfiles.resolve`
   gives a turn's `SessionProfile` (servers, deny globs) or None: unbound,
   surface (`Gateway._profile_surface` from `_group_role`; `group` needs the
-  owner or `TrustPolicy.is_contact`, never just dm_policy open) not listed,
+  owner or `TrustPolicy.is_contact`, `dm` the latter, never just dm_policy open) not listed,
   expired, or anything unresolvable. `Gateway._profile_for` is the backend's
   resolver; `SandboxedBackend` keeps it for the shared backend it makes in
   `start()`. `AcpStdioBackend.prompt` holds the turn's profile in

@@ -789,12 +789,12 @@ class Gateway:
         return self._requests.describe(r, ans.tools)
 
     async def _profile_surface(self, conversation: str, sender: str | None) -> str | None:
-        """The surface the sender is on, for a profile's `surfaces`: "dm" in a
-        contact's DM; in a group, "group" for the owner or a contact in their
+        """The surface the sender is on, for a profile's `surfaces`: "dm" in the
+        DM of a contact in their own right; in a group, "group" for the owner or a contact in their
         own right (TrustPolicy.is_contact) and "guest" for a guest. None when
         the sender isn't heard there now, or is only let in by dm_policy open."""
         if not conversation.startswith(GROUP_PREFIX):
-            return "dm"
+            return "dm" if await asyncio.to_thread(self._trust.is_contact, conversation) else None
         if not sender:
             return None
         group_id = conversation[len(GROUP_PREFIX):]
