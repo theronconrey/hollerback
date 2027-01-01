@@ -3106,7 +3106,7 @@ paths = ["tests", "scripts", ".github/workflows", "docs/mcp-clients.md", "docs/s
   [[goal.check]]
   id = "background"
   desc = "the SIGINT test passes with SIGINT ignored by the parent"
-  run = 'trap "" INT; uv run pytest -q tests/test_channel.py -k exits_on_sigint'
+  run = '''uv run python -c "import os, signal; signal.signal(signal.SIGINT, signal.SIG_IGN); os.execvp('pytest', ['pytest', '-q', 'tests/test_channel.py', '-k', 'exits_on_sigint'])"'''
 
   [[goal.check]]
   id = "pins"
