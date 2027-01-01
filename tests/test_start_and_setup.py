@@ -10,6 +10,7 @@ import socket
 import stat
 import subprocess
 import sys
+from types import SimpleNamespace
 
 import pytest
 import yaml
@@ -80,6 +81,8 @@ async def test_start_and_setup_debug_log_has_what_the_agent_wrote(tmp_path, capl
     with caplog.at_level(logging.DEBUG), pytest.raises(AgentStartError, match="with status 1"):
         await backend.start()
     await until(lambda: "agent stderr: no licence" in caplog.text)
+    await asyncio.sleep(2 * stdio.EXIT_POLL)
+    assert "ACP agent exited" not in caplog.text  # said once, by the error
 
 
 async def test_start_and_setup_an_agent_that_hangs_up_but_lives(tmp_path, monkeypatch):
@@ -88,6 +91,16 @@ async def test_start_and_setup_an_agent_that_hangs_up_but_lives(tmp_path, monkey
     with pytest.raises(AgentStartError, match="closed the connection before it answered"):
         await asyncio.wait_for(backend.start(), 30)
     assert not backend.running
+
+
+async def test_start_and_setup_waits_for_the_exit_status(tmp_path):
+    # the connection can close a moment before the process is gone
+    proc = SimpleNamespace(returncode=None)
+    asyncio.get_running_loop().call_later(0.1, setattr, proc, "returncode", 5)
+    assert "with status 5." in await AcpStdioBackend(["agent"], cwd=tmp_path)._exit_problem(proc)
+    goose = AcpGooseBackend(url="ws://127.0.0.1:1/acp", cwd=str(tmp_path))  # has no process
+    assert await goose._exit_problem(None) == (
+        "goose serve at ws://127.0.0.1:1/acp closed the connection before it answered")
 
 
 async def test_start_and_setup_a_later_exit_is_not_a_start_error(tmp_path, caplog):
@@ -175,11 +188,15 @@ async def sandboxed(tmp_path, monkeypatch, caplog, shared):
 
 
 async def test_start_and_setup_sandboxed_agent_that_exits_is_one_line(tmp_path, monkeypatch, caplog):
+    agent = tmp_path / "agent"
+    agent.write_text("#!/no/such/node\n")  # says nothing about what the sandbox has
+    agent.chmod(0o755)
+
     def shared(env, argv, cwd):
-        return AcpStdioBackend(["agent"], cwd=tmp_path, spawn=[sys.executable, "-c", "raise SystemExit(127)"],
+        return AcpStdioBackend(["./agent"], cwd=tmp_path, spawn=[sys.executable, "-c", "raise SystemExit(127)"],
                                process_cwd=cwd)
     line, backend = await sandboxed(tmp_path, monkeypatch, caplog, shared)
-    assert ("because the sandboxed agent can't run: agent.command agent (in the bubblewrap sandbox) exited as soon "
+    assert ("because the sandboxed agent can't run: agent.command ./agent (in the bubblewrap sandbox) exited as soon "
             "as it was started, with status 127. What it wrote") in line
     assert "with status 127" in backend.unavailable
 
@@ -329,6 +346,7 @@ def test_start_and_setup_dot_slash_is_kept(home, tmp_path, monkeypatch):
     # 0.6.0 took the one on the PATH: still so where there is no other
     assert command_path("./agent", str(work)) == "agent"
     assert command_path("./agent", str(work), str(work)) == "./agent"  # nor on the PATH the agent gets
+    assert AcpStdioBackend(["./agent"], cwd=work, env={"PATH": str(work)})._command == ["./agent"]
     assert command_path("./none", str(work)) == "./none"
     (work / "agent").write_text("#!/bin/sh\n")
     (work / "agent").chmod(0o755)
@@ -364,7 +382,7 @@ def test_start_and_setup_doctor_java_without_signal_cli_warns(home, tmp_path, mo
     assert (label, ok) == ("Java 21+", True)
     assert detail.startswith("warning: java was not found, and signal-cli 0.14 and later need Java 25: install")
     assert detail.endswith("signal-cli's native build needs no Java")
-    for hint in ("sudo dnf install java-25", "sudo apt install openjdk-25", "sudo pacman -S jre-openjdk",
+    for hint in ("sudo dnf install java-25", "sudo apt install openjdk-25", "sudo pacman -S jre25-openjdk",
                  "https://adoptium.net"):
         assert hint in detail
     for version in ("17.0.1", "nonsense"):

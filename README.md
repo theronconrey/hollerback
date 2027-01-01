@@ -102,7 +102,7 @@ Linux with systemd user units. macOS and Windows are not supported.
 | Requirement | Version | How to get it |
 |-------------|---------|---------------|
 | signal-cli | 0.13 or later, and recent | The [releases page](https://github.com/AsamK/signal-cli/releases). Its README has the [install commands](https://github.com/AsamK/signal-cli#installation). It isn't in Fedora's own repositories. |
-| Java | 25 or later for signal-cli 0.14 and later (21 for 0.13) | Your distribution (Fedora: `sudo dnf install java-25-openjdk-headless`; Ubuntu: `sudo apt install openjdk-25-jre-headless`; Arch: `sudo pacman -S jre-openjdk-headless`) or [adoptium.net](https://adoptium.net). Not needed by signal-cli's native build |
+| Java | 25 or later for signal-cli 0.14 and later (21 for 0.13) | Your distribution (Fedora: `sudo dnf install java-25-openjdk-headless`; Ubuntu: `sudo apt install openjdk-25-jre-headless`; Arch: `sudo pacman -S jre25-openjdk-headless`) or [adoptium.net](https://adoptium.net). Not needed by signal-cli's native build |
 | uv | any | `curl -LsSf https://astral.sh/uv/install.sh \| sh` ([other ways](https://docs.astral.sh/uv/getting-started/installation/)) |
 | Python | 3.12 or later | uv fetches one if you have none |
 | A phone number for the gateway | not the one your Signal app uses | A SIM or a second number that can receive an SMS or a call |

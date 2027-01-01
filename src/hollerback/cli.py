@@ -644,7 +644,7 @@ def _java_hint(need: int = 25) -> str:
     if need > 25:
         return f"Java {need} or later"
     return ("Java 25 or later from your distribution (Fedora: sudo dnf install java-25-openjdk-headless; "
-            "Ubuntu: sudo apt install openjdk-25-jre-headless; Arch: sudo pacman -S jre-openjdk-headless) "
+            "Ubuntu: sudo apt install openjdk-25-jre-headless; Arch: sudo pacman -S jre25-openjdk-headless) "
             "or from https://adoptium.net")
 
 
