@@ -104,15 +104,32 @@ def test_allowed_users_null_is_empty(tmp_path):
 
 @pytest.mark.parametrize("value", ["+15551234567", 15551234567, {"a": 1}])
 def test_allowed_users_must_be_a_list(tmp_path, value):
-    with pytest.raises(ValueError, match="allowed_users"):
+    with pytest.raises(ValueError, match="allowed_users") as e:
         _load_access(tmp_path, {"allowed_users": value})
+    assert "1555" not in str(e.value).replace("+15551234567", "", 1)  # the example, never the value
 
 
 def test_allowed_users_unquoted_number_explained(tmp_path):
     path = tmp_path / "config.yaml"
     path.write_text("access:\n  allowed_users:\n    - +15551234567\n")
-    with pytest.raises(ValueError, match="quote phone numbers"):
+    with pytest.raises(ValueError, match="entry 1 is not a string; quote phone numbers"):
         load_config(path)
+
+
+def test_allowed_users_errors_name_the_place_not_the_number(tmp_path):
+    # the error ends in the journal (review of G10.1)
+    for bad, says in ((12025550123, "is not a string"), ("1-202-555-0123", "is not an E.164 number")):
+        with pytest.raises(ValueError) as e:
+            _load_access(tmp_path, {"allowed_users": ["+12025550100", bad]})
+        assert str(e.value).startswith(f"access.allowed_users entry 2 {says}")
+        assert "+15551234567" in str(e.value)  # how to write it
+        assert "0123" not in str(e.value) and "0100" not in str(e.value)
+
+
+def test_owner_error_does_not_repeat_a_phone_number(tmp_path):
+    with pytest.raises(ValueError, match="access.owner must be a Signal account ID") as e:
+        _load_access(tmp_path, {"owner": "+12025550123"})
+    assert "0123" not in str(e.value) and "pairing list" in str(e.value)
 
 
 def test_allowed_users_entries_stripped(tmp_path):
