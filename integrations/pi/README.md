@@ -22,7 +22,7 @@ Without any configuration the extension stays disarmed and says nothing.
 
 ## Install
 
-You need Linux or another POSIX system, Node 22.18 or later, Pi 1.11.0 with a working model (OpenAI `gpt-6.2-sol` is the first pilot target), and a running Hollerback gateway, 0.6.0 or later, on the same machine, with MCP enabled and `access.owner` set.
+You need Linux or another POSIX system, Node 22.19.0 or later, Pi 1.11.0 with a working model (OpenAI `gpt-6.2-sol` is the first pilot target), and a running Hollerback gateway, 0.6.0 or later, on the same machine, with MCP enabled and `access.owner` set.
 
 **1. Get the extension** at the version of your gateway, and register it with Pi:
 
