@@ -86,6 +86,18 @@ id = "M10"
 title = "Release baseline 0.6.0, for people other than the owner"
 status = "done"
 
+[[milestone]]
+id = "M11"
+title = "0.6.1: the small leftovers"
+# The owner's exception to the code freeze of 2027-01-01, for these goals only:
+# the 17 small backlog entries and official releases of the CI tools. He chose:
+# a key written in two entries is warned about, not refused; reassigning a
+# conversation stops the running turn; setup without Java warns. No new
+# features: whatever else turns up goes to the backlog. One review per goal, a
+# second round only for what would harm a user. He is asked again before 0.6.1
+# is published.
+status = "active"
+
 # ============================================================== M0
 
 [[goal]]
@@ -2993,6 +3005,151 @@ paths = ["src/hollerback", "pyproject.toml"]
   id = "published"
   kind = "manual"
   desc = "PyPI and the GitHub release have 0.6.0 from the release workflow, and a clean uv tool install of it runs"
+
+# ============================================================== M11
+
+[[goal]]
+id = "G11.1"
+milestone = "M11"
+title = "Keys and config"
+outcome = "`hollerback enable` killed at any point leaves no file holding the key except the key file itself, or a later enable or start removes it. `disable` says Nothing was changed only where that is true, says where the disabled key's file is, and warns when no enabled key is left. config.yaml is read and written as UTF-8 and keeps its owner. An IPv6 mcp.host is printed in brackets. A key written in two mcp.agents entries is still refused for both at run time and loads, with a warning at start and a failing row in doctor that name the entries. Load errors for mcp.agents say what is wrong (not a list, no name, no key) and never show a value found there. An open GET /mcp stream ends within about 15 s of its key being disabled. `hollerback channel` without --agent uses the first enabled entry, and says so when there is none. Refused sends carry a fixed `code` beside the unchanged `error` text: on /send, in the send tools' results and on /typing. A test holds that AgentRegistry.caller's key and answering come from one reading. Not done: keeping comments in config.yaml, deleting key files, restricting agent names."
+depends = ["G10.GATE"]
+paths = ["src/hollerback", "tests", "CHANGELOG.md", "CLAUDE.md", "docs/mcp-clients.md", "docs/security.md"]
+
+  [[goal.check]]
+  id = "keys"
+  desc = "test *keys_and_config*: each point of the outcome"
+  run = 'uv run pytest -q -k keys_and_config'
+
+  [[goal.check]]
+  id = "docs"
+  desc = "the guide documents the refusal codes"
+  run = 'grep -q not_the_answerer docs/mcp-clients.md'
+
+  [[goal.check]]
+  id = "tests"
+  desc = "the suite passes as ci.yml runs it"
+  run = 'uv run pytest -q -k "not (test_sandbox_real or real_bwrap or sandbox_net_real or test_sandbox_filter_proof or test_sandbox_net_tamper or test_sandbox_vsock or userns)"'
+
+[[goal]]
+id = "G11.2"
+milestone = "M11"
+title = "Starting and setup"
+outcome = "An agent that exits at once when it is started (node missing from the service's PATH) ends `hollerback start` with one clear line that says so, without a traceback; doctor tries the agent's interpreter on the PATH the service gets, as far as it can tell, and says so; the guide names both errors seen. The one-line start errors cover an unreachable goose serve, and a sandboxed agent that can't start is one clear log line. Doctor's agent.cwd row fails only where the gateway would use the directory. `./agent` keeps its `./`. Setup and doctor warn instead of stopping when java is missing, because signal-cli also ships a native build; the Java hint is not for dnf only. Setup makes agent-keys 0700. `pairing list` shows the code at narrow widths. mcp.host on an address that isn't loopback is warned about at start. Log lines for file and settings errors follow CLAUDE.md's Logs section. claude-agent-acp's auth/status_update and quota/status_update notifications don't log a traceback."
+depends = ["G10.GATE"]
+paths = ["src/hollerback", "tests", "CHANGELOG.md", "CLAUDE.md", "README.md", "docs/agent-backends.md", "docs/mcp-clients.md", "docs/security.md"]
+
+  [[goal.check]]
+  id = "start"
+  desc = "test *start_and_setup*: each point of the outcome"
+  run = 'uv run pytest -q -k start_and_setup'
+
+  [[goal.check]]
+  id = "docs"
+  desc = "the guide names both errors"
+  run = 'grep -q ConnectionResetError docs/agent-backends.md'
+
+  [[goal.check]]
+  id = "tests"
+  desc = "the suite passes as ci.yml runs it"
+  run = 'uv run pytest -q -k "not (test_sandbox_real or real_bwrap or sandbox_net_real or test_sandbox_filter_proof or test_sandbox_net_tamper or test_sandbox_vsock or userns)"'
+
+[[goal]]
+id = "G11.3"
+milestone = "M11"
+title = "Agent turns"
+outcome = "Once a group turn is marked private, no progress or waiting note goes to the group for the rest of that turn. When config.yaml hands a conversation to another answerer while the agent backend's turn runs there, the turn is cancelled at the next re-check at the latest, its open permission requests are withdrawn, and nothing is sent. With `busy: cancel` a newer message that arrives while the owner's turn in a group is being looked up replaces the older one. A key that answers beside an agent backend shows the typing indicator in the conversations it answers. `status` is right after a live access.owner change and tells same-named groups apart. A failing own-ACI lookup is logged once until it changes and backs off, without delaying the event stream. Dropping the gateway's @mention leaves no double space. Tests hold that a dropped turn that ended with text keeps its reply, and the turn token on the path where the sender is no longer heard in the group. Not done, judged acceptable in the G10.2 reviews: the limits of the insisting-agent rule, and a hand-edited sender record."
+depends = ["G10.GATE"]
+paths = ["src/hollerback", "tests", "CHANGELOG.md", "CLAUDE.md", "docs/agent-backends.md", "docs/mcp-clients.md"]
+
+  [[goal.check]]
+  id = "turns"
+  desc = "test *turns_061*: each point of the outcome"
+  run = 'uv run pytest -q -k turns_061'
+
+  [[goal.check]]
+  id = "tests"
+  desc = "the suite passes as ci.yml runs it"
+  run = 'uv run pytest -q -k "not (test_sandbox_real or real_bwrap or sandbox_net_real or test_sandbox_filter_proof or test_sandbox_net_tamper or test_sandbox_vsock or userns)"'
+
+[[goal]]
+id = "G11.4"
+milestone = "M11"
+title = "Pi extension"
+outcome = "In a pull request of its own (scripts/pr_scope.py). The extension tells a refused send from other errors by G11.1's `code`, and by the old wording only when a gateway sends no code. Before it arms and before it answers it asks /whoami about its own HOLLERBACK_PI_OWNER_ACI as the conversation, so a setting that differs from access.owner never lets it answer another contact. One failed /whoami (timeout, 5xx, gateway down) is retried with a growing pause and ends in arming only on a positive answer; off and disarm stop the retries. The hands-free prompt mentions a cancelled turn. `activity` does what its comment says or is gone. The transport accepts the hosts the extension accepts. A lock left by a crash is recognised as stale safely, or the notice says how to remove it. package.json says node 22.19. tsconfig.json has no path of one machine. The unused runtime-worker.mjs beside fixtures/ is gone, and RELEASE_PLAN.md is gone or says what it is. Not done: an automated run of the whole extension against the real gateway."
+depends = ["G11.1"]
+paths = ["integrations/pi"]
+
+  [[goal.check]]
+  id = "node"
+  desc = "package.json and the README agree on node"
+  run = 'grep -q 22.19 integrations/pi/package.json'
+
+  [[goal.check]]
+  id = "paths"
+  desc = "no path of one machine"
+  run = '! grep -rn --include=*.json --include=*.ts --include=*.mjs --include=*.sh /home/theron integrations/pi --exclude-dir=node_modules'
+
+  [[goal.check]]
+  id = "pi"
+  desc = "the extension check and tests pass"
+  run = 'npm run --prefix integrations/pi check && npm test --prefix integrations/pi'
+
+[[goal]]
+id = "G11.5"
+milestone = "M11"
+title = "Tests, documents and CI tools"
+outcome = "The SIGINT test passes when pytest itself runs as a background job. The sandbox launch tests don't depend on where the host's node is. gate-check.yml also prints the run's receipt in base64, because GitHub masks text in logs. Every action in .github/workflows is pinned to the commit of an official release tag of the action, with that version in the comment; softprops/action-gh-release goes to 3.1.1, and 3.2.0 waits for its release (PR 41). release.yml's behaviour is otherwise unchanged. pr_scope.py takes a path spelled -h as a path. docs/security.md says that /whoami lets a key confirm whether an account id it holds is access.owner; docs/mcp-clients.md says that may_answer is per account so a send by number can still be refused, that an owner-only key can't reach an owner listed by number until the owner has written since the start, and that list_signal_contacts shows a key only whom it may send to."
+depends = ["G10.GATE"]
+paths = ["tests", "scripts", ".github/workflows", "docs/mcp-clients.md", "docs/security.md"]
+
+  [[goal.check]]
+  id = "background"
+  desc = "the SIGINT test passes with SIGINT ignored by the parent"
+  run = '''uv run python -c "import os, signal; signal.signal(signal.SIGINT, signal.SIG_IGN); os.execvp('pytest', ['pytest', '-q', 'tests/test_channel.py', '-k', 'exits_on_sigint'])"'''
+
+  [[goal.check]]
+  id = "pins"
+  desc = "every pinned action names a full version in its comment"
+  run = '! grep -hE "uses: .*@[0-9a-f]{40}" .github/workflows/*.yml | grep -vE "# v[0-9]+[.][0-9]+[.][0-9]+$"'
+
+  [[goal.check]]
+  id = "tests"
+  desc = "the suite passes as ci.yml runs it"
+  run = 'uv run pytest -q -k "not (test_sandbox_real or real_bwrap or sandbox_net_real or test_sandbox_filter_proof or test_sandbox_net_tamper or test_sandbox_vsock or userns)"'
+
+[[goal]]
+id = "G11.GATE"
+milestone = "M11"
+title = "0.6.1 is out"
+outcome = "M11's goals are closed, the changelog, README and guides name 0.6.1, the owner tried it live and said go, and 0.6.1 is on PyPI and GitHub, built by the release workflow, and installs."
+depends = ["G11.1", "G11.2", "G11.3", "G11.4", "G11.5"]
+paths = ["src/hollerback", "pyproject.toml", "CHANGELOG.md"]
+
+  [[goal.check]]
+  id = "closed"
+  desc = "M11’s goals are closed and verify"
+  run = 'python3 scripts/gate.py verify --milestone M11 --exclude G11.GATE'
+
+  [[goal.check]]
+  id = "version"
+  desc = "0.6.1 in pyproject.toml, with its changelog section"
+  run = 'grep -q "^version = .0.6.1" pyproject.toml && grep -q "^## 0.6.1" CHANGELOG.md'
+
+  [[goal.check]]
+  id = "live"
+  kind = "manual"
+  desc = "the owner's short live test on his gateway: a DM answered, a reassignment while a turn runs, the Pi extension"
+
+  [[goal.check]]
+  id = "go"
+  kind = "manual"
+  desc = "the owner said to publish 0.6.1"
+
+  [[goal.check]]
+  id = "published"
+  kind = "manual"
+  desc = "PyPI and the GitHub release have 0.6.1 from the release workflow, and a clean uv tool install of it runs"
 
 # ============================================================== backlog
 # Not scheduled. Promote into a milestone when rolling the plan.
