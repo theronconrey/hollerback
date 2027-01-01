@@ -81,15 +81,19 @@ def read_stdin() -> list[str]:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Fail when changed paths mix the Pi extension with hollerback's core."
+        description="Fail when changed paths mix the Pi extension with hollerback's core.",
+        add_help=False,  # no -h: that is a path (below)
     )
+    parser.add_argument("--help", action="help", help="show this help and exit")
     parser.add_argument(
         "paths",
         nargs="*",
         metavar="PATH",
         help="a changed path; without any, NUL-terminated paths are read from stdin",
     )
-    args = parser.parse_args(argv)
+    argv = sys.argv[1:] if argv is None else argv
+    # argparse takes "-h" for an option; written as "./-h" it is the same path
+    args = parser.parse_args(["./-h" if arg == "-h" else arg for arg in argv])
     groups: dict[str, set[str]] = {"extension": set(), "neutral": set(), "core": set()}
     try:
         for raw in args.paths or read_stdin():
