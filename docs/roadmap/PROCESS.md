@@ -264,7 +264,7 @@ trunk named `main`, short-lived branches and release tags on the trunk.
   (`.github/workflows/ci.yml`) runs the test suite on every push to `main`
   and every PR; it does not run `python3 scripts/gate.py verify` yet.
 
-Releases so far: 0.2.0 shipped M1; 0.3.0 shipped M2 and M3 together. 0.3.1 shipped M4, 0.4.0 M5, 0.5.6 M6 with M8's G8.1 (0.5.0 to 0.5.5 were never published), and 0.5.8 M8's G8.2 to G8.4 (0.5.7 was never published). 0.5.9 (tag `v0.5.9` at 3291dfe, 2026-12-24, on PyPI) shipped the sandbox (G8.7, G8.13, G8.14, G8.16). It went out before those goals closed: `gate.py status` still shows them, and G8.6, with stale receipts and their live checks unattested. G8.5, G8.8 and G8.17 landed on `main` after the tag with check receipts only (no review, not closed) and are in no release.
+Releases so far: 0.2.0 shipped M1; 0.3.0 shipped M2 and M3 together. 0.3.1 shipped M4, 0.4.0 M5, 0.5.6 M6 with M8's G8.1 (0.5.0 to 0.5.5 were never published), and 0.5.8 M8's G8.2 to G8.4 (0.5.7 was never published). 0.5.9 (tag `v0.5.9` at 3291dfe, 2026-12-24, on PyPI) shipped the sandbox (G8.7, G8.13, G8.14, G8.16). It went out before those goals closed: `gate.py status` still shows them, and G8.6, with stale receipts and their live checks unattested. G8.5, G8.8 and G8.17 landed on `main` after the tag with check receipts only (no review, not closed). 0.6.0 (tag `v0.6.0` at c32056a, 2027-01-01, on PyPI) shipped M9 and M10, and with them G8.5, G8.8 and G8.17: their code was reviewed and reworked in G10.2, but the goals themselves are still not closed (M8 is parked).
 
 ## Commands
 
