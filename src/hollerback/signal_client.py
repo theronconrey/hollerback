@@ -285,22 +285,27 @@ class SignalClient:
     async def list_groups(self, timeout: float | None = None) -> list[dict]:
         """Groups this account is in: [{"id", "name", "is_member", "members"}].
         members are the current members' [{"aci" (lower case), "number" (None
-        if hidden)}]; pending and requesting members are not included."""
+        if hidden)}]; pending and requesting members are not included. A member
+        without a usable account id is left out of members, and the group then
+        also has "unidentified", their number (G10.2)."""
         result = await self._rpc("listGroups", {"account": self._account}, timeout=timeout)
         if "error" in result:
             raise RuntimeError(f"signal-cli listGroups error: {result['error']}")
         groups = []
         for g in result.get("result") or []:
             if isinstance(g, dict) and isinstance(g.get("id"), str) and g["id"]:
-                members = []
+                members, unidentified = [], 0
                 for m in g.get("members") or ():
                     uuid = m.get("uuid") if isinstance(m, dict) else None
                     if isinstance(uuid, str) and _ACI_SHAPE.fullmatch(uuid):
                         num = m.get("number")
                         members.append({"aci": uuid.lower(),
                                         "number": num if isinstance(num, str) and num else None})
+                    else:
+                        unidentified += 1
                 groups.append({"id": g["id"], "name": g.get("name") or None,
-                               "is_member": bool(g.get("isMember", True)), "members": members})
+                               "is_member": bool(g.get("isMember", True)), "members": members,
+                               **({"unidentified": unidentified} if unidentified else {})})
         return groups
 
     async def resolve_number(self, number: str) -> str | None:

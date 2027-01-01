@@ -101,6 +101,7 @@ def _build_gateway(cfg: Config, acct: str, config_path: Path | None = None):
         progress_max=cfg.agent.progress_max,
         owner=cfg.access.owner,
         permission_timeout=cfg.agent.permission_timeout,
+        owner_mode_in_groups=cfg.agent.owner_mode_in_groups,
         trusted_groups=TrustedGroups(config_path, cfg.access.trusted_groups),
         group_prefix=cfg.access.group_prefix,
         guests=GuestStore(cfg.guests.storage),

@@ -15,6 +15,12 @@ The prompt text picks the behaviour:
   "write-hang" ask permission and wait for the answer however long it takes
   "mode"       reply with the session's current mode
   "switch"     switch its own mode to auto (current_mode_update), wait, reply the mode
+  "switch-hang" switch its own mode to auto and then never answer or end the
+               turn, session/cancel or not
+  "switch-fast" switch its own mode to auto and end the turn at once
+  "go a,b,..." switch its own mode to a, b and so on, 0.1 s apart, then reply the mode
+  "quiet"      wait half a second and end the turn without a word
+  "switch-wait" wait a second, reply "done"
   "long"       ask permission for a Bash command padded past what a prompt shows
   "ask-twice"  ask permission twice for the same tool call, reply with both answers
   "ask-late"   reply, then ask permission after the turn has ended
@@ -44,6 +50,12 @@ The prompt text picks the behaviour:
   "compact"        text, context compaction, more text (a new message)
 Sessions start in mode "auto", or FAKE_ACP_START_MODE (FAKE_ACP_MODES=none: no
 modes reported). FAKE_ACP_SETMODE_FAIL=<mode>: setting that mode fails.
+FAKE_ACP_SETMODE_HANG=<mode>: setting that mode is never answered.
+FAKE_ACP_OPEN_SWITCH=<mode>: a session goes to that mode while it is opened
+(new, resume), with a current_mode_update, but the response says the start mode.
+FAKE_ACP_INSIST=<mode>:<other>: setting <mode> succeeds, but the session goes to
+<other> and says so, as claude-agent-acp does when the model has no auto mode
+(after FAKE_ACP_INSIST_SLOW seconds if set; before the answer, or just after it with FAKE_ACP_INSIST_LATE=1).
   anything     reply "echo: <text>" in two chunks
   "blurt <text>"  write the prompt to stderr and into a notice's title, then
                fail the turn with an error that quotes it
@@ -111,7 +123,7 @@ def _mode_names():
     # FAKE_ACP_MODESET=goose: goose serve 1.62's modes
     if os.environ.get("FAKE_ACP_MODESET") == "goose":
         return ("auto", "approve", "smart_approve")
-    return ("default", "acceptEdits", "auto")
+    return ("default", "acceptEdits", "auto", "plan")
 
 
 def _state_path():
@@ -139,6 +151,12 @@ def _save_state(state):
 
 
 class FakeAgent:
+    async def _switch(self, sid, mode):
+        from acp.schema import CurrentModeUpdate
+        self.modes[sid] = mode
+        await self.conn.session_update(session_id=sid, update=CurrentModeUpdate(
+            session_update="current_mode_update", current_mode_id=mode))
+
     def __init__(self):
         self.cancelled: dict[str, asyncio.Event] = {}
         self.modes: dict[str, str] = {}
@@ -173,6 +191,8 @@ class FakeAgent:
         if os.environ.get("FAKE_ACP_MODES") == "none":
             return NewSessionResponse(session_id=sid)
         self.modes[sid] = _start_mode()
+        if os.environ.get("FAKE_ACP_OPEN_SWITCH"):
+            await self._switch(sid, os.environ["FAKE_ACP_OPEN_SWITCH"])
         return NewSessionResponse(session_id=sid, modes=SessionModeState(
             current_mode_id=_start_mode(),
             available_modes=[SessionMode(id=m, name=m) for m in _mode_names()]))
@@ -202,7 +222,10 @@ class FakeAgent:
             raise RequestError.resource_not_found(session_id)
         if os.environ.get("FAKE_ACP_RESUME") == "nomodes":
             return ResumeSessionResponse()
-        return ResumeSessionResponse(modes=self._modes(session_id))
+        modes = self._modes(session_id)
+        if os.environ.get("FAKE_ACP_OPEN_SWITCH"):
+            await self._switch(session_id, os.environ["FAKE_ACP_OPEN_SWITCH"])
+        return ResumeSessionResponse(modes=modes)
 
     async def list_sessions(self, cwd=None, cursor=None, **kw):
         from acp.schema import ListSessionsResponse, SessionInfo
@@ -215,6 +238,23 @@ class FakeAgent:
         if os.environ.get("FAKE_ACP_SETMODE_FAIL") == mode_id:
             from acp import RequestError
             raise RequestError.internal_error({"detail": "can't set that mode right now"})
+        if os.environ.get("FAKE_ACP_SETMODE_HANG") == mode_id:
+            await asyncio.Event().wait()
+        insist, _, other = os.environ.get("FAKE_ACP_INSIST", "").partition(":")
+        if insist == mode_id:
+            await asyncio.sleep(float(os.environ.get("FAKE_ACP_INSIST_SLOW") or 0))
+            if os.environ.get("FAKE_ACP_INSIST_LATE"):
+                self.modes[session_id] = other  # only the news of it is late
+
+                async def late():
+                    await asyncio.sleep(0.02)
+                    now = self.modes[session_id]
+                    await self._switch(session_id, other)
+                    self.modes[session_id] = now
+                self.late = asyncio.get_running_loop().create_task(late())
+            else:
+                await self._switch(session_id, other)
+            return None
         self.modes[session_id] = mode_id
         return None
 
@@ -422,6 +462,28 @@ class FakeAgent:
                 session_update="current_mode_update", current_mode_id="auto"))
             await asyncio.sleep(0.5)
             await self._say(session_id, self.modes[session_id])
+            return PromptResponse(stop_reason="end_turn")
+        if text.startswith("go "):
+            for mode in text[3:].split(","):
+                await self._switch(session_id, mode)
+                await asyncio.sleep(0.1)
+            await self._say(session_id, self.modes[session_id])
+            return PromptResponse(stop_reason="end_turn")
+        if text == "quiet":
+            await asyncio.sleep(0.5)
+            return PromptResponse(stop_reason="end_turn")
+        if text == "switch-wait":
+            await asyncio.sleep(1)
+            await self._say(session_id, "done")
+            return PromptResponse(stop_reason="end_turn")
+        if text in ("switch-hang", "switch-fast"):
+            from acp.schema import CurrentModeUpdate
+            self.modes[session_id] = "auto"
+            await self.conn.session_update(session_id=session_id, update=CurrentModeUpdate(
+                session_update="current_mode_update", current_mode_id="auto"))
+            if text == "switch-hang":
+                await asyncio.Event().wait()
+            await self._say(session_id, "done")
             return PromptResponse(stop_reason="end_turn")
         if text == "long":
             resp = await self.conn.request_permission(

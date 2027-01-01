@@ -117,6 +117,7 @@ class Gateway:
         mcp_status_path: Path | None = None,  # where the MCP server's state is written for doctor
         profiles=None,  # profiles.TrustProfiles; None: no trust profiles (G8.8)
         agent_registry=None,  # agents.AgentRegistry (keys re-read live); None: mcp_agents as given
+        owner_mode_in_groups: bool = False,  # agent.owner_mode_in_groups (_owner_group_turn_ok)
     ):
         if mcp_enabled and not mcp_agents:
             raise ValueError(
@@ -129,6 +130,7 @@ class Gateway:
         self._group_prefix = group_prefix
         self._guests = guests
         self._owner = owner.lower() if owner else None
+        self._owner_mode_in_groups = owner_mode_in_groups
         self._guest_access_obj = None  # built on first use, once the Signal client exists
         self._guest_dm_replied: dict[str, float] = {}  # guest aci -> monotonic time of last reply
         self._clock = time.monotonic
@@ -203,6 +205,8 @@ class Gateway:
                 agent_backend.set_permission_callback(self._ask_permission)
         if agent_backend is not None and hasattr(agent_backend, "set_profile_resolver"):
             agent_backend.set_profile_resolver(self._profile_for)
+        if agent_backend is not None and hasattr(agent_backend, "set_sender_check"):
+            agent_backend.set_sender_check(self._all_standing)
 
         self._tasks: set[asyncio.Task] = set()
         self._accepting = True
@@ -785,15 +789,20 @@ class Gateway:
         return self._requests.describe(r, ans.tools)
 
     async def _profile_surface(self, conversation: str, sender: str | None) -> str | None:
-        """The surface the sender is on, for a profile's `surfaces`: "dm" in a
-        contact's DM; in a group, "group" for the owner or a contact and
-        "guest" for a guest. None when the sender isn't heard there now."""
+        """The surface the sender is on, for a profile's `surfaces`: "dm" in the
+        DM of a contact in their own right; in a group, "group" for the owner or a contact in their
+        own right (TrustPolicy.is_contact) and "guest" for a guest. None when
+        the sender isn't heard there now, or is only let in by dm_policy open."""
         if not conversation.startswith(GROUP_PREFIX):
-            return "dm"
+            return "dm" if await asyncio.to_thread(self._trust.is_contact, conversation) else None
         if not sender:
             return None
-        role = await self._group_role(conversation[len(GROUP_PREFIX):], sender,
-                                      self._agent_numbers.get(sender))
+        group_id = conversation[len(GROUP_PREFIX):]
+        role = await self._group_role(group_id, sender, self._agent_numbers.get(sender))
+        if role == "contact" and not await asyncio.to_thread(self._trust.is_contact, sender):
+            # heard as everyone is under dm_policy open; they may still be a guest
+            access = self._guest_access()
+            role = "guest" if access is not None and await access.check(group_id, sender) else None
         return {"owner": "group", "contact": "group", "guest": "guest"}.get(role or "")
 
     async def _profile_for(self, conversation: str, sender: str | None = None):
@@ -822,15 +831,18 @@ class Gateway:
         return self._owner is not None and conversation.strip().lower() == self._owner
 
     async def _owner_group_turn_ok(self, conversation: str, sender: str) -> bool:
-        """G8.5: True when this is the owner's turn in a group where everyone
-        else is a contact in their own right, so the turn may run in
-        owner_permission_mode. Every other current member (but the gateway)
-        must be a standing contact by Signal account: a pairing approval, or
-        the account holding an access.allowed_users number
-        (TrustPolicy.is_contact). dm_policy open makes nobody one, and a guest
-        or a stranger never is. Fails closed: not a group, not the owner,
-        membership unknown or empty, the gateway's own account unknown, or a
-        failed lookup all mean False."""
+        """G8.5: True when agent.owner_mode_in_groups is on and this is the
+        owner's turn in a group where everyone else is a contact in their own
+        right, so the turn may run in owner_permission_mode. Every current
+        member must pass _all_standing. They are looked up now, not from the
+        cache, so someone who just joined counts. Fails closed: not a group,
+        not the owner, membership unknown (a member without an account id
+        included) or empty, the gateway's own account unknown, or a failed
+        lookup all mean False. The backend asks two things more: that the turn
+        has no trust profile, and that everyone whose turns its session has
+        taken passes _all_standing too (G10.2)."""
+        if not self._owner_mode_in_groups:
+            return False
         if not conversation.startswith(GROUP_PREFIX) or not self._owner:
             return False
         if sender.strip().lower() != self._owner:
@@ -846,7 +858,18 @@ class Gateway:
             return False
         if not members or self._owner not in members:
             return False
-        for aci in members:
+        return await self._all_standing(members)
+
+    async def _all_standing(self, acis) -> bool:
+        """Each account is the owner, the gateway itself or, now, a standing
+        contact: a pairing approval, or the account holding an
+        access.allowed_users number (TrustPolicy.is_contact). dm_policy open
+        makes nobody one, and a guest or a stranger never is. A failed lookup
+        means False."""
+        own = (self._signal.own_aci or "").lower() if self._signal is not None else ""
+        for aci in acis:
+            if not aci:  # a turn whose sender wasn't known
+                return False
             if aci in (self._owner, own):
                 continue
             try:
