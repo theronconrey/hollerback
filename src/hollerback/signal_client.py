@@ -31,7 +31,10 @@ log = logging.getLogger(__name__)
 _ACI_SHAPE = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
 
 RPC_TIMEOUT = httpx.Timeout(25.0)  # below the channel's 30s reply timeout
-OWN_ACI_TIMEOUT = 5.0  # seconds for the own-ACI lookup; retried on each stream (re)connect
+OWN_ACI_TIMEOUT = 5.0  # seconds for the own-ACI lookup
+# seconds until a failed own-ACI lookup is tried again: doubled each time up to
+# the limit, and never given up, since mentions and replies depend on it (G11.3)
+OWN_ACI_RETRY, OWN_ACI_RETRY_MAX = 5.0, 60.0
 TYPING_RPC_TIMEOUT = 5.0  # seconds for a sendTyping; it is refreshed every 10 s anyway
 
 
@@ -180,6 +183,13 @@ class SignalClient:
         self._rpc_id = 0
         self.status = StreamStatus()
         self.own_aci: str | None = None  # set by fetch_own_aci()
+        self._aci_error: str | None = None  # the last lookup's failure, already logged
+        self._aci_lookup: asyncio.Task | None = None  # in the background, once the stream is open
+        self._aci_timer: asyncio.TimerHandle | None = None  # the next one
+        self._aci_delay = OWN_ACI_RETRY
+        # look it up as soon as the stream opens, whatever the delay: at the
+        # first connection, and when signal-cli was away in between
+        self._aci_at_connect = True
         # called with (recipient, timestamp) after every successful DM send
         self.on_send: "Callable[[str, int], None] | None" = None
 
@@ -208,8 +218,8 @@ class SignalClient:
     async def fetch_own_aci(self) -> str | None:
         """Ask signal-cli for this account's own ACI, so its own messages are
         recognised even without a number and @mentions of the gateway in a
-        group can be told apart. On failure, logs a warning and returns None;
-        the number check remains.
+        group can be told apart. On failure, logs a warning (once, until the
+        failure is another one) and returns None; the number check remains.
 
         Uses listIdentities on the account's own number: its entry carries the
         account's ACI. Not getUserStatus: for the account's own number that
@@ -228,13 +238,54 @@ class SignalClient:
                                  else f"{len(uuids)} matching identities in the reply")
             uuid = uuids.pop()
         except Exception as e:
-            log.warning("Could not look up the gateway's own Signal ACI (%s); "
-                        "its own messages are recognised by number only, and group "
-                        "@mentions and replies of it are not recognised (only "
-                        "access.group_prefix works)", error_text(e))
+            error = error_text(e)
+            log.log(logging.DEBUG if error == self._aci_error else logging.WARNING,
+                    "Could not look up the gateway's own Signal ACI (%s); "
+                    "its own messages are recognised by number only, and group "
+                    "@mentions and replies of it are not recognised (only "
+                    "access.group_prefix works)", error)
+            self._aci_error = error
             return None
+        if self._aci_error is not None:
+            log.info("The gateway's own Signal ACI is known now: group @mentions and replies are recognised")
+            self._aci_error = None
         self.own_aci = uuid
         return uuid
+
+    def _stream_open(self) -> None:
+        """Look up an own ACI still unknown beside the event stream, never
+        before it (G11.3). From the first connection on there is always a
+        lookup running or due, until one succeeds."""
+        if self.own_aci is not None or not self._aci_at_connect:
+            return
+        self._aci_at_connect = False
+        self._stop_aci_lookup()
+        self._aci_delay = OWN_ACI_RETRY
+        self._look_up_own_aci()
+
+    def _look_up_own_aci(self) -> None:
+        self._aci_lookup = asyncio.create_task(self.fetch_own_aci(), name="own-aci-lookup")
+        self._aci_lookup.add_done_callback(self._own_aci_looked_up)
+
+    def _own_aci_looked_up(self, lookup: asyncio.Task) -> None:
+        if lookup is not self._aci_lookup or lookup.cancelled() or self.own_aci is not None:
+            return
+        self._aci_timer = asyncio.get_running_loop().call_later(self._aci_delay, self._look_up_own_aci)
+        self._aci_delay = min(2 * self._aci_delay, OWN_ACI_RETRY_MAX)
+
+    def _stop_aci_lookup(self) -> None:
+        if self._aci_timer is not None:
+            self._aci_timer.cancel()
+        if self._aci_lookup is not None:
+            self._aci_lookup.cancel()
+            self._aci_lookup = None  # so that it starts no timer if it had just ended
+
+    async def own_aci_settled(self) -> None:
+        """Wait for a lookup that is running now (at most OWN_ACI_TIMEOUT), so
+        a message that came in right after the stream opened is judged with
+        its result. Returns at once if none is, known or not."""
+        if self.own_aci is None and self._aci_lookup is not None and not self._aci_lookup.done():
+            await asyncio.wait({self._aci_lookup})
 
     async def send(self, recipient: str, message: str) -> int:
         """Send a text message. Returns the sent timestamp."""
@@ -358,15 +409,15 @@ class SignalClient:
         except BaseException as e:
             log.debug("signal-cli event stream failed: %s", error_text(e))  # caller logs at WARNING
             self.status.mark_disconnected(_error_category(e))
+            if isinstance(e, httpx.ConnectError):  # signal-cli isn't there: ask it anew once it is
+                self._aci_at_connect = True
             raise
 
     async def _subscribe(self) -> AsyncIterator[IncomingMessage]:
-        if self.own_aci is None:
-            # signal-cli may not have been up when the gateway started
-            await self.fetch_own_aci()
         async with self._client.stream("GET", self._events_url) as resp:
             resp.raise_for_status()
             self.status.mark_connected()
+            self._stream_open()
             event_type = None
             lines = resp.aiter_lines().__aiter__()
             while True:
@@ -398,6 +449,7 @@ class SignalClient:
                     event_type = None
 
     async def close(self):
+        self._stop_aci_lookup()
         await self._client.aclose()
 
     async def __aenter__(self):

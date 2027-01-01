@@ -439,32 +439,17 @@ async def test_answering_midturn_says_nothing_more(world, caplog, conv, who, gro
     await until(lambda: w.typing(conv).count("start") >= 3 and len(w.notes(conv)) >= 2)
     assert w.replies(conv) == [] and "stop" not in w.typing(conv)
     w.set(**change)  # config.yaml, while the turn runs
-    def refused():  # notes the router was about to send and didn't, one log line each
-        return sum(1 for r in caplog.records if r.name == "hollerback.agent_router"
-                   and r.getMessage().startswith(f"Progress note for {conv} not sent"))
-
-    # typing is stopped, once, at the next refresh, and its refresh task ends:
-    # no refresh can follow, however long the turn runs
-    await until(lambda: "stop" in w.typing(conv) and w.typing_over(conv))
-    # the notes come one after another from one task: once one was refused,
-    # any that had passed its check before the change has been sent
-    await until(lambda: refused() >= 1)
-    typing, notes, n = w.typing(conv), w.notes(conv), refused()
-    assert typing.count("stop") == 1 and typing[-1] == "stop"
-    # five more times a note was due, and each time none was sent (awaited, not
-    # slept for: on a slow machine this waits longer, it never passes early)
-    await until(lambda: refused() >= n + 5)
-    assert w.notes(conv) == notes and w.typing(conv) == typing
-    assert w.turns(conv) and not w.fake.finished  # the turn itself is still running
-    # it ends: its reply is not sent, and typing is not touched again
-    w.fake.release(conv, w.turns(conv)[0])  # (a group's turn has group_prompt's line first)
-    await until(lambda: w.fake.finished and w.idle(conv))  # the worker ends after the turn's wrap-up
-    assert w.replies(conv) == [] and w.notes(conv) == notes and w.typing(conv) == typing
-    assert not any("echo" in t for _, t in w.sent())
-    assert any("stays out" in x for x in lines(caplog))
+    # the turn is cancelled (G11.3) and its wrap-up is done: no task of it is
+    # left that could refresh typing or send a note
+    await until(lambda: w.fake.cancels and w.idle(conv) and w.typing_over(conv))
+    assert w.fake.cancels == [conv] and not w.fake.finished
+    assert w.typing(conv).count("stop") == 1 and w.typing(conv)[-1] == "stop"
+    assert w.replies(conv) == [] and not any("echo" in t for _, t in w.sent())
+    assert not any(t.get_name() in (f"agent-progress-{conv}", f"agent-watch-{conv}") for t in asyncio.all_tasks())
     # and the next message there gets no turn
     w.submitted.clear()
     assert not await w.answered(who, "anyone", group) and w.submitted == []
+    assert any("stays out" in x for x in lines(caplog))
 
 
 async def test_answering_midturn_waiting_note_is_not_sent(world):
@@ -481,6 +466,7 @@ async def test_answering_midturn_waiting_note_is_not_sent(world):
     fake = Asking()
     fake.gate = asyncio.Event()
     w = world(backend=fake)
+    w.gw._router._taken = None  # the turn goes on: this is about the note's own check
     w.gw._router._progress_after = 1000  # waiting notes on, no timed note in this test
     await w.hear(OTHER, "ask for me")
     await until(lambda: w.turns(OTHER))
@@ -516,17 +502,17 @@ async def test_answering_midturn_given_to_the_backend_or_an_invalid_file_changes
         await w.close()
 
 
-async def test_answering_midturn_given_back_before_the_reply_is_answered(world):
-    # the re-check is asked at each point: what counts is who answers then
+async def test_answering_midturn_given_back_before_a_check_is_answered(world):
+    # what counts is who answers when it is asked
     w = world(backend=FakeBackend(hold=True))
+    w.gw._router._typing = None
     await w.hear(OWNER, "a long job")
-    await until(lambda: w.typing(OWNER).count("start") >= 2)
+    await until(lambda: w.turns(OWNER))
     w.set({"owner": "pi"})
-    await until(lambda: "stop" in w.typing(OWNER))
     w.set({"owner": "backend"})
     w.fake.release(OWNER, "a long job")
-    await until(lambda: w.replies(OWNER) and w.idle(OWNER))  # idle: the turn's wrap-up is done too
-    assert w.replies(OWNER) == ["echo: a long job"] and w.typing(OWNER).count("stop") == 1
+    await until(lambda: w.replies(OWNER) and w.idle(OWNER))
+    assert w.replies(OWNER) == ["echo: a long job"] and w.fake.cancels == []
 
 
 # ── the channel's indicator (the real ChannelTyping behind /typing) ──────────

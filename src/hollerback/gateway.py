@@ -182,14 +182,14 @@ class Gateway:
         self._router = AgentRouter(agent_backend, self._send_agent_reply, agent_busy,
                                    is_allowed=self._agent_sender_trusted,
                                    owner_turn_ok=self._owner_group_turn_ok,
-                                   turn_done=self._turn_done,
+                                   turn_done=self._turn_done, taken=self._given_away,
                                    typing=self._send_typing if agent_typing else None,
                                    progress_after=progress_after, progress_every=progress_every,
                                    progress_max=progress_max, send_note=self._send_progress_note) \
             if agent_backend is not None else None
-        # the Claude Code channel's indicator; a backend shows its own
-        self._channel_typing = ChannelTyping(self._send_typing) \
-            if agent_typing and agent_backend is None else None
+        # the Claude Code channel's indicator; a backend shows its own, in the
+        # conversations no key answers (G11.3: build_mcp_server(agent_backend=))
+        self._channel_typing = ChannelTyping(self._send_typing) if agent_typing else None
         self._agent_numbers: dict[str, str | None] = {}  # aci -> number, for the trust re-check
         self._group_names: dict[str, str | None] = {}  # group id -> last seen name, for prompts
         # the agent's tool-use requests go to the owner on Signal
@@ -230,7 +230,7 @@ class Gateway:
             log.warning(SIGNAL_CLI_REMOTE_WARNING)
         self._signal = SignalClient(self._signal_account, host=self._signal_cli_host, port=self._signal_cli_port)
         self._signal.on_send = self._saw_send
-        await self._signal.fetch_own_aci()  # never raises; retried on each stream (re)connect
+        await self._signal.fetch_own_aci()  # never raises; tried again once the stream is open
         if self._pairing is not None:
             approved = self._pairing.list_approved()
             log.info("dm_policy=pairing: %d config allowlisted, %d approved via pairing%s",
@@ -409,6 +409,7 @@ class Gateway:
             groups=self._groups,
             guest_access=self._guest_access(),
             channel_typing=self._channel_typing,
+            agent_backend=self._agent_backend is not None,
             registry=self._agent_registry,
             owner=self._owner,
         )
@@ -656,6 +657,10 @@ class Gateway:
         from .groups import addressed_text
         aci, number, sender = msg.sender_aci, msg.sender_number, mask(msg.sender)  # sender: for log lines
         own_aci = self._signal.own_aci if self._signal is not None else None
+        if own_aci is None and self._signal is not None:
+            # a mention can't be told yet; the stream goes on meanwhile (G11.3)
+            await self._signal.own_aci_settled()
+            own_aci = self._signal.own_aci
         try:
             text = addressed_text(msg, own_aci, self._group_prefix)
         except Exception as e:
@@ -902,10 +907,7 @@ class Gateway:
             answering = await asyncio.to_thread(self._agent_registry.answering)
             if not answering:
                 return True
-            if conversation.startswith(GROUP_PREFIX):
-                names = answerers(answering, self._owner, group_id=conversation[len(GROUP_PREFIX):])
-            else:
-                names = answerers(answering, self._owner, account=conversation)
+            names = self._answerers(answering, conversation)
         except Exception as e:  # the type only: nothing of the file
             log.error("Cannot tell who answers %s, the agent backend stays out: %s",
                       self._label(conversation), type(e).__name__)
@@ -915,6 +917,21 @@ class Gateway:
         log.log(level, "Agent backend stays out of %s: answered by %s", self._label(conversation),
                 " and ".join(sorted(names - {RESERVED_AGENT_NAME})))
         return False
+
+    def _answerers(self, answering, conversation: str) -> frozenset[str]:
+        if conversation.startswith(GROUP_PREFIX):
+            return answerers(answering, self._owner, group_id=conversation[len(GROUP_PREFIX):])
+        return answerers(answering, self._owner, account=conversation)
+
+    async def _given_away(self, conversation: str) -> bool:
+        """G11.3: config.yaml as it is now gives this conversation to a key,
+        so the backend's turn there is cancelled. Unlike _backend_answers,
+        not knowing isn't a reason: False while the file can't be loaded, and
+        an error is the caller's (the router, which lets the turn go on)."""
+        if self._agent_registry is None:
+            return False
+        answering, enabled = await asyncio.to_thread(self._agent_registry.answering_view)
+        return enabled is not None and not self._answerers(answering, conversation) <= {RESERVED_AGENT_NAME}
 
     async def _sender_trusted(self, conversation: str, sender: str) -> bool:
         # the sender (and, in a group, the group or the guest's standing) may
@@ -1055,7 +1072,11 @@ class Gateway:
     async def _send_progress_note(self, conversation: str, text: str) -> None:
         """A progress note goes where the turn's reply goes. In the owner's
         DM it is the gateway's own message: it doesn't make the owner's
-        unquoted yes/no to a prompt doubtful."""
+        unquoted yes/no to a prompt doubtful. Dropped once the turn is
+        private (G11.3): the conversation hears nothing more of it, and the
+        owner, who made it so, needs no note."""
+        if conversation in self._private_turns:
+            return
         if conversation.startswith(GROUP_PREFIX):
             await self._signal.send_group(conversation[len(GROUP_PREFIX):], text)
             return
@@ -1091,20 +1112,25 @@ class Gateway:
         answers it, and for a key whether it is enabled. None when nothing is
         assigned (or there is no registry). Names and classes only: never a
         key. The registry stats (and may re-read) config.yaml, so off the
-        event loop."""
+        event loop. First, and also with nothing assigned, a line if
+        access.owner was changed since the start (G11.3)."""
         if self._agent_registry is None:
             return []
         try:
             answering, enabled = await asyncio.to_thread(self._agent_registry.answering_view)
+            restart = enabled is None and self._agent_registry.owner_changed
         except Exception as e:
             log.error("Cannot read who answers what for status: %s", type(e).__name__)
             return ["Answering: unknown (config.yaml could not be read)."]
         from .channel import _one_line
-        lines = []
+        lines = ["access.owner in config.yaml was changed: restart hollerback. Until then no key is "
+                 "accepted."] if restart else []
         for cls in sorted(answering):
             name = answering[cls]
             if name == RESERVED_AGENT_NAME:
                 who = "the agent backend"
+            elif restart:
+                who = f"{_one_line(name, 40)} (no key is accepted until a restart, so nobody answers there)"
             elif enabled is None:
                 who = (f"{_one_line(name, 40)} (config.yaml can't be loaded now, so no key is accepted "
                        f"and nobody answers there)")
@@ -1212,12 +1238,22 @@ class Gateway:
         return "starting"
 
     def _label(self, conversation: str) -> str:
-        """A conversation for the status report: never a phone number."""
+        """A conversation for the status report: never a phone number. A
+        group another known group looks the same as also gets the first 8
+        characters of its id (G11.3)."""
         if conversation.startswith(GROUP_PREFIX):
             from .guest_requests import scrub
-            name = self._group_names.get(conversation[len(GROUP_PREFIX):])
-            shown = scrub(name, 40) if name else ""
-            return f'group "{shown}"' if shown else "an unnamed group"
+
+            def shown(gid: str) -> str:
+                name = self._group_names.get(gid)
+                return scrub(name, 40) if name else ""
+            gid = conversation[len(GROUP_PREFIX):]
+            name = shown(gid)
+            label = f'group "{name}"' if name else "an unnamed group"
+            if any(other != gid and shown(other) == name for other in self._group_names):
+                from .channel import _one_line
+                label += f" ({_one_line(gid[:8], 8)})"
+            return label
         if self._owner and conversation.lower() == self._owner:
             return "your DM"
         return f"contact {conversation[:8]}"
