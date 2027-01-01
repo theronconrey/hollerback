@@ -1,6 +1,7 @@
 """G9.9: `hollerback integrations` and `hollerback disable`, driven as the
 CLI runs them on a config.yaml with every section filled."""
 
+import importlib.metadata
 import os
 import signal
 import stat
@@ -499,7 +500,9 @@ def test_integrations_cli_enable_pi_with_answerer(tmp_path):
     assert "owner: pi is the answerer now (nobody was assigned)" in out
     assert f"Key file: {keys_dir(path) / 'pi.key'} (mode 0600, written)" in out
     assert "comments are not" in out and "without a restart" in out
-    # the client's side
+    # the client's side: the extension at this version, and its settings
+    assert f"git clone --branch v{importlib.metadata.version('hollerback')} " in out
+    assert "pi install ./hollerback/integrations/pi" in out
     assert f"HOLLERBACK_PI_KEY_FILE={keys_dir(path) / 'pi.key'}" in out
     assert f"HOLLERBACK_PI_OWNER_ACI={OWNER}" in out and "HOLLERBACK_PI_URL=http://127.0.0.1:7399" in out
     assert quiet(result, path)

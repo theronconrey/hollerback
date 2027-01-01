@@ -102,6 +102,27 @@ def test_first_run_setup_home_conversation_asks_until_valid(home, tmp_path, monk
     assert load_config(path).home_conversation == ME and out.count("Not an E.164 number") == 2
 
 
+def test_first_run_setup_says_which_allowed_number_is_wrong(home, tmp_path, monkeypatch):
+    out, path = run_setup(tmp_path, monkeypatch,
+                          [BOT, "", "", "allowlist", f"{C_NUM}, 202-555-0177", C_NUM, ""])
+    assert load_config(path).access.allowed_users == [C_NUM]
+    assert "number 2 is not an E.164 number (a + followed by 7-15 digits" in " ".join(out.split())
+
+
+def test_first_run_setup_says_how_to_approve_yourself(home, tmp_path, monkeypatch):
+    out, _ = run_setup(tmp_path, monkeypatch, [BOT, "", "", "", ""])
+    assert "hollerback pairing approve <code>" in out and "access.owner" in out
+
+
+def test_first_run_signal_cli_unit_passes_the_number_unescaped():
+    """systemd escapes the + in signal-cli@+1...: %i would hand signal-cli
+    \\x2b1... as its account, %I is the number."""
+    unit = (ROOT / "systemd" / "signal-cli.service").read_text()
+    lines = [ln for ln in unit.splitlines() if not ln.startswith("#")]
+    assert "ExecStart=/usr/bin/signal-cli --account %I daemon --http 127.0.0.1:8080" in lines
+    assert not any("%i" in ln for ln in lines)
+
+
 @pytest.mark.parametrize("missing", ["signal-cli", "java"])
 def test_first_run_setup_says_where_to_get_what_is_missing(home, tmp_path, missing):
     script(tmp_path, {"signal-cli": "java", "java": "signal-cli"}[missing], "exit 0")
@@ -353,7 +374,7 @@ def test_first_run_doctor_java_fits_signal_cli(home, tmp_path, monkeypatch, sign
     java(tmp_path, java_version)
     [(shown, (passed, detail))] = [(k, v) for k, v in doctor(tmp_path, monkeypatch).items() if "Java" in k]
     assert (shown, passed) == (label, ok) and says in detail and java_version in detail
-    assert ok or "java-25-openjdk-headless" in detail
+    assert ok or "install Java 25 or later" in detail and "java-25-openjdk-headless" in detail
 
 
 @pytest.mark.parametrize("built_as, java_version, label, ok", [
@@ -371,6 +392,9 @@ def test_first_run_doctor_java_too_old_to_run_signal_cli(home, tmp_path, monkeyp
     java(tmp_path, java_version)
     [(shown, (passed, detail))] = [(k, v) for k, v in doctor(tmp_path, monkeypatch).items() if "Java" in k]
     assert (shown, passed) == (label, ok) and f"the installed signal-cli needs {label[5:]}" in detail
+    # the version to install is the one it needs; the package name is Java 25's
+    assert f"install Java {max(25, int(label[5:-1]))} or later" in detail
+    assert ("java-25-openjdk-headless" in detail) == (label != "Java 26+")
 
 
 def test_first_run_doctor_finds_the_java_version_on_any_line(home, tmp_path, monkeypatch):

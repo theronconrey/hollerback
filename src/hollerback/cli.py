@@ -472,7 +472,7 @@ def _run_doctor(config_path: Path) -> list[tuple[str, bool, str]]:
     check("systemd unit active", active,
           "" if active else "run: hollerback start --detach")
 
-    # 10. pairing approvals (informational; review after upgrading, see README)
+    # 10. pairing approvals (informational; review after upgrading)
     if cfg.access.dm_policy == "pairing":
         try:
             from .pairing import PairingStore
@@ -553,8 +553,14 @@ def _mcp_doctor_checks(cfg, status_path: Path) -> list[tuple[str, bool, str]]:
 
 
 SIGNAL_CLI_HINT = "install it from https://github.com/AsamK/signal-cli/releases"
-JAVA_HINT = ("Java 25 or later from your distribution "
-             "(Fedora: sudo dnf install java-25-openjdk-headless)")
+
+
+def _java_hint(need: int = 25) -> str:
+    """Which Java to install: the version needed, and never one older than 25,
+    which every signal-cli since 0.14 needs. The package name is known for 25."""
+    if need > 25:
+        return f"Java {need} or later"
+    return "Java 25 or later from your distribution (Fedora: sudo dnf install java-25-openjdk-headless)"
 
 
 def _signal_cli_template() -> Path:
@@ -593,7 +599,7 @@ def _java_check(cli_bin: str | None) -> tuple[str, bool, str]:
     label = f"Java {need}+"
     java = shutil.which("java")
     if not java:
-        return label, False, f"{why}: install {JAVA_HINT}"
+        return label, False, f"{why}: install {_java_hint(need)}"
     try:
         result = subprocess.run([java, "-version"], capture_output=True, text=True, timeout=20)
     except (OSError, ValueError, subprocess.SubprocessError) as e:
@@ -602,7 +608,7 @@ def _java_check(cli_bin: str | None) -> tuple[str, bool, str]:
     if major is None:
         return label, False, f"can't read the version from java -version; {why}"
     if major < need:
-        return label, False, f"found {line}, but {why}: install {JAVA_HINT}"
+        return label, False, f"found {line}, but {why}: install {_java_hint(need)}"
     if known is None and major >= 25:
         return label, True, line
     return label, True, f"{line} ({why})"
@@ -629,7 +635,8 @@ def _java_version(output: str) -> tuple[str, int | None]:
 def channel_cmd(ctx, agent_name, log_level):
     """Claude Code channel: push trusted Signal messages into a running session.
 
-    Claude Code starts this over stdio (see the README). It follows the
+    Claude Code starts this over stdio (see "Claude Code channel" in
+    docs/mcp-clients.md in the repository). It follows the
     gateway's /events stream, so `hollerback start` must be running.
     """
     import httpx as _httpx
@@ -1223,7 +1230,7 @@ def setup(ctx):
 
     if not shutil.which("java"):
         err_console.print("[red]✗[/red] java not found.\n"
-                          f"  Install {JAVA_HINT}")
+                          f"  Install {_java_hint()}")
         missing.append("java")
     else:
         console.print("[green]✓[/green] java found")
@@ -1333,6 +1340,7 @@ def setup(ctx):
         console.print(line, markup=False, highlight=False, soft_wrap=True)
 
 
+DOCS_URL = "https://github.com/theronconrey/hollerback/blob/main/docs"
 CHANNEL_SERVER = "hollerback-channel"  # .mcp.json name for the stdio channel
 
 
@@ -1391,10 +1399,18 @@ def client_instructions(cfg: Config, config_path: Path, key_file: Path, key: str
         "    hollerback start               (foreground)",
         "    hollerback start --detach      (systemd user unit)",
         "",
+        *([
+            "Approve yourself: send the gateway's number any message from your own Signal app.",
+            "It answers with a code:",
+            "    hollerback pairing approve <code>",
+            "    hollerback pairing list        (shows your Signal account ID)",
+            "Put that account ID in access.owner in config.yaml and restart the gateway.",
+            "",
+        ] if cfg.access.dm_policy == "pairing" else []),
         "Agent backends run contacts', groups' and guests' sessions in a bubblewrap",
         "sandbox (agent.sandbox: bwrap, the default): install bubblewrap and passt",
         "(dnf/apt/pacman install bubblewrap passt) and set agent.shared_api_key_file;",
-        "see README, Sandbox.",
+        f"see {DOCS_URL}/sandbox.md",
         "",
         "Verify health (includes the sandbox self-test):",
         "    hollerback doctor",
