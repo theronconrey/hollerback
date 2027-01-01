@@ -1547,6 +1547,10 @@ def test_sandbox_launch_unit_has_no_no_new_privileges(tmp_path, monkeypatch):
     enter pasta_t: no NoNewPrivileges=true."""
     from hollerback import cli
     monkeypatch.setattr(cli.Path, "home", lambda: tmp_path)
+    command = tmp_path / "hollerback"  # what was run, not how pytest was started
+    command.write_text("#!/bin/sh\n")
+    command.chmod(0o755)
+    monkeypatch.setattr(cli.sys, "argv", [str(command)])
     monkeypatch.setattr(cli.subprocess, "run",
                         lambda *a, **k: subprocess.CompletedProcess(a[0], 0, stdout="active\n", stderr=""))
     cli._start_detached()

@@ -15,6 +15,7 @@ from pathlib import Path
 import yaml
 
 from .config import _trusted_groups
+from .logsafe import error_text
 from .signal_client import IncomingMessage
 
 log = logging.getLogger(__name__)
@@ -64,7 +65,7 @@ class TrustedGroups:
             ids = frozenset(_trusted_groups(access.get("trusted_groups")))
         except Exception as e:  # anything unexpected: trust no group (fail closed)
             log.warning("Cannot read access.trusted_groups from %s, trusting no groups: %s",
-                        self._path, e)
+                        self._path, error_text(e))
             ids = frozenset()
         if ids != self._ids:
             log.info("Trusted groups changed: %d trusted", len(ids))
@@ -194,7 +195,7 @@ class GroupMembers:
                         for g in groups if g.get("is_member", True)}
             except Exception as e:
                 log.warning("Cannot list group members from signal-cli, treating guests as "
-                            "not heard: %s", e)
+                            "not heard: %s", error_text(e))
                 self._snapshot, self._failed_at = None, self._clock()
                 return None
             self._snapshot, self._at, self._failed_at = snap, self._clock(), None

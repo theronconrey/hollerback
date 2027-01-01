@@ -36,6 +36,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from ..config import path_contains
+from ..logsafe import LogSafe, agent_error
 from .sandbox_net import SECCOMP_LAYERS, SUPPORTED_MACHINE
 from .sandbox_net import _seccomp_filters as seccomp_filters
 
@@ -88,7 +89,7 @@ NEVER_INHERITED = ("HOME", "PATH", "CLAUDE_CONFIG_DIR", "XDG_CONFIG_HOME", "XDG_
                    "TMPDIR", "SHELL", "USER", "LOGNAME", "TERM")
 
 
-class SandboxError(RuntimeError):
+class SandboxError(LogSafe, RuntimeError):
     """The sandbox can't be set up; non-owner conversations are unavailable."""
 
 
@@ -1303,7 +1304,7 @@ class SandboxedBackend:
                 try:
                     await b.close()
                 except Exception as e:
-                    log.warning("Closing an agent backend failed: %s", e)
+                    log.warning("Closing an agent backend failed: %s", agent_error(e))
 
 
 def status(agent_cfg, owner_home: str | None = None) -> list[tuple[str, bool, str]]:

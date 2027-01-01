@@ -20,6 +20,8 @@ from dataclasses import asdict, dataclass
 from datetime import timedelta
 from pathlib import Path
 
+from .logsafe import error_text, mask
+
 log = logging.getLogger(__name__)
 
 # Signal ACIs are UUIDs (signal-cli envelope sourceUuid)
@@ -97,7 +99,7 @@ class PairingStore:
                 self._claim_number(aci, number)
                 self._best_effort_flush()
                 log.warning("0.1.x pairing approval for %s claimed by Signal account %s "
-                            "(first account to message from that number)", number, aci)
+                            "(first account to message from that number)", mask(number), aci)
                 return True
             return False
 
@@ -259,7 +261,7 @@ class PairingStore:
         try:
             self._flush()
         except PairingFileError as e:
-            log.warning("Not saving pairing update: %s", e)
+            log.warning("Not saving pairing update: %s", error_text(e))
 
     @contextlib.contextmanager
     def _locked(self):
@@ -344,7 +346,7 @@ class PairingStore:
                 raise PairingFileError(f"cannot parse {self._path}: {e}") from e
             if not self._unreadable:
                 log.error("%s is unreadable (%s); keeping last good state, not writing until fixed",
-                          self._path, e)
+                          self._path, error_text(e))
             self._unreadable = True
             return
         self._approved, self._legacy_numbers, self._pending = approved, legacy, pending

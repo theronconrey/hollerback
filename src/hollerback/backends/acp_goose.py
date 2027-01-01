@@ -18,7 +18,8 @@ from pathlib import Path
 
 from acp import connect_to_agent
 
-from .acp_stdio import AcpStdioBackend, _Client
+from ..logsafe import LogSafe
+from .acp_stdio import AcpStdioBackend, AgentStartError, _Client
 
 log = logging.getLogger(__name__)
 
@@ -33,11 +34,11 @@ GOOSE_PERMISSION_MODE = "approve"
 SECRET_ENV = "GOOSE_SERVER__SECRET_KEY"
 
 
-class GooseAuthError(RuntimeError):
+class GooseAuthError(LogSafe, RuntimeError):
     """goose serve refused the secret: a configuration problem, not retried."""
 
 
-class GooseTLSError(RuntimeError):
+class GooseTLSError(LogSafe, RuntimeError):
     """The goose serve certificate can't be verified, or agent.tls_cert is unusable."""
 
 
@@ -82,7 +83,7 @@ class AcpGooseBackend(AcpStdioBackend):
         if self._discover and not url:
             found = await asyncio.to_thread(discover_goose_serve, self._proc_root)
             if found is None:
-                raise RuntimeError("no running `goose serve` owned by this user was found")
+                raise AgentStartError("no running `goose serve` owned by this user was found")
             url, secret = found
         self._target_url = url
         # websockets logs every handshake header at DEBUG, X-Secret-Key included

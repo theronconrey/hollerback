@@ -34,6 +34,7 @@ from .backends import AgentBackend
 from .channel_typing import GROUP_PREFIX, ChannelTyping
 from .signal_client import IncomingMessage, SignalClient
 from .guests import UNASKED_KINDS
+from .logsafe import error_text, mask, trace
 from .trust import TrustPolicy
 
 log = logging.getLogger(__name__)
@@ -61,6 +62,13 @@ OPEN_GROUPS_WARNING = ("dm_policy is open and groups are trusted: under open eve
 def _quoted_name(name: str | None) -> str:
     from .channel import _one_line
     return '"' + _one_line(name or "", 40).replace('"', "'") + '"' if name else "(unnamed)"
+
+
+def _logged_name(name: str | None) -> str:
+    """A group's name for a log line: its members choose it, so it is
+    flattened, and its digits are hidden if they may be a phone number."""
+    from .guest_requests import scrub
+    return f'"{scrub(name, 40)}"' if name else "(unnamed)"
 
 
 def group_prompt(who: str, text: str) -> str:
@@ -227,7 +235,7 @@ class Gateway:
             approved = self._pairing.list_approved()
             log.info("dm_policy=pairing: %d config allowlisted, %d approved via pairing%s",
                      len(self._trust.allowed_users), len(approved),
-                     f" ({', '.join(n or a for a, n in approved)})" if approved else "")
+                     f" ({', '.join(mask(n or a) for a, n in approved)})" if approved else "")
         else:
             log.info("dm_policy=%s", self._trust.policy)
         if self._trust.policy == "open" and self._groups is not None:
@@ -252,7 +260,7 @@ class Gateway:
             try:
                 await self._signal.send(self._home_conversation, "hollerback started.")
             except Exception as e:
-                log.warning("Failed to send startup notification: %s", e)
+                log.warning("Failed to send startup notification: %s", error_text(e))
 
         if not self._accepting:  # stop() landed during startup
             return
@@ -324,7 +332,7 @@ class Gateway:
             try:
                 await self._signal.send(self._home_conversation, "hollerback stopping.")
             except Exception as e:
-                log.warning("Failed to send stopping notification: %s", e)
+                log.warning("Failed to send stopping notification: %s", error_text(e))
 
         if self._signal:
             await self._signal.close()
@@ -347,7 +355,7 @@ class Gateway:
             return
         server, watch = self._mcp_server, self._mcp_lifespan
         if server is not None and not server.started:
-            # uvicorn returns normally when the app's lifespan start fails
+            # the app's lifespan start failed: uvicorn returned or exited (_serve_contained)
             # (FastMCP starts its streamable-HTTP session manager there)
             if watch is not None and watch.exc is not None:
                 self._mcp_failed(watch.exc)
@@ -429,7 +437,7 @@ class Gateway:
             raise OSError(e.errno, f"cannot listen on {self._mcp_host}:{self._mcp_port}: "
                                    f"{_bind_reason(e)}") from e
         try:
-            serving = asyncio.create_task(server.serve(sockets=[sock]))
+            serving = asyncio.create_task(_serve_contained(server, sock))
             while not server.started and not serving.done():
                 await asyncio.sleep(0.05)
             if server.started:
@@ -449,18 +457,24 @@ class Gateway:
                         break
                     task = asyncio.create_task(self._handle(msg))
                     self._tasks.add(task)
-                    task.add_done_callback(self._tasks.discard)
+                    task.add_done_callback(self._handled)
             except Exception as e:
                 if not self._accepting:
                     break
-                log.warning("SSE stream error: %s — reconnecting in 5s", e)
+                log.warning("SSE stream error: %s — reconnecting in 5s", error_text(e))
                 await asyncio.sleep(5)
+
+    def _handled(self, task: asyncio.Task) -> None:
+        self._tasks.discard(task)
+        # retrieved here: asyncio would log an unexpected one with its message
+        if not task.cancelled() and (e := task.exception()) is not None:
+            log.error("Handling a message failed: %s", trace(e))
 
     # ── per-message dispatch ──────────────────────────────────────────────────
 
     async def _handle(self, msg: IncomingMessage):
         # identity is the ACI; the number is for display and allowlist matching
-        aci, number, sender = msg.sender_aci, msg.sender_number, msg.sender
+        aci, number, sender = msg.sender_aci, msg.sender_number, mask(msg.sender)  # sender: for log lines
         text = msg.text.strip()
         # before any await (arrival order) and any trust decision: a message
         # that goes unheard can still show that a number changed hands
@@ -481,7 +495,7 @@ class Gateway:
             try:
                 trusted = await asyncio.to_thread(self._trust.is_trusted, aci, number)
             except (PairingFileError, OSError) as e:
-                log.error("Trust check failed for %s, dropping message: %s", sender, e)
+                log.error("Trust check failed for %s, dropping message: %s", sender, error_text(e, text))
                 return  # fail closed
             # a guest is never heard in a DM (decisions/guests.md, 8): they get
             # one plain reply now and then instead of a pairing code
@@ -498,7 +512,7 @@ class Gateway:
                 log.debug("Dropping duplicate from %s ts=%d", sender, msg.timestamp)
                 return
 
-            log.info("Signal ← %s: %r", sender, text[:80])
+            log.info("Signal ← %s: %d characters", sender, len(text))
             if number and self._broker is not None and aci.lower() == (self._broker._owner or ""):
                 self._owner_number = number  # so sends to it are seen as sends to the owner
 
@@ -520,7 +534,7 @@ class Gateway:
                 try:
                     code = await asyncio.to_thread(self._pairing.request_code, aci, number)
                 except (PairingFileError, OSError) as e:
-                    log.error("Cannot issue a pairing code for %s: %s", sender, e)
+                    log.error("Cannot issue a pairing code for %s: %s", sender, error_text(e, text))
                     return
                 if code is None:
                     pairing_reply = ALREADY_PENDING_MESSAGE
@@ -560,7 +574,8 @@ class Gateway:
                 self._guest_dm_replied.pop(aci.lower(), None)  # not sent: may try again
             log.warning("Could not send %s to %s: %s",
                         "a reply" if pairing_reply is not None or status_reply is not None
-                        else "read receipt", sender, e)
+                        else "read receipt", sender,
+                        error_text(e, text, pairing_reply, status_reply))
 
 
     async def _guest_dm_reply(self, aci: str, sender: str) -> str | None:
@@ -573,7 +588,7 @@ class Gateway:
             guest = await asyncio.to_thread(self._guests.get, aci)
             unknown = guest is None and await asyncio.to_thread(lambda: self._guests.unreadable)
         except Exception as e:
-            log.error("Guest lookup failed for %s: %s", sender, e)
+            log.error("Guest lookup failed for %s: %s", sender, error_text(e))
             unknown = True
         if unknown:
             # can't tell whether they're a guest: drop silently rather than
@@ -613,7 +628,7 @@ class Gateway:
         try:
             trusted = await asyncio.to_thread(self._trust.is_trusted, aci, number)
         except (PairingFileError, OSError) as e:
-            log.error("Trust check failed for %s, treating as untrusted: %s", aci, e)
+            log.error("Trust check failed for %s, treating as untrusted: %s", aci, error_text(e))
             trusted = False
         is_owner = bool(self._owner and aci.lower() == self._owner)
         access = self._guest_access()
@@ -623,7 +638,7 @@ class Gateway:
                 try:
                     group_ok = await asyncio.to_thread(self._groups.is_trusted, group_id)
                 except Exception as e:
-                    log.error("Group trust check failed, treating it as untrusted: %s", e)
+                    log.error("Group trust check failed, treating it as untrusted: %s", error_text(e))
             if not group_ok and access is not None and (is_owner or self._trust.policy != "open"):
                 group_ok = await access.owner_member(group_id)
             if group_ok:
@@ -639,12 +654,12 @@ class Gateway:
         is in (decisions/groups.md, decisions/guests.md). Everything else is dropped silently: no
         reply, read receipt or pairing code."""
         from .groups import addressed_text
-        aci, number, sender = msg.sender_aci, msg.sender_number, msg.sender
+        aci, number, sender = msg.sender_aci, msg.sender_number, mask(msg.sender)  # sender: for log lines
         own_aci = self._signal.own_aci if self._signal is not None else None
         try:
             text = addressed_text(msg, own_aci, self._group_prefix)
         except Exception as e:
-            log.error("Cannot read a group message, dropping it: %s", e)
+            log.error("Cannot read a group message, dropping it: %s", error_text(e, msg.text))
             return  # fail closed
         if text is None:
             log.debug("Dropping group message from %s: not addressed to the gateway", sender)
@@ -676,13 +691,13 @@ class Gateway:
         try:
             await self._signal.send_read_receipt(aci, [msg.timestamp])
         except Exception as e:
-            log.warning("Could not send read receipt to %s: %s", sender, e)
+            log.warning("Could not send read receipt to %s: %s", sender, error_text(e, text))
 
     async def _admit_group(self, msg: IncomingMessage, text: str) -> bool | None:
         """Under the group's queue: decide the sender's role, then buffer and
         hand on under the intake lock. True if the message was heard, None if
         the sender is not heard in this group, False if dropped otherwise."""
-        aci, number, sender = msg.sender_aci, msg.sender_number, msg.sender
+        aci, number, sender = msg.sender_aci, msg.sender_number, mask(msg.sender)  # sender: for log lines
         if await self._group_role(msg.group_id, aci, number) is None:
             log.debug("Dropping group message from %s: not heard in this group", sender)
             return None
@@ -693,8 +708,8 @@ class Gateway:
                 return False
             if await self._dedup.seen(msg.timestamp, text, aci):
                 return False
-            log.info("Signal ← %s%s in group %s: %r", sender, " (guest)" if role == "guest" else "",
-                     msg.group_name or "(unnamed)", text[:80])
+            log.info("Signal ← %s%s in group %s: %d characters", sender, " (guest)" if role == "guest" else "",
+                     _logged_name(msg.group_name), len(text))
             await self._buffer.append(aci, number, text, msg.timestamp,
                                       group_id=msg.group_id, group_name=msg.group_name, role=role)
             self._group_names[msg.group_id] = msg.group_name  # for prompts and `status`
@@ -720,7 +735,7 @@ class Gateway:
             return
         why = reqs.blocked(aci, gid)
         if why is not None:
-            log.debug("No guest request for %s: %s", msg.sender, why)
+            log.debug("No guest request for %s: %s", mask(msg.sender), why)
             return
         def stranger() -> bool:
             # one worker-thread hop for the file checks
@@ -733,7 +748,7 @@ class Gateway:
             if not await asyncio.to_thread(stranger):
                 return
         except Exception as e:
-            log.error("Guest request check failed for %s: %s", msg.sender, e)
+            log.error("Guest request check failed for %s: %s", mask(msg.sender), error_text(e))
             return
         if not await access.owner_member(gid):
             return
@@ -741,12 +756,12 @@ class Gateway:
         if r is None:
             return
         log.info("Guest request %s: %s addressed the gateway in group %s; asking the owner",
-                 r.code, aci[:8], _quoted_name(msg.group_name))
+                 r.code, aci[:8], _logged_name(msg.group_name))
         try:
             await self._signal.send(self._owner, reqs.prompt(r))
         except Exception as e:
             reqs.withdraw(r.code)
-            log.warning("Could not send guest request %s to the owner: %s", r.code, e)
+            log.warning("Could not send guest request %s to the owner: %s", r.code, error_text(e))
 
     async def _take_guest_answer(self, aci: str, text: str) -> str | None:
         """The owner's DM answering a guest request: the reply for the owner
@@ -765,7 +780,7 @@ class Gateway:
         try:
             await asyncio.to_thread(self._guests.add, r.aci, r.number, list(ans.tools), "request")
         except Exception as e:
-            log.error("Could not add guest from request %s: %s", r.code, e)
+            log.error("Could not add guest from request %s: %s", r.code, error_text(e))
             return (f"Could not add them as a guest ({type(e).__name__}); request {r.code} "
                     f"is still open.")
         self._requests.approved(r)
@@ -800,7 +815,7 @@ class Gateway:
             surface = await self._profile_surface(conversation, sender)
             return await asyncio.to_thread(self._profiles.resolve, conversation, surface)
         except Exception as e:  # fail closed: a turn without the profile's servers
-            log.error("Could not resolve the trust profile for %s: %s", conversation[:16], e)
+            log.error("Could not resolve the trust profile for %s: %s", conversation[:16], error_text(e))
             return None
 
     def _offers_private(self, conversation: str) -> bool:
@@ -839,7 +854,7 @@ class Gateway:
         try:
             members = await access.member_acis(conversation[len(GROUP_PREFIX):])
         except Exception as e:
-            log.error("Group membership lookup failed, the owner's group turn will ask: %s", e)
+            log.error("Group membership lookup failed, the owner's group turn will ask: %s", error_text(e))
             return False
         if not members or self._owner not in members:
             return False
@@ -860,7 +875,7 @@ class Gateway:
             try:
                 contact = await asyncio.to_thread(self._trust.is_contact, aci)
             except (PairingFileError, OSError) as e:
-                log.error("Trust check failed for a group member, the owner's group turn will ask: %s", e)
+                log.error("Trust check failed for a group member, the owner's group turn will ask: %s", error_text(e))
                 return False
             if not contact:
                 return False
@@ -911,7 +926,7 @@ class Gateway:
         try:
             return await asyncio.to_thread(self._trust.is_trusted, sender, self._agent_numbers.get(sender))
         except (PairingFileError, OSError) as e:
-            log.error("Trust check failed for %s, treating as untrusted: %s", sender, e)
+            log.error("Trust check failed for %s, treating as untrusted: %s", sender, error_text(e))
             return False
 
     async def _ask_permission(self, req):
@@ -934,13 +949,13 @@ class Gateway:
             try:
                 guest = await asyncio.to_thread(self._guests.get, sender) if self._guests else None
             except Exception as e:
-                log.error("Guest lookup failed, asking the owner: %s", e)
+                log.error("Guest lookup failed, asking the owner: %s", error_text(e))
                 guest = None
             if (guest is not None and req.kind and req.kind in guest.tools
                     and req.kind in UNASKED_KINDS
                     and await asyncio.to_thread(self._in_conversation_dir, req)):
                 log.info("Allowed %s tool once for guest %s in group %s (approved kind), without asking",
-                         req.kind, sender, _quoted_name(self._group_names.get(gid)))
+                         req.kind, sender, _logged_name(self._group_names.get(gid)))
                 return ALLOW_UNCACHED  # a repeat of this call is checked again
             # the prompt goes to the owner's own DM: their number, if known, helps
             label = (guest.number + ", " if guest is not None and guest.number else "") + sender[:8]
@@ -1288,12 +1303,12 @@ async def _await_quietly(task: asyncio.Task) -> None:
         if current and current.cancelling():
             raise
     except Exception as e:
-        log.debug("%s ended with %r during shutdown", task.get_name(), e)
+        log.debug("%s ended with %s during shutdown", task.get_name(), error_text(e))
 
 
 class _LifespanWatch:
     """Wraps the MCP ASGI app to keep why its lifespan start failed: uvicorn
-    only logs it and returns from serve() normally."""
+    only logs it, and returns from serve() or exits."""
 
     def __init__(self, app):
         self.app = app
@@ -1330,6 +1345,17 @@ def _short_reason(e: BaseException) -> str:
     """One line for logs, doctor and status: the exception type and message."""
     text = " ".join(str(e).split())
     return f"{type(e).__name__}: {text[:200]}" if text else type(e).__name__
+
+
+async def _serve_contained(server, sock) -> None:
+    """server.serve(), but a sys.exit in it only ends the server. Newer
+    uvicorn exits when the app's lifespan start fails (older ones returned),
+    and a SystemExit in a task goes past whoever awaits it and stops the event
+    loop, the gateway with it. _run_mcp reports why the server isn't running."""
+    try:
+        await server.serve(sockets=[sock])
+    except SystemExit as e:
+        log.debug("uvicorn exited with status %s", e.code)
 
 
 def _mcp_server_class():
