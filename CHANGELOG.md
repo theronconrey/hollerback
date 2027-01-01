@@ -11,6 +11,18 @@ Published releases are on [PyPI](https://pypi.org/project/hollerback/) and tagge
 - If `agent.permission_mode` is `auto`, `acceptEdits`, `bypassPermissions`, `dontAsk`, `smart_approve` or `agent`, config loading now refuses it: those modes would apply to contacts, groups and guests. Move it to `agent.owner_permission_mode` (your own DM only), or set `agent.unprompted_others: true` if you really want everyone to run tools without asking.
 - "Your own DM" means the conversation with `access.owner`. Without `access.owner` set, every DM, yours included, is treated as someone else's: it gets its own directory under `agent.shared_cwd`, the restricted tools and the contact note, `owner_permission_mode` does nothing (a warning is logged), and your old session is not resumed. Set `access.owner` to your Signal ACI first.
 
+## Unreleased
+
+| What changed | What to do |
+|---|---|
+| Giving a conversation to a key in `answering` while the agent backend's turn runs there now cancels that turn, within about 10 seconds. Its open permission requests are withdrawn and nothing more of it is sent. Before, the agent worked on to its end and its reply was dropped. | Nothing. |
+| After `yes <code> private`, the group gets no more progress notes of that turn. | Nothing. |
+| With `agent.busy: cancel`, a newer message that arrives just before the owner's turn in a group starts replaces the older one. Before, both were answered. | Nothing. |
+| Beside an agent backend, the Claude Code channel shows the typing indicator in conversations that `answering` gives to its key. Elsewhere the backend shows its own, as before. | Nothing. `agent.typing: false` turns both off. |
+| `status` says that a restart is needed after `access.owner` was changed in `config.yaml`, and adds the first 8 characters of the id to groups that look the same. | Nothing. |
+| If hollerback can't look up its own Signal account id (it needs it to recognise @mentions and replies), it logs that once instead of at every reconnect, and tries again in the background, at most a minute apart. The event stream no longer waits for it when it reconnects. | Nothing. |
+| Removing the gateway's @mention from a message no longer leaves a double space. | Nothing. |
+
 ## 0.6.0 - 2027-01-01
 
 hollerback gives the AI agents you already run a Signal number of their own. People you trust message it, and an agent reads and answers over MCP; you can also let an agent backend answer by itself. This is the first version meant for people other than its author. It is a prototype, and nobody outside the project has audited it. New here? Start with the [README](https://github.com/theronconrey/hollerback#readme): it goes from nothing to a working gateway.
