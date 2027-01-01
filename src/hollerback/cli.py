@@ -879,7 +879,7 @@ def guests_list(ctx):
         console.print("[dim]No guests.[/dim]")
         return
     table = Table("Number", "Approved tools", "Added by")
-    table.add_column("Signal account (ACI)", overflow="fold", min_width=36)
+    table.add_column("Signal account (ACI)", no_wrap=True)
     for g in found:
         table.add_row(g.number or "(hidden)", ", ".join(g.tools) or "(none: every tool asks you)",
                       g.added_by, g.aci)
@@ -978,7 +978,7 @@ def pairing_list(ctx):
     if approved:
         # the whole account ID also in a narrow terminal: it is what access.owner takes
         table = Table("Approved via pairing")
-        table.add_column("Signal account (ACI)", overflow="fold", min_width=36)
+        table.add_column("Signal account (ACI)", no_wrap=True)
         table.add_column("Also in allowed_users")
         for aci, number in approved:
             table.add_row(number or "(hidden)",
@@ -993,7 +993,7 @@ def pairing_list(ctx):
         return
     import datetime
     table = Table("Code", "Number")
-    table.add_column("Signal account (ACI)", overflow="fold", min_width=36)
+    table.add_column("Signal account (ACI)", no_wrap=True)
     table.add_column("Expires")
     for p in pending:
         exp = datetime.datetime.fromtimestamp(p.expires_at).strftime("%H:%M:%S")
