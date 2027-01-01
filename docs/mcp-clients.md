@@ -10,7 +10,7 @@ claude mcp add --transport http hollerback http://127.0.0.1:7322/mcp \
   --header "Authorization: Bearer $(cat ~/.config/hollerback/agent-keys/default.key)"
 ```
 
-Claude CLI stores the key in `~/.claude.json`. Treat that file like a password too, and run the command again after you change the key.
+Claude CLI stores the key in `~/.claude.json`. Treat that file like a password too. After you change the key, run `claude mcp remove hollerback` and then the command above again.
 
 Leave `mcp.host` in `config.yaml` on loopback (`127.0.0.1`, the default). The connection is plain HTTP, so on any other address the keys and messages cross the network in the clear.
 

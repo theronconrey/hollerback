@@ -19,7 +19,7 @@ npm install -g @agentclientprotocol/claude-agent-acp
 mkdir -p ~/agent-work
 ```
 
-If npm isn't allowed to write there, put `sudo` in front of it. Then, in `config.yaml`:
+If npm isn't allowed to write to its directory, add `--prefix ~/.local` to the install command, and use `~/.local/bin/claude-agent-acp` as `agent.command`. Then, in `config.yaml`:
 
 ```yaml
 access:
@@ -41,7 +41,7 @@ agent:
 
 Restart the gateway with `hollerback start --detach`, and run `hollerback doctor`: it has a row for the command and one for the directory.
 
-**If the service can't find the command.** A systemd user service has a shorter `PATH` than your shell, usually only the system directories. Write the full path that `command -v claude-agent-acp` prints in `agent.command`. claude-agent-acp also needs `node` on the service's `PATH`. Node from your distribution is there; one from nvm or a similar tool is not. For that, run `systemctl --user edit hollerback`, add these lines with the directory that `dirname "$(command -v node)"` prints, and start the gateway again:
+**If the service can't find the command.** A systemd user service has a shorter `PATH` than your shell, usually only the system directories. Write the full path that `command -v claude-agent-acp` prints in `agent.command`. claude-agent-acp also needs `node` on the service's `PATH`. Node from your distribution is there; one from nvm or a similar tool is not, and then the start ends with `ConnectionError: Connection closed` in the log. For that, run `systemctl --user edit hollerback`, add these lines with the directory that `dirname "$(command -v node)"` prints, and start the gateway again:
 
 ```ini
 [Service]
