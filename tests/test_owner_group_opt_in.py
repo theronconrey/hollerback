@@ -380,8 +380,12 @@ async def test_owner_group_opt_in_a_turn_cancelled_with_its_session_doesnt_end_i
     await until(lambda: backend._collecting)
     backend._mode_changed(backend._sessions[GROUP], "auto")
     if by_user:  # who cancels a turn is told nothing
+        conn = backend._conn
+        backend._conn = MagicMock(cancel=AsyncMock())  # the agent only hears the later one
         await backend.cancel(GROUP)
+        backend._conn = conn
         assert await asyncio.wait_for(turn, 10) is None
+        assert GROUP not in backend._sessions  # it had been dropped by then
     else:  # the router sends its error reply
         with pytest.raises(acp_stdio.PermissionModeError, match="because its session was dropped"):
             await asyncio.wait_for(turn, 10)
@@ -528,6 +532,19 @@ async def test_owner_group_opt_in_entering_plan_mode_often_is_not_insisting(back
     [new] = backend.events("new_session")
     assert backend._sessions[OWNER] == new["session"] == backend._store.get(backend._agent_key, OWNER)
     assert backend._accepted_mode == {} and "will not be reused" not in caplog.text
+
+
+async def test_owner_group_opt_in_another_sessions_restore_is_not_an_answer(backend, monkeypatch):
+    monkeypatch.setattr(acp_stdio, "MODE_ROW_GAP", 0.0)
+    await backend.start()
+    await owner_turn(backend, conversation=OWNER)
+    sid, other = backend._sessions[OWNER], asyncio.ensure_future(asyncio.Event().wait())
+    backend._mode_fixes[other] = "another session", "default"
+    for _ in range(acp_stdio.MODE_RESTORES + 2):
+        backend._mode_changed(sid, "plan")
+        await backend._mode_settled(sid)
+    other.cancel()
+    assert backend._sessions[OWNER] == sid
 
 
 @pytest.mark.parametrize("gap, env", [(0.0, {"FAKE_ACP_INSIST_SLOW": "0.1"}), (1.0, {"FAKE_ACP_INSIST_LATE": "1"}),
