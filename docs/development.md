@@ -15,6 +15,7 @@ Where documentation goes: the [README](../README.md) is the overview and the ins
 
 ```
 src/hollerback/
+├── agents.py          # mcp.agents keys re-read live; who hears, may send and answers
 ├── agent_permissions.py # agent tool-use requests to the owner on Signal, yes/no codes
 ├── agent_router.py    # one agent turn at a time per conversation; replies after a trust re-check
 ├── approvals.py       # Signal-side yes/no approval prompt (not used by the gateway at the moment)
@@ -33,7 +34,9 @@ src/hollerback/
 ├── guest_requests.py  # a stranger in a group asks; the owner makes them a guest or not
 ├── guests.py          # guests: people trusted only in groups the owner is in
 ├── message_buffer.py  # in-memory per-sender message buffer
-├── mcp_server.py      # MCP HTTP server + per-agent Bearer auth, /events and /send for the channel
+├── integrations.py    # hollerback integrations, enable and disable
+├── logsafe.py         # what may go into a log line
+├── mcp_server.py      # MCP HTTP server + per-agent Bearer auth, /events, /send, /typing and /whoami
 ├── pairing.py         # sender pairing handshake, approvals keyed on ACI
 ├── profiles.py        # trust profiles: catalog servers bound to conversations, expiry, explain
 ├── session_map.py     # SessionStore: each conversation's agent session, kept across restarts
