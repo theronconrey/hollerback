@@ -976,7 +976,10 @@ def pairing_list(ctx):
     store = _pairing_store(cfg)
     approved = store.list_approved()
     if approved:
-        table = Table("Approved via pairing", "Signal account (ACI)", "Also in access.allowed_users")
+        # the whole account ID also in a narrow terminal: it is what access.owner takes
+        table = Table("Approved via pairing")
+        table.add_column("Signal account (ACI)", overflow="fold", min_width=36)
+        table.add_column("Also in allowed_users")
         for aci, number in approved:
             table.add_row(number or "(hidden)",
                           aci or "(not yet seen: rekeyed on next message)",
@@ -989,7 +992,9 @@ def pairing_list(ctx):
         console.print("[dim]No pending codes.[/dim]")
         return
     import datetime
-    table = Table("Code", "Number", "Signal account (ACI)", "Expires")
+    table = Table("Code", "Number")
+    table.add_column("Signal account (ACI)", overflow="fold", min_width=36)
+    table.add_column("Expires")
     for p in pending:
         exp = datetime.datetime.fromtimestamp(p.expires_at).strftime("%H:%M:%S")
         number = p.source if p.legacy else (p.number or "(hidden)")
