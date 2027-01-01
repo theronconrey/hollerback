@@ -11,6 +11,21 @@ Published releases are on [PyPI](https://pypi.org/project/hollerback/) and tagge
 - If `agent.permission_mode` is `auto`, `acceptEdits`, `bypassPermissions`, `dontAsk`, `smart_approve` or `agent`, config loading now refuses it: those modes would apply to contacts, groups and guests. Move it to `agent.owner_permission_mode` (your own DM only), or set `agent.unprompted_others: true` if you really want everyone to run tools without asking.
 - "Your own DM" means the conversation with `access.owner`. Without `access.owner` set, every DM, yours included, is treated as someone else's: it gets its own directory under `agent.shared_cwd`, the restricted tools and the contact note, `owner_permission_mode` does nothing (a warning is logged), and your old session is not resumed. Set `access.owner` to your Signal ACI first.
 
+## Unreleased
+
+| What changed | What to do |
+|--------------|------------|
+| An agent that exits as soon as it is started, as claude-agent-acp does when `node` is not on the service's `PATH`, ends `hollerback start` with one line that gives its exit status and, if that is the reason, names `node`. So does a goose serve that can't be reached. Before, each ended with a traceback. An agent for contacts, groups and guests (the sandbox) that can't start is one line in the log. | Nothing. |
+| `hollerback doctor` has a new row with `agent.backend: acp-stdio`: whether the program that runs the agent (`node` for claude-agent-acp) is on the service's `PATH`, and which `PATH` it looked at. If it can't tell the service's `PATH` it warns instead of failing. | If the row fails, see [If the service can't find the command](https://github.com/theronconrey/hollerback/blob/main/docs/agent-backends.md). |
+| `hollerback doctor` no longer fails the agent's working directory where the gateway doesn't use it: with the sandbox on and no `access.owner`. | Nothing. |
+| `agent.command: ./agent` is now the file `agent` in `agent.cwd`. Before, the `./` was dropped and `agent` was looked up on the `PATH`; that still happens when there is no such file in `agent.cwd`. | Nothing, unless `agent.cwd` and your `PATH` both have one: the one in `agent.cwd` is now used, with new agent sessions. |
+| `hollerback setup` goes on without Java, and `hollerback doctor` warns instead of failing while signal-cli isn't installed: signal-cli also ships a native build, which needs no Java. Doctor passes the Java row for a native build, and still fails it when the installed signal-cli needs a newer Java than it finds. The hint names the Java package for Fedora, Ubuntu and Arch. | Nothing. |
+| `hollerback setup` makes the `agent-keys` directory with mode 0700, and sets an existing one to it. | Nothing. Without running setup again: `chmod 700 ~/.config/hollerback/agent-keys`. |
+| `hollerback pairing list` shows the whole code in a narrow terminal. | Nothing. |
+| With `mcp.host` on an address that isn't loopback, the log has one warning at each start: keys and messages cross the network unencrypted. The gateway starts as before. | Set `mcp.host: 127.0.0.1` unless you need the other address. |
+| Log lines about the agent session file, the MCP status file and the Claude settings check no longer show a phone number that is in a path, or text from a settings file. | Nothing. |
+| claude-agent-acp's `auth/status_update` and `quota/status_update` notifications, which hollerback doesn't use, no longer log a traceback. | Nothing. |
+
 ## 0.6.0 - 2027-01-01
 
 hollerback gives the AI agents you already run a Signal number of their own. People you trust message it, and an agent reads and answers over MCP; you can also let an agent backend answer by itself. This is the first version meant for people other than its author. It is a prototype, and nobody outside the project has audited it. New here? Start with the [README](https://github.com/theronconrey/hollerback#readme): it goes from nothing to a working gateway.

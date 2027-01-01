@@ -16,7 +16,7 @@ import contextlib
 import logging
 from pathlib import Path
 
-from .config import SIGNAL_CLI_REMOTE_WARNING, is_loopback_host, path_contains
+from .config import MCP_REMOTE_WARNING, SIGNAL_CLI_REMOTE_WARNING, is_loopback_host, path_contains
 from .dedup import MessageDeduplicator
 from .message_buffer import MessageBuffer
 from .pairing import (
@@ -34,7 +34,7 @@ from .backends import AgentBackend
 from .channel_typing import GROUP_PREFIX, ChannelTyping
 from .signal_client import IncomingMessage, SignalClient
 from .guests import UNASKED_KINDS
-from .logsafe import error_text, mask, trace
+from .logsafe import error_text, mask, mask_numbers, trace
 from .trust import TrustPolicy
 
 log = logging.getLogger(__name__)
@@ -249,6 +249,8 @@ class Gateway:
         if self._mcp_enabled:
             self._mcp_task = asyncio.create_task(self._run_mcp(self._mcp_agents))
             log.info("MCP server starting on port %d", self._mcp_port)
+            if not is_loopback_host(self._mcp_host):
+                log.warning(MCP_REMOTE_WARNING, self._mcp_host)
         else:
             log.warning("MCP server disabled: inbound messages are buffered but no agent can read them")
 
@@ -387,7 +389,8 @@ class Gateway:
                                        "pid": os.getpid(), "at": int(time.time())}))
             os.replace(tmp, path)
         except OSError as e:
-            log.warning("Could not write the MCP server status to %s: %s", self._mcp_status_path, e)
+            log.warning("Could not write the MCP server status to %s: %s",
+                        mask_numbers(str(self._mcp_status_path)), error_text(e))
 
     def _watch_lifespan(self, app):
         self._mcp_lifespan = _LifespanWatch(app)

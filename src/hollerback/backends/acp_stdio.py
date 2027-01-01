@@ -40,7 +40,7 @@ from acp.schema import (
 )
 
 from ..config import path_contains
-from ..logsafe import LogSafe, agent_error, error_text, mask_numbers, quiet_libraries
+from ..logsafe import LogSafe, agent_error, error_text, mask_numbers, quiet_libraries, trace
 from ..session_map import SessionStore
 from ..signal_lint import flatten_markdown
 from . import AGENT_DECLINED_REPLY, AGENT_NO_ANSWER_REPLY, ALLOW_UNCACHED, PermissionCallback, PermissionRequest
@@ -123,6 +123,7 @@ STORE_WAIT = 0.1  # seconds the event loop may wait for the session file's lock
 REOPEN_ATTEMPTS = 3  # transient reopen failures in a row before a new session is used
 MAX_LIST_PAGES = 50
 _NOT_FOUND = -32002  # ACP resource_not_found
+EXIT_WAIT = 2.0  # seconds a process whose connection closed has to end, to learn its exit status
 EXIT_POLL = 0.25  # seconds between checks that the agent process is alive
 STDERR_CHUNK = 65536
 
@@ -136,21 +137,59 @@ class AgentStartError(LogSafe, RuntimeError):
 
 
 class AgentSetupError(AgentStartError):
-    """agent.command or agent.cwd can't be used as configured: `hollerback
-    start` shows it as one line, without a traceback."""
+    """agent.command or agent.cwd can't be used as configured."""
+
+
+def command_path(command: str, cwd: str, search_path: str | None = None) -> str:
+    """agent.command's program as it is run. Path drops the ./ of `./agent`,
+    which would then be looked up on the PATH instead of in agent.cwd. Up to
+    0.6.0 it was, so where only the PATH has it, it still is."""
+    plain = str(Path(command).expanduser())
+    if not command.startswith("./") or "/" in plain:
+        return plain
+    kept = f"./{plain}"
+    return plain if _find(kept, cwd) is None and _find(plain, cwd, search_path) else kept
+
+
+def _find(command: str, cwd: str, search_path: str | None = None) -> str | None:
+    """The file a command names, looked up as it is when the agent starts:
+    from agent.cwd, on the gateway's PATH (or search_path)."""
+    if "/" in command:
+        path = os.path.join(cwd, command)
+        return path if os.path.isfile(path) and os.access(path, os.X_OK) else None
+    search_path = search_path if search_path is not None else os.environ.get("PATH", os.defpath)
+    return shutil.which(command, path=os.pathsep.join(os.path.join(cwd, p) for p in search_path.split(os.pathsep)))
+
+
+def interpreter(path: str) -> str | None:
+    """The program the #! line of the script at path asks for (`node` for
+    claude-agent-acp): a name for `env`, else a path. None: not a script, or a
+    line that isn't understood."""
+    try:
+        with open(path, "rb") as f:
+            line = f.readline(256)
+    except OSError:
+        return None
+    words = line[2:].decode(errors="replace").split() if line.startswith(b"#!") else []
+    if words and os.path.basename(words[0]) == "env":
+        words = words[2:] if words[1:2] == ["-S"] else words[1:]
+    return words[0] if words and not words[0].startswith("-") and "=" not in words[0] else None
+
+
+def missing_interpreter(command: str, cwd: str, search_path: str | None = None) -> str | None:
+    """The interpreter the agent's script needs, if it isn't there."""
+    path = _find(command, cwd, search_path)
+    needs = interpreter(path) if path else None
+    return needs if needs and _find(needs, cwd, search_path) is None else None
 
 
 def command_problem(command: str, cwd: str, search_path: str | None = None) -> str | None:
     """Why agent.command's program can't be run, or None. Looked up as it will
     be when it starts: from agent.cwd, on the gateway's PATH."""
-    if "/" in command:
-        path = os.path.join(cwd, command)
-        if os.path.isfile(path) and os.access(path, os.X_OK):
-            return None
-        return f"agent.command {command} is not there or is not an executable file: correct it in config.yaml"
-    search_path = search_path if search_path is not None else os.environ.get("PATH", os.defpath)
-    if shutil.which(command, path=os.pathsep.join(os.path.join(cwd, p) for p in search_path.split(os.pathsep))):
+    if _find(command, cwd, search_path):
         return None
+    if "/" in command:
+        return f"agent.command {command} is not there or is not an executable file: correct it in config.yaml"
     return (f"agent.command {command} was not found on the gateway's PATH: install it, or write its full path "
             f"in config.yaml (`command -v {command}` shows it)")
 
@@ -307,10 +346,10 @@ class AcpStdioBackend:
         # taken (lower case, "" for a turn without a sender); no entry: not known
         self._senders: dict[str, set[str]] = {}
         self._sender_check: SenderCheck | None = None
-        self._command = [str(Path(command[0]).expanduser()), *command[1:]]
         self._cwd = str(Path(cwd).expanduser()) if cwd else str(Path.home())
         self._env = dict(env) if env is not None else \
             {k: os.environ[k] for k in (inherit_env or []) if k in os.environ}
+        self._command = [command_path(command[0], self._cwd, self._env.get("PATH")), *command[1:]]
         # G8.7: "all" conversations (agent.sandbox none, goose), the "owner"'s
         # DM only, or every conversation but it ("others": the sandboxed
         # agent). spawn: the full command line actually run (bwrap ... --
@@ -640,7 +679,7 @@ class AcpStdioBackend:
                     log.warning("%s allows %r, which covers agent.shared_cwd: every conversation but your "
                                 "own DM may read other conversations' directories without asking", str(path), rule)
         except Exception as e:  # never stop the gateway over this
-            log.debug("Could not check Claude settings for wide allow rules: %s", e)
+            log.debug("Could not check Claude settings for wide allow rules: %s", trace(e))
 
     # ── lifecycle ────────────────────────────────────────────────────────────
 
@@ -697,7 +736,7 @@ class AcpStdioBackend:
             dropped = await asyncio.to_thread(
                 self._store.prune, {self._agent_key, self._shared_key, *self._keep_keys}, ours)
         except OSError as e:
-            log.warning("Could not prune old agent sessions: %s", e)
+            log.warning("Could not prune old agent sessions: %s", error_text(e))
             return
         if dropped:
             log.info("Dropped agent sessions from %d earlier agent setup(s)", dropped)
@@ -726,6 +765,7 @@ class AcpStdioBackend:
         quiet_libraries()  # the ACP SDK's log lines can carry message text
         await self._teardown()
         stack = contextlib.AsyncExitStack()
+        proc = None
         try:
             conn, proc, exited = await self._open(stack)
             init = await asyncio.wait_for(conn.initialize(
@@ -741,6 +781,12 @@ class AcpStdioBackend:
                     session=ClientSessionCapabilities(notices=NoticeCapabilities(),
                                                       compaction=CompactionCapabilities())),
                 client_info=Implementation(name="hollerback", version=_version())), 60)
+        except CONNECTION_ERRORS as e:
+            try:
+                problem = await self._exit_problem(proc)
+            finally:
+                await stack.aclose()
+            raise AgentStartError(problem) from e
         except BaseException:
             await stack.aclose()
             raise
@@ -762,13 +808,33 @@ class AcpStdioBackend:
         self._accepted_mode.clear()
         log.info("ACP agent started: %s (protocol %s)", self._label(), init.protocol_version)
 
+    async def _exit_problem(self, proc) -> str:
+        """Why the agent's connection closed before it answered `initialize`,
+        as one line: with the exit status, and the interpreter if that is what
+        was missing (env exits with 127 then)."""
+        until = time.monotonic() + EXIT_WAIT
+        while proc is not None and proc.returncode is None and time.monotonic() < until:
+            await asyncio.sleep(0.05)
+        if proc is None or proc.returncode is None:
+            return f"{self._label()} closed the connection before it answered"
+        said = f"agent.command {self._label()} exited as soon as it was started, with status {proc.returncode}"
+        # the sandbox has a PATH and files of its own
+        needs = None if self._spawn_argv else missing_interpreter(
+            self._command[0], self._cwd, self._env.get("PATH"))
+        if needs:
+            where = "there" if "/" in needs else "on the gateway's PATH"
+            return (f"{said}: it needs {needs}, which is not {where}. See \"If the service can't find "
+                    "the command\" in docs/agent-backends.md")
+        return f"{said}. What it wrote is in the log at log level DEBUG"
+
     async def _wait_exit(self, proc, exited: asyncio.Event) -> None:
         # returncode, not proc.wait(): wait() also waits for every pipe to
         # close, which a child process of the agent can hold open
         while proc.returncode is None:
             await asyncio.sleep(EXIT_POLL)
         exited.set()
-        log.warning("ACP agent exited with code %s", proc.returncode)
+        if proc is self._proc:  # else it never got to run: _exit_problem says so
+            log.warning("ACP agent exited with code %s", proc.returncode)
 
     async def _drain_stderr(self, proc) -> None:
         # the pipe must be read or the agent blocks once it fills; read in
@@ -1050,7 +1116,7 @@ class AcpStdioBackend:
             try:
                 await asyncio.to_thread(self._store.delete, self._key_for(conversation), conversation, sid)
             except OSError as e:
-                log.warning("Could not drop the agent session for %s: %s", conversation, e)
+                log.warning("Could not drop the agent session for %s: %s", conversation, error_text(e))
 
     async def _listed(self, conn, cwd: str) -> set[str]:
         """The agent's session ids in cwd, fetched once per agent process."""
@@ -1077,7 +1143,7 @@ class AcpStdioBackend:
         try:
             stored = await asyncio.to_thread(self._store.get, self._key_for(conversation), conversation)
         except OSError as e:
-            log.warning("Could not read agent sessions: %s", e)
+            log.warning("Could not read agent sessions: %s", error_text(e))
             return None
         if stored is None:
             return None

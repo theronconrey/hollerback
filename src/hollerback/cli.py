@@ -152,11 +152,11 @@ def start(ctx, account, detach, log_level):
         err_console.print(f"[red]Cannot start:[/red] {e}")
         sys.exit(1)
 
-    from .backends.acp_stdio import AgentSetupError
+    from .backends.acp_stdio import AgentStartError
     from .logsafe import error_text
     try:
         asyncio.run(_serve(gw))
-    except AgentSetupError as e:  # through the log, so that a logging.file has it too
+    except AgentStartError as e:  # through the log, so that a logging.file has it too
         logging.getLogger(__name__).error("Cannot start: %s", error_text(e))
         sys.exit(1)
 
@@ -382,7 +382,8 @@ def doctor(ctx):
 
     table = Table(show_header=False, box=None, padding=(0, 1))
     for label, ok, detail in checks:
-        icon = "[green]✓[/green]" if ok else "[red]✗[/red]"
+        icon = "[red]✗[/red]" if not ok else \
+            "[yellow]⚠[/yellow]" if detail.startswith("warning: ") else "[green]✓[/green]"
         row = f"{label}"
         if detail:
             row += f"  [dim]{detail}[/dim]"
@@ -492,7 +493,7 @@ def _run_doctor(config_path: Path) -> list[tuple[str, bool, str]]:
 
     # 10b. what the agent backend starts, and where
     if cfg.agent.backend == "acp-stdio":
-        for row in _agent_doctor_checks(cfg.agent):
+        for row in _agent_doctor_checks(cfg.agent, cfg.access.owner):
             check(*row)
 
     # 11. the sandbox for non-owner agent sessions (G8.7)
@@ -522,21 +523,75 @@ def _run_doctor(config_path: Path) -> list[tuple[str, bool, str]]:
     return checks
 
 
-def _agent_doctor_checks(agent_cfg) -> list[tuple[str, bool, str]]:
-    """Doctor's rows for agent.command and agent.cwd with acp-stdio: what
-    would stop the gateway at start."""
-    from .backends.acp_stdio import command_problem, cwd_problem
-    command = str(Path(agent_cfg.command[0]).expanduser())
+def _service_path() -> tuple[str | None, str, bool]:
+    """The PATH the systemd user service has, as far as can be told from here,
+    what to call it, and whether it is what the gateway gets. None: look at
+    this shell's, because there is no service, or its PATH can't be told. A
+    running gateway's own comes first, then one set in the unit, then the user
+    manager's."""
+    import shlex
+    unknown = None, "this shell's PATH (the service's can't be told)", False
+    if not (Path.home() / ".config" / "systemd" / "user" / "hollerback.service").exists():
+        return None, "this shell's PATH", True
+
+    def ask(*args: str) -> list[str]:
+        try:
+            r = subprocess.run(["systemctl", "--user", *args], capture_output=True, text=True, timeout=10)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            return []
+        return r.stdout.splitlines() if r.returncode == 0 else []
+
+    def path_in(variables: list[str]) -> str | None:
+        return next((v.removeprefix("PATH=") for v in variables if re.match(r"PATH=(?!\$')", v)), None)
+
+    unit = dict(line.split("=", 1) for line in
+                ask("show", "hollerback", "-p", "MainPID", "-p", "Environment", "-p", "EnvironmentFiles")
+                if "=" in line)
+    if (pid := unit.get("MainPID", "0")) != "0":
+        try:
+            path = path_in(Path(f"/proc/{pid}/environ").read_bytes().decode(errors="replace").split("\0"))
+        except OSError:
+            path = None
+        return (path, "the running service's PATH", True) if path else unknown
+    if unit.get("EnvironmentFiles"):  # it may set a PATH: not followed
+        return unknown
+    try:
+        path = path_in(shlex.split(unit.get("Environment", "")))
+    except ValueError:
+        return unknown
+    path = path or path_in(ask("show-environment"))
+    return (path, "the service's PATH", True) if path else unknown
+
+
+def _agent_doctor_checks(agent_cfg, owner: str | None) -> list[tuple[str, bool, str]]:
+    """Doctor's rows for agent.command, what runs it, and agent.cwd with
+    acp-stdio: what would stop the gateway at start."""
+    from .backends.acp_stdio import _find, command_path, command_problem, cwd_problem, interpreter
     cwd = str(Path(agent_cfg.cwd).expanduser()) if agent_cfg.cwd else str(Path.home())
+    command = command_path(agent_cfg.command[0], cwd)
     missing = command_problem(command, cwd)
     found = command
     if not missing and "/" not in command:
         # doctor has the shell's PATH; the service's is usually shorter
         found = (f"{shutil.which(command) or command}: found on this shell's PATH; if the service can't "
                  "find it, write this full path in agent.command")
+    rows = [("agent command found", missing is None, missing or found)]
+    path, whose, sure = _service_path()
+    script = _find(command, cwd, path) or _find(command, cwd)
+    if script and (needs := interpreter(script)):
+        there = _find(needs, cwd, path)
+        where = "" if "/" in needs else f" on {whose}"
+        rows.append((f"agent's interpreter found ({needs})", bool(there or not sure),
+                     f"{there}: found{where}" if there else
+                     f"{'' if sure else 'warning: '}{needs} was not found{where}, and the agent can't run without "
+                     f"it: see \"If the service can't find the command\" in {DOCS_URL}/agent-backends.md"))
     no_cwd = cwd_problem(cwd)
-    return [("agent command found", missing is None, missing or found),
-            ("agent working directory", no_cwd is None, no_cwd or cwd)]
+    if no_cwd and not owner and agent_cfg.sandbox == "bwrap":
+        # only your own DM's agent runs there, and without an owner there is none
+        rows.append(("agent working directory", True, f"not used without access.owner ({no_cwd})"))
+    else:
+        rows.append(("agent working directory", no_cwd is None, no_cwd or cwd))
+    return rows
 
 
 def _mcp_doctor_checks(cfg, status_path: Path) -> list[tuple[str, bool, str]]:
@@ -588,7 +643,19 @@ def _java_hint(need: int = 25) -> str:
     which every signal-cli since 0.14 needs. The package name is known for 25."""
     if need > 25:
         return f"Java {need} or later"
-    return "Java 25 or later from your distribution (Fedora: sudo dnf install java-25-openjdk-headless)"
+    return ("Java 25 or later from your distribution (Fedora: sudo dnf install java-25-openjdk-headless; "
+            "Ubuntu: sudo apt install openjdk-25-jre-headless; Arch: sudo pacman -S jre-openjdk-headless) "
+            "or from https://adoptium.net")
+
+
+def _is_native(cli_bin: str | None) -> bool:
+    """Whether the installed signal-cli is the native build, which needs no
+    Java: a program, where the Java build is a shell script."""
+    try:
+        with open(cli_bin or "", "rb") as f:
+            return f.read(4) == b"\x7fELF"
+    except OSError:
+        return False
 
 
 def _signal_cli_template() -> Path:
@@ -621,22 +688,31 @@ def _signal_cli_java(cli_bin: str | None) -> tuple[int | None, str]:
 def _java_check(cli_bin: str | None) -> tuple[str, bool, str]:
     """Doctor's Java row, for the signal-cli that is installed. If that one
     doesn't say what it needs, only Java 25 passes: too old a Java is the
-    likely reason, and the check is there to tell."""
+    likely reason, and the check is there to tell. A native build needs none,
+    and with no signal-cli to judge by, the row only warns."""
+    if _is_native(cli_bin):
+        return "Java", True, "not needed: the installed signal-cli is a native build"
     known, why = _signal_cli_java(cli_bin)
     need = known or (25 if cli_bin else 21)
     label = f"Java {need}+"
+
+    def bad(detail: str) -> tuple[str, bool, str]:
+        return (label, False, detail) if cli_bin else \
+            (label, True, f"warning: {detail}. signal-cli's native build needs no Java")
     java = shutil.which("java")
     if not java:
-        return label, False, f"{why}: install {_java_hint(need)}"
+        if known and why.startswith("signal-cli "):  # it ran just now, and said its version
+            return label, True, "no java on the PATH, but the installed signal-cli runs without it"
+        return bad(f"java was not found, and {why}: install {_java_hint(need)}")
     try:
         result = subprocess.run([java, "-version"], capture_output=True, text=True, timeout=20)
     except (OSError, ValueError, subprocess.SubprocessError) as e:
-        return label, False, f"cannot run java -version ({type(e).__name__})"
+        return bad(f"cannot run java -version ({type(e).__name__})")
     line, major = _java_version(f"{result.stderr or ''}\n{result.stdout or ''}")
     if major is None:
-        return label, False, f"can't read the version from java -version; {why}"
+        return bad(f"can't read the version from java -version; {why}")
     if major < need:
-        return label, False, f"found {line}, but {why}: install {_java_hint(need)}"
+        return bad(f"found {line}, but {why}: install {_java_hint(need)}")
     if known is None and major >= 25:
         return label, True, line
     return label, True, f"{line} ({why})"
@@ -1020,7 +1096,10 @@ def pairing_list(ctx):
         console.print("[dim]No pending codes.[/dim]")
         return
     import datetime
-    table = Table("Code", "Number")
+    # the code is what `pairing approve` takes: whole at any width
+    table = Table()
+    table.add_column("Code", no_wrap=True, min_width=max(len(p.code) for p in pending))
+    table.add_column("Number")
     table.add_column("Signal account (ACI)", no_wrap=True)
     table.add_column("Expires")
     for p in pending:
@@ -1262,9 +1341,9 @@ def setup(ctx):
         console.print("[green]✓[/green] signal-cli found")
 
     if not shutil.which("java"):
-        err_console.print("[red]✗[/red] java not found.\n"
+        err_console.print("[yellow]⚠[/yellow] java not found. signal-cli needs it, unless yours is the "
+                          "native build.\n"
                           f"  Install {_java_hint()}")
-        missing.append("java")
     else:
         console.print("[green]✓[/green] java found")
 
@@ -1350,6 +1429,7 @@ def setup(ctx):
 
     key_file = config_path.parent / "agent-keys" / "default.key"
     key_file.parent.mkdir(parents=True, exist_ok=True)
+    os.chmod(key_file.parent, 0o700)
     key_file.write_text(cfg.mcp.agents[0].key)
     os.chmod(key_file, 0o600)
 
