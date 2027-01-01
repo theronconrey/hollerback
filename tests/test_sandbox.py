@@ -19,6 +19,7 @@ import stat
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import yaml
@@ -173,6 +174,18 @@ os.execv(args[cut + 1], args[cut + 1:])
 
 @pytest.fixture
 def env(tmp_path, home, monkeypatch):
+    """The sandbox code doesn't see the host's own node: wherever it is
+    installed, the plan would bind it, or refuse it for its libraries. A test
+    of the plan that needs a node makes one."""
+    hosts = {*os.environ.get("PATH", "").split(os.pathsep), "/usr/bin", "/bin"}
+
+    def which(name, mode=os.F_OK | os.X_OK, path=None):
+        if name == "node":
+            path = os.environ.get("PATH", "") if path is None else path
+            path = os.pathsep.join(d for d in path.split(os.pathsep) if d not in hosts)
+        return shutil.which(name, mode, path)
+
+    monkeypatch.setattr(sbx, "shutil", SimpleNamespace(**{**vars(shutil), "which": which}))
     e = Env(tmp_path, home)
     monkeypatch.setenv("FAKE_ACP_LOG", str(e.log))
     return e
@@ -267,7 +280,7 @@ def test_sandbox_launch_never_binds_the_home_as_a_package(env):
 def test_sandbox_launch_default_paths_with_agent_cwd_unset(env, monkeypatch):
     """agent.cwd unset (the home) and the default shared_cwd and sandbox home
     in the state directory: allowed, and an agent under ~/.local too."""
-    monkeypatch.setattr(sbx, "find_bwrap", lambda: "/usr/bin/bwrap")
+    env.use_fakes(monkeypatch)
     npm_install(env.home / ".local")
     s = sbx.SandboxSettings(command=["claude-agent-acp"], shared_cwd=str(env.shared), home=str(env.sandbox_home),
                             owner_cwd=str(env.home), api_key_file=str(env.key_file), owner_home=str(env.home))
