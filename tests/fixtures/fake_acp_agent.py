@@ -18,6 +18,8 @@ The prompt text picks the behaviour:
   "switch-hang" switch its own mode to auto and then never answer or end the
                turn, session/cancel or not
   "switch-fast" switch its own mode to auto and end the turn at once
+  "go a,b,..." switch its own mode to a, b and so on, 0.1 s apart, then reply the mode
+  "quiet"      wait half a second and end the turn without a word
   "switch-wait" wait a second, reply "done"
   "long"       ask permission for a Bash command padded past what a prompt shows
   "ask-twice"  ask permission twice for the same tool call, reply with both answers
@@ -53,7 +55,7 @@ FAKE_ACP_OPEN_SWITCH=<mode>: a session goes to that mode while it is opened
 (new, resume), with a current_mode_update, but the response says the start mode.
 FAKE_ACP_INSIST=<mode>:<other>: setting <mode> succeeds, but the session goes to
 <other> and says so, as claude-agent-acp does when the model has no auto mode
-(before the answer, or just after it with FAKE_ACP_INSIST_LATE=1).
+(after FAKE_ACP_INSIST_SLOW seconds if set; before the answer, or just after it with FAKE_ACP_INSIST_LATE=1).
   anything     reply "echo: <text>" in two chunks
   "blurt <text>"  write the prompt to stderr and into a notice's title, then
                fail the turn with an error that quotes it
@@ -240,6 +242,7 @@ class FakeAgent:
             await asyncio.Event().wait()
         insist, _, other = os.environ.get("FAKE_ACP_INSIST", "").partition(":")
         if insist == mode_id:
+            await asyncio.sleep(float(os.environ.get("FAKE_ACP_INSIST_SLOW") or 0))
             if os.environ.get("FAKE_ACP_INSIST_LATE"):
                 self.modes[session_id] = other  # only the news of it is late
 
@@ -459,6 +462,15 @@ class FakeAgent:
                 session_update="current_mode_update", current_mode_id="auto"))
             await asyncio.sleep(0.5)
             await self._say(session_id, self.modes[session_id])
+            return PromptResponse(stop_reason="end_turn")
+        if text.startswith("go "):
+            for mode in text[3:].split(","):
+                await self._switch(session_id, mode)
+                await asyncio.sleep(0.1)
+            await self._say(session_id, self.modes[session_id])
+            return PromptResponse(stop_reason="end_turn")
+        if text == "quiet":
+            await asyncio.sleep(0.5)
             return PromptResponse(stop_reason="end_turn")
         if text == "switch-wait":
             await asyncio.sleep(1)

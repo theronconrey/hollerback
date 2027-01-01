@@ -25,7 +25,8 @@ from test_sandbox import Env, home  # noqa: F401  (home: a temp HOME)
 
 GROUP = GROUP_PREFIX + GID
 FAKE_ENV = ["FAKE_ACP_LOG", "FAKE_ACP_STATE", "FAKE_ACP_START_MODE", "FAKE_ACP_SETMODE_FAIL",
-            "FAKE_ACP_SETMODE_HANG", "FAKE_ACP_OPEN_SWITCH", "FAKE_ACP_INSIST", "FAKE_ACP_INSIST_LATE"]
+            "FAKE_ACP_SETMODE_HANG", "FAKE_ACP_OPEN_SWITCH", "FAKE_ACP_INSIST", "FAKE_ACP_INSIST_LATE",
+            "FAKE_ACP_INSIST_SLOW"]
 CATALOG = {"calendar": {"command": "fake-cal", "env": {"CAL_TOKEN": "t"}}}
 
 
@@ -371,14 +372,21 @@ async def test_owner_group_opt_in_a_switch_by_the_agent_that_isnt_undone_ends_th
     assert len(backend.events("new_session")) == 2
 
 
-async def test_owner_group_opt_in_a_turn_the_agent_ends_on_cancel_is_just_cancelled(backend):
+@pytest.mark.parametrize("by_user", [False, True])
+async def test_owner_group_opt_in_a_turn_cancelled_with_its_session_doesnt_end_in_silence(backend, by_user):
     backend._env["FAKE_ACP_SETMODE_HANG"] = "default"
     await backend.start()
     turn = asyncio.ensure_future(backend.prompt(GROUP, "hang", sender=CONTACT))
     await until(lambda: backend._collecting)
     backend._mode_changed(backend._sessions[GROUP], "auto")
-    assert await asyncio.wait_for(turn, 10) is None
-    assert GROUP not in backend._sessions and len(backend.events("cancel")) == 1
+    if by_user:  # who cancels a turn is told nothing
+        await backend.cancel(GROUP)
+        assert await asyncio.wait_for(turn, 10) is None
+    else:  # the router sends its error reply
+        with pytest.raises(acp_stdio.PermissionModeError, match="because its session was dropped"):
+            await asyncio.wait_for(turn, 10)
+        assert len(backend.events("cancel")) == 1
+    await until(lambda: GROUP not in backend._sessions)
 
 
 async def test_owner_group_opt_in_no_turn_starts_while_a_mode_is_being_undone(backend):
@@ -506,11 +514,72 @@ async def test_owner_group_opt_in_a_model_without_auto_mode_keeps_the_groups_his
         assert [e["mode"] for e in backend.events("set_mode")[sets:]] == ["default"]
 
 
+PLANS = ["plan," * 3 + "plan", "plan," * 5 + "plan", "plan,default,plan,default,plan"]
+
+
+@pytest.mark.parametrize("modes", PLANS)
+@pytest.mark.parametrize("mode", ["default", "auto", "acceptEdits"])
+async def test_owner_group_opt_in_entering_plan_mode_often_is_not_insisting(backend, monkeypatch, caplog, mode, modes):
+    monkeypatch.setattr(acp_stdio, "MODE_ROW_GAP", 0.03)  # the stand-in switches 0.1 s apart
+    backend._owner_permission_mode = mode
+    await backend.start()
+    for _ in range(2):
+        assert await owner_turn(backend, "go " + modes, OWNER) == mode
+    [new] = backend.events("new_session")
+    assert backend._sessions[OWNER] == new["session"] == backend._store.get(backend._agent_key, OWNER)
+    assert backend._accepted_mode == {} and "will not be reused" not in caplog.text
+
+
+@pytest.mark.parametrize("gap, env", [(0.0, {"FAKE_ACP_INSIST_SLOW": "0.1"}), (1.0, {"FAKE_ACP_INSIST_LATE": "1"}),
+                                      (1.0, {"FAKE_ACP_INSIST_SLOW": "0.1", "FAKE_ACP_INSIST_LATE": "1"})])
+async def test_owner_group_opt_in_insisting_ends_also_when_the_agent_is_slow(backend, monkeypatch, gap, env):
+    monkeypatch.setattr(acp_stdio, "MODE_ROW_GAP", gap)
+    backend._owner_permission_mode = "auto"
+    backend._env.update(FAKE_ACP_INSIST="auto:acceptEdits", **env)
+    await backend.start()
+    assert await owner_turn(backend, "switch-wait", OWNER) == "done"
+    await asyncio.sleep(0.3)
+    first = len(backend.events("set_mode"))
+    assert first <= 2 + acp_stdio.MODE_RESTORES and list(backend._accepted_mode.values()) == ["acceptEdits"]
+    # a restarted agent is asked anew: what it insisted on may have changed
+    await backend.close()
+    await backend.start()
+    assert backend._accepted_mode == {}
+    assert await owner_turn(backend, "switch-wait", OWNER) == "done"
+    await asyncio.sleep(0.3)
+    assert len(backend.events("set_mode")) > first + 1 and len(backend.events("new_session")) == 1
+
+
+async def test_owner_group_opt_in_a_dropped_turn_without_text_or_cancel_is_an_error_too(backend):
+    await backend.start()
+    turn = asyncio.ensure_future(backend.prompt(GROUP, "quiet", sender=CONTACT))
+    await until(lambda: backend._collecting)
+    backend._abandoned.add(backend._sessions[GROUP])
+    with pytest.raises(acp_stdio.PermissionModeError, match="without a reply"):
+        await asyncio.wait_for(turn, 10)
+
+
+async def test_owner_group_opt_in_a_held_lock_doesnt_hold_up_the_loop(backend, caplog):
+    import time
+    await backend.start()
+    await backend.prompt(GROUP, "hello", sender=CONTACT)
+    sid = backend._sessions[GROUP]
+    with backend._store._locked():
+        started = time.monotonic()
+        backend._abandon_session(sid, GROUP)
+        assert time.monotonic() - started < 2
+    assert backend._store.get(backend._shared_key, GROUP) == sid
+    assert [r.getMessage() for r in caplog.records if "Could not drop" in r.getMessage()] == [
+        f"Could not drop the agent session for {GROUP}: the session file is locked"]
+    assert await asyncio.wait_for(backend.prompt(GROUP, "hello", sender=CONTACT), 10)
+    assert backend._store.get(backend._shared_key, GROUP) == backend._sessions[GROUP] != sid
+
+
 @pytest.mark.parametrize("conversation, wanted, insisted", [
     (GROUP, "default", "acceptEdits"), (GROUP, "default", "auto"), (OWNER, "acceptEdits", "auto"),
     (OWNER, "auto", "bypassPermissions"), (OWNER, "auto", "dontAsk"), (OWNER, "auto", "new-mode")])
 async def test_owner_group_opt_in_an_agent_that_insists_on_asking_less_is_not_used(
-        backend, conversation, wanted, insisted):
+        backend, caplog, conversation, wanted, insisted):
     backend._owner_permission_mode = wanted if conversation == OWNER else "acceptEdits"
     backend._env.update(FAKE_ACP_START_MODE="plan", FAKE_ACP_INSIST=f"{wanted}:{insisted}")
     await backend.start()
@@ -518,6 +587,7 @@ async def test_owner_group_opt_in_an_agent_that_insists_on_asking_less_is_not_us
         await owner_turn(backend, conversation=conversation)
     assert len(backend.events("set_mode")) == 1 + acp_stdio.MODE_RESTORES
     assert conversation not in backend._sessions
+    assert "will not be reused: the agent insists on another mode" in caplog.text
 
 
 def test_owner_group_opt_in_which_modes_ask_no_less():

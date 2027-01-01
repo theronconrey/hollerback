@@ -19,6 +19,7 @@ import json
 import logging
 import os
 import tempfile
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
@@ -52,12 +53,25 @@ class SessionStore:
         self._path = Path(path).expanduser()
 
     @contextlib.contextmanager
-    def _locked(self):
+    def _locked(self, wait: float | None = None):
+        """wait: seconds to try for the lock at most (TimeoutError, an
+        OSError); None: until it is free."""
         self._path.parent.mkdir(parents=True, exist_ok=True)
         lock = self._path.with_name(self._path.name + ".lock")
         fd = os.open(lock, os.O_RDWR | os.O_CREAT, 0o600)
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX)
+            if wait is None:
+                fcntl.flock(fd, fcntl.LOCK_EX)
+            else:
+                until = time.monotonic() + wait
+                while True:
+                    try:
+                        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        break
+                    except BlockingIOError:
+                        if time.monotonic() >= until:
+                            raise TimeoutError("the session file is locked") from None
+                        time.sleep(0.01)
             yield
         finally:
             os.close(fd)
@@ -170,9 +184,11 @@ class SessionStore:
                 self._write(agents, senders)
             return len(stale)
 
-    def delete(self, agent: str, conversation: str, session_id: str | None = None) -> None:
-        """Forget the conversation's session (only if it is still session_id, when given)."""
-        with self._locked():
+    def delete(self, agent: str, conversation: str, session_id: str | None = None,
+               wait: float | None = None) -> None:
+        """Forget the conversation's session (only if it is still session_id, when given).
+        wait: as for _locked."""
+        with self._locked(wait):
             agents, senders = self._read()
             m = agents.get(agent, {})
             if conversation in m and (session_id is None or m[conversation] == session_id):

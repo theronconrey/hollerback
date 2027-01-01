@@ -651,8 +651,9 @@ reply, and `clear_all` runs when the last `/events` stream closes.
   killed. `_mode_fixes` holds the restores under way: no turn starts in that
   session, also one just opened, before they end (`_mode_settled`; an
   abandoned one fails the turn), and `_leave_owner_mode` waits for them before
-  its reset. After `MODE_RESTORES` (3) since the last turn began `_mode_changed`
-  stops: the agent's mode is accepted for that wanted mode if `asks_no_less`
+  its reset. After `MODE_RESTORES` (3) in a row, each answered by a new switch
+  (while under way or within `MODE_ROW_GAP`; entering plan mode often is not
+  that), `_mode_changed` stops: the agent's mode is accepted for that wanted mode if `asks_no_less`
   (owner's `auto` -> `acceptEdits`, claude-agent-acp on a model without auto
   mode), else the session is dropped. Abandoning also deletes the stored
   session.
