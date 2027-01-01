@@ -46,7 +46,11 @@ async def call_tool(mcp, name, args=None, key=None):
     """mcp.call_tool as an agent: with this key, or the server's first one."""
     key = key or mcp._token_verifier._registry._entries[0].key
     with as_agent(f"Bearer {key}"):
-        return await mcp.call_tool(name, args or {})
+        result = await mcp.call_tool(name, args or {})
+        # a tool's structured result has a null for SendResult's optional code (G11.1)
+        if isinstance(result, tuple) and result[1].get("code", "") is None:
+            del result[1]["code"]
+        return result
 
 
 # ── a conversation's classes ─────────────────────────────────────────────────

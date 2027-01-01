@@ -186,15 +186,17 @@ async def test_agent_registry_fails_closed(tmp_path, caplog):
 TAG_KEY = "Zq7Lw2Xv9Rk4Tn8Bp3Md6Hs1"
 
 
-def test_agent_registry_fails_closed_never_logs_the_error_text(tmp_path, caplog):
+def test_agent_registry_fails_closed_never_logs_the_error_text(tmp_path, caplog, monkeypatch):
     # PyYAML quotes an unknown tag in its error, so this file's error text holds the key
     caplog.set_level(logging.DEBUG)
     path = write(tmp_path / "config.yaml", [A])
     registry = AgentRegistry(path, [AgentEntry("a", KEY_A)])
     assert registry.verify(KEY_A) == "a"
     path.write_text(f"mcp:\n  agents:\n    - name: a\n      key: !<{TAG_KEY}> x\n")
+    # load_config takes it out (G11.1); the registry must not rely on that
+    monkeypatch.setattr("hollerback.agents.load_config", lambda p: yaml.safe_load(p.read_text()))
     with pytest.raises(Exception, match=TAG_KEY):  # the error really does carry it
-        load_config(path)
+        yaml.safe_load(path.read_text())
     caplog.clear()
     assert registry.verify(KEY_A) is None and registry.verify(TAG_KEY) is None
     [warning] = [r for r in caplog.records if r.levelno >= logging.WARNING]
