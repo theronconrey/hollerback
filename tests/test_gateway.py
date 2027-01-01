@@ -179,7 +179,8 @@ async def test_start_logs_pairing_approvals_with_aci(tmp_path, caplog):
     gw._run_loop = AsyncMock()
     with caplog.at_level(logging.INFO, logger="hollerback.gateway"):
         await gw.start()
-    assert any("+1111" in r.getMessage() for r in caplog.records)
+    assert any("1 approved via pairing (number ending 11)" in r.getMessage() for r in caplog.records)
+    assert "+1111" not in caplog.text
 
 
 async def test_run_loop_exits_after_stop(tmp_path):

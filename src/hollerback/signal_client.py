@@ -21,6 +21,8 @@ from typing import AsyncIterator, Callable
 
 import httpx
 
+from .logsafe import error_text, mask, mask_numbers
+
 log = logging.getLogger(__name__)
 
 
@@ -124,11 +126,11 @@ def parse_envelope(env: dict, own_account: str, own_aci: str | None = None) -> I
     if own_aci and aci.lower() == own_aci.lower():
         return None
     if not aci:
-        log.warning("Dropping message without sourceUuid (number %s): cannot identify sender",
-                    number or "hidden")
+        log.warning("Dropping message without sourceUuid (sender: %s): cannot identify sender",
+                    mask(number))
         return None
     if not _ACI_SHAPE.fullmatch(aci):
-        log.warning("Dropping message with a malformed sourceUuid (number %s)", number or "hidden")
+        log.warning("Dropping message with a malformed sourceUuid (sender: %s)", mask(number))
         return None
     # Any groupInfo makes it a group message. One without a usable groupId is
     # dropped rather than handled as a DM (fail closed).
@@ -229,7 +231,7 @@ class SignalClient:
             log.warning("Could not look up the gateway's own Signal ACI (%s); "
                         "its own messages are recognised by number only, and group "
                         "@mentions and replies of it are not recognised (only "
-                        "access.group_prefix works)", e)
+                        "access.group_prefix works)", error_text(e))
             return None
         self.own_aci = uuid
         return uuid
@@ -251,7 +253,7 @@ class SignalClient:
             try:
                 self.on_send(recipient, ts)
             except Exception as e:
-                log.warning("on_send hook failed: %s", e)
+                log.warning("on_send hook failed: %s", error_text(e, message))
         return ts
 
     async def send_group(self, group_id: str, message: str) -> int:
@@ -329,7 +331,7 @@ class SignalClient:
             },
         )
         if "error" in result:
-            log.debug("sendReceipt error (non-fatal): %s", result["error"])
+            log.debug("sendReceipt error (non-fatal): %s", mask_numbers(str(result["error"])))
 
     async def subscribe(self) -> AsyncIterator[IncomingMessage]:
         """
@@ -349,7 +351,7 @@ class SignalClient:
             self.status.mark_disconnected("stopped")
             raise
         except BaseException as e:
-            log.debug("signal-cli event stream failed: %s", e)  # caller logs at WARNING
+            log.debug("signal-cli event stream failed: %s", error_text(e))  # caller logs at WARNING
             self.status.mark_disconnected(_error_category(e))
             raise
 

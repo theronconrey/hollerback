@@ -25,6 +25,7 @@ from dataclasses import dataclass, field
 from typing import Awaitable, Callable
 
 from .agent_router import TYPING_INTERVAL, TYPING_TIMEOUT
+from .logsafe import error_text
 
 log = logging.getLogger(__name__)
 
@@ -150,7 +151,7 @@ class ChannelTyping:
         try:
             return await asyncio.wait_for(e.allowed(), TYPING_TIMEOUT)
         except Exception as exc:  # can't tell: stop showing it
-            log.debug("Typing indicator for %s: trust check failed: %r", conversation, exc)
+            log.debug("Typing indicator for %s: trust check failed: %s", conversation, error_text(exc))
             return False
 
     def _finish(self, conversation: str, e: _Entry) -> None:
@@ -173,5 +174,5 @@ class ChannelTyping:
         try:
             await asyncio.wait_for(self._typing(conversation, on), TYPING_TIMEOUT)
         except Exception as exc:
-            log.debug("Typing indicator %s for %s failed: %r",
-                      "start" if on else "stop", conversation, exc)
+            log.debug("Typing indicator %s for %s failed: %s",
+                      "start" if on else "stop", conversation, error_text(exc))

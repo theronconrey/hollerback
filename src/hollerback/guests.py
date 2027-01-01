@@ -24,6 +24,8 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
+from .logsafe import error_text
+
 log = logging.getLogger(__name__)
 
 # ACP ToolKind values a guest may be approved for. switch_mode is left out on
@@ -189,7 +191,7 @@ class GuestStore:
                 guests[g.aci] = g
         except Exception as e:  # anything unexpected: no guests (fail closed)
             if not self._unreadable:
-                log.error("%s is unreadable (%s): no guests until it is fixed", self._path, e)
+                log.error("%s is unreadable (%s): no guests until it is fixed", self._path, error_text(e))
             self._guests, self._unreadable = {}, True
             return
         if self._unreadable:
@@ -271,7 +273,7 @@ class GuestAccess:
         try:
             members = await self._members.members(group_id)
         except Exception as e:
-            log.error("Member lookup failed, treating the group as closed: %s", e)
+            log.error("Member lookup failed, treating the group as closed: %s", error_text(e))
             return False
         return members is not None and self._owner in members
 
@@ -286,7 +288,7 @@ class GuestAccess:
                 return None
             members = await self._members.members(group_id)
         except Exception as e:
-            log.error("Guest check failed, treating as not heard: %s", e)
+            log.error("Guest check failed, treating as not heard: %s", error_text(e))
             return None
         if members is None or self._owner not in members or g.aci not in members:
             return None
@@ -302,7 +304,7 @@ class GuestAccess:
                       if self._guests is not None else {})
             snap = await self._members.snapshot()
         except Exception as e:
-            log.error("Member lookup failed, treating groups as closed: %s", e)
+            log.error("Member lookup failed, treating groups as closed: %s", error_text(e))
             return AccessSnapshot(self._owner, {}, None)
         return AccessSnapshot(self._owner, guests, snap)
 

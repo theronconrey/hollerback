@@ -29,6 +29,20 @@ jobs:
       # hosted runners disable; they run on developer machines and Fedora CI.
       - run: uv run pytest -q -k "not (test_sandbox_real or real_bwrap or sandbox_net_real or test_sandbox_filter_proof or test_sandbox_net_tamper or test_sandbox_vsock or userns)"
 
+  # `test` uses uv.lock; an install from PyPI gets the newest versions
+  # pyproject.toml allows. This job runs the same tests against those.
+  newest-deps:
+    runs-on: ubuntu-latest
+    permissions: { contents: read }
+    steps:
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v6
+      - uses: astral-sh/setup-uv@7de2e473a0ea5c3b2a3b86fc1e446248e4d499fb # v6
+      - run: uv venv --python 3.12
+      - run: uv pip install --upgrade -e . --group dev
+      - run: uv pip list
+      # --no-sync: uv run would put the lock's versions back
+      - run: uv run --no-sync pytest -q -k "not (test_sandbox_real or real_bwrap or sandbox_net_real or test_sandbox_filter_proof or test_sandbox_net_tamper or test_sandbox_vsock or userns)"
+
   # Optional integrations/pi checks. Not part of the default package or the
   # required test path; runs only when the integration changes.
   pi-integration:

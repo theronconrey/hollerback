@@ -704,6 +704,30 @@ emphasis pass through untouched. See `src/hollerback/signal_lint.py`. Extra
 owner-specific style guidance can be appended via `signal.style_prompt` in
 `config.yaml` (rendered into the tool description).
 
+## Logs
+
+No log line at any level holds message text (inbound, sent, an agent's reply,
+a permission prompt's title or input) or a whole phone number (G10.1,
+`logsafe.py`). Log a text's length and a person as `mask(number or aci)`;
+never `%s`/`%r` of an exception or `log.exception`, but:
+
+- from an agent or the libraries that talk to it: `agent_error(e)`, the type
+  and JSON-RPC code. It can quote any earlier message, so there is nothing to
+  compare with. Our own exceptions whose text is only our wording, settings
+  and paths take the `LogSafe` mixin and are shown in full.
+- from handling a text we know (signal-cli, a file): `error_text(e, <that
+  text>)`, which masks numbers and gives only the type if the error quotes the
+  text, also escaped by repr or JSON.
+- unexpected: `trace(e)`, types and frames without messages (causes and
+  ExceptionGroup members too).
+
+A group's name goes through `_logged_name` (`guest_requests.scrub`).
+`quiet_libraries()` covers the MCP and ACP SDKs, sse_starlette, websockets
+and uvicorn; it runs in `build_mcp_server` and before an agent is spawned. An
+agent's stderr is always our pipe (the ACP SDK's default changed to our own
+stderr in 1.2), logged at DEBUG in full until the process's first prompt and
+by length after it. ACIs, group ids and group names may be logged.
+
 ## Inbound flow
 
 - Trusted inbound messages are buffered in `MessageBuffer` (in-memory, keyed by ACI, 500 messages per sender, 1000 senders) and the sender gets a read receipt.

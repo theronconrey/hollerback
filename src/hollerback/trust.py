@@ -17,6 +17,7 @@ import logging
 
 from .config import DM_POLICIES as POLICIES
 from .config import is_e164
+from .logsafe import mask
 from .pairing import PairingStore
 
 log = logging.getLogger(__name__)
@@ -45,7 +46,7 @@ class TrustPolicy:
             removed = self.pairing.drop_approvals(self._allowed)
             if removed:
                 log.info("Removed %d pairing approval(s) duplicated in access.allowed_users "
-                         "(trusted via config instead): %s", len(removed), ", ".join(removed))
+                         "(trusted via config instead): %s", len(removed), ", ".join(mask(n) for n in removed))
 
     def observe(self, aci: str, number: str | None, dm: bool) -> None:
         """Record what an incoming message shows about who holds a listed

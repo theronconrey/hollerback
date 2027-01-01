@@ -35,6 +35,7 @@ from .agents import (AgentRegistry, Standing, agent_answers, agent_hears, conver
                      scope_classes, standing)
 from .channel_typing import GROUP_PREFIX
 from .config import AgentEntry
+from .logsafe import error_text, mask, quiet_libraries
 from .signal_lint import detect_structural_markdown
 
 
@@ -181,6 +182,7 @@ def build_mcp_server(
     if not agents:
         raise ValueError(
             "mcp.agents is empty: refusing to run the MCP server without authentication")
+    quiet_libraries()  # the MCP SDK logs whole requests at DEBUG
     mode = "single" if len(agents) == 1 else "multi"
 
     @asynccontextmanager
@@ -359,7 +361,7 @@ def build_mcp_server(
         try:
             return await asyncio.to_thread(groups.ids)
         except Exception as e:
-            log.error("Cannot read trusted groups, treating none as trusted: %s", e)
+            log.error("Cannot read trusted groups, treating none as trusted: %s", error_text(e))
             return frozenset()
 
     async def _classifier(msgs: list[dict]):
@@ -500,7 +502,7 @@ def build_mcp_server(
         try:
             names = {g["id"]: g["name"] for g in await signal_client.list_groups()}
         except Exception as e:
-            log.warning("Cannot list group names from signal-cli: %s", e)
+            log.warning("Cannot list group names from signal-cli: %s", error_text(e))
         return [{"group_id": gid, "name": names.get(gid)} for gid in sorted(ids)]
 
     send_description = _SEND_DESCRIPTION
@@ -547,7 +549,7 @@ def build_mcp_server(
             await send()
             if channel_typing is not None and reply:
                 channel_typing.replied(conversation, newest)
-            log.info("MCP → Signal %s: %r (%s)", label, message[:80], sent_as)
+            log.info("MCP → Signal %s: %d characters (%s)", label, len(message), sent_as)
             return {"success": True, "error": None}
         except httpx.TimeoutException:
             # signal-cli may still deliver it: say so, so the agent doesn't
@@ -559,7 +561,7 @@ def build_mcp_server(
                 "signal-cli did not confirm the send in time; the message may still have "
                 "been delivered, so check before sending it again")}
         except Exception as e:
-            log.error("MCP send failed: %s (%s)", e, sent_as)
+            log.error("MCP send failed: %s (%s)", error_text(e, message), sent_as)
             return {"success": False, "error": str(e) or type(e).__name__}
 
     async def _send(agent: AgentEntry, answering, phone_number: str, message: str,
@@ -589,7 +591,7 @@ def build_mcp_server(
                 ),
             }
         if contact is None:
-            log.info("MCP send_signal_message refused: %s is not a trusted contact", phone_number)
+            log.info("MCP send_signal_message refused: %s is not a trusted contact", mask(phone_number))
             return {
                 "success": False,
                 "error": (
@@ -602,7 +604,7 @@ def build_mcp_server(
         # no aci: a listed number whose account isn't known yet
         classes = conversation_classes(owner, account=contact["aci"])
         return await _deliver(lambda: signal_client.send(target, message),
-                              contact["number"] or target, message, target.lower(),
+                              mask(contact["number"] or target), message, target.lower(),
                               _as(agent, classes), reply)
 
     from mcp.server.transport_security import TransportSecurityMiddleware
