@@ -251,7 +251,7 @@ def test_gate_check_prints_only_this_runs_receipt_in_base64(tmp_path: Path, comm
         cwd=tmp_path, env={"PATH": "/usr/bin:/bin", "GOAL": "G9.4"},
         capture_output=True, text=True, timeout=30, check=False,
     )
-    assert proc.returncode == 0, proc.stderr
+    assert proc.returncode == 0 and proc.stderr == "", proc.stderr
     begin, *printed, end = proc.stdout.splitlines()
     assert (begin, end) == ("-----BEGIN RECEIPT BASE64 G9.4-----", "-----END RECEIPT BASE64 G9.4-----")
     assert len(printed) == (1 if added else 0)
