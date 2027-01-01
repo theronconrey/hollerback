@@ -545,3 +545,13 @@ def test_profile_fails_closed_expiry_must_be_finite(tmp_path, value):
     with pytest.raises(ValueError) as e:
         load_config(write_config(tmp_path, extra))
     assert str(e.value) == "agent.profiles.p.expires_after must be a positive, finite number of seconds"
+
+
+def test_profile_fails_closed_lines_hold_no_phone_number(tmp_path, caplog, monkeypatch):
+    p = profiles(tmp_path, EXPIRING)
+    monkeypatch.setattr(FirstUse, "_load", MagicMock(side_effect=OSError(f"no {NUMBER}")))
+    assert p.resolve(GROUP, "group") is None
+    assert NUMBER not in caplog.text and "number ending 11" in caplog.text
+    with pytest.raises(ValueError, match="profile_bindings key") as e:
+        load_config(write_config(tmp_path, {**OK, "profile_bindings": {NUMBER: "p"}}))
+    assert NUMBER not in str(e.value) and "number ending 11" in str(e.value)

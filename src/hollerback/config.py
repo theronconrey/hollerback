@@ -18,6 +18,7 @@ from typing import Literal
 import httpx
 import yaml
 
+from .logsafe import mask_numbers
 from .profiles import ACTIONS as PROFILE_ACTIONS
 from .profiles import SURFACES as PROFILE_SURFACES
 from .profiles import conversation_key, looks_like_key
@@ -745,7 +746,7 @@ def _profiles(ag: dict) -> tuple[dict[str, dict], dict[str, dict], dict[str, str
     bindings: dict[str, str] = {}
     for key, prof in bindings_raw.items():
         if not isinstance(key, str) or not looks_like_key(key.strip()):
-            raise ValueError(f"agent.profile_bindings key {key!r} must be a contact's ACI or group:<group id>")
+            raise ValueError(f"agent.profile_bindings key {mask_numbers(repr(key))} must be a contact's ACI or group:<group id>")
         if not isinstance(prof, str) or prof not in profiles:
             raise ValueError(f"agent.profile_bindings.{key!r} must name a profile from agent.profiles")
         key = conversation_key(key)

@@ -356,6 +356,93 @@ async def test_owner_group_opt_in_opening_a_session_ends_when_setting_its_mode_h
     assert backend._store.get(backend._shared_key, GROUP) is None
 
 
+async def test_owner_group_opt_in_a_switch_by_the_agent_that_isnt_undone_ends_the_turn(backend, caplog):
+    # the agent goes to auto by itself and answers neither the switch back nor the cancel
+    backend._env["FAKE_ACP_SETMODE_HANG"] = "default"
+    await backend.start()
+    with pytest.raises(acp_stdio.PermissionModeError, match="did not end the turn"):
+        await asyncio.wait_for(backend.prompt(GROUP, "switch-hang", sender=CONTACT), 10)
+    [first] = backend.events("new_session")
+    assert [e["session"] for e in backend.events("cancel")] == [first["session"]]
+    assert first["session"] in backend._abandoned and GROUP not in backend._sessions
+    assert backend._store.get(backend._shared_key, GROUP) is None
+    assert backend._stop_turn == {} and backend._mode_fixes == {}
+    assert await asyncio.wait_for(backend.prompt(GROUP, "mode", sender=CONTACT), 15) == "default"
+    assert len(backend.events("new_session")) == 2
+
+
+async def test_owner_group_opt_in_a_turn_the_agent_ends_on_cancel_is_just_cancelled(backend):
+    backend._env["FAKE_ACP_SETMODE_HANG"] = "default"
+    await backend.start()
+    turn = asyncio.ensure_future(backend.prompt(GROUP, "hang", sender=CONTACT))
+    await until(lambda: backend._collecting)
+    backend._mode_changed(backend._sessions[GROUP], "auto")
+    assert await asyncio.wait_for(turn, 10) is None
+    assert GROUP not in backend._sessions and len(backend.events("cancel")) == 1
+
+
+async def test_owner_group_opt_in_no_turn_starts_while_a_mode_is_being_undone(backend):
+    backend._env["FAKE_ACP_SETMODE_HANG"] = "default"
+    await backend.start()
+    assert await asyncio.wait_for(backend.prompt(GROUP, "switch-fast", sender=CONTACT), 10) == "done"
+    await until(lambda: backend._mode_fixes)
+    # the next turn waits, and gets a new session instead of the one left in auto
+    assert await asyncio.wait_for(backend.prompt(GROUP, "mode", sender=CONTACT), 10) == "default"
+    assert len({e["session"] for e in backend.events("prompt")}) == 2
+
+
+async def test_owner_group_opt_in_a_cancel_while_a_mode_is_being_undone_stops_the_turn(backend):
+    await backend.start()
+    assert await asyncio.wait_for(backend.prompt(GROUP, "mode", sender=CONTACT), 10) == "default"
+    sid, undone = backend._sessions[GROUP], asyncio.Event()
+    fix = asyncio.ensure_future(undone.wait())
+    backend._mode_fixes[fix] = sid, "default"
+    turn = asyncio.ensure_future(backend.prompt(GROUP, "mode", sender=CONTACT))
+    await asyncio.sleep(0.1)
+    assert len(backend.events("prompt")) == 1
+    await backend.cancel(GROUP)
+    undone.set()
+    assert await asyncio.wait_for(turn, 10) is None
+    assert len(backend.events("prompt")) == 1
+
+
+@pytest.mark.parametrize("mode, kept", [("acceptEdits", False), ("default", True)])
+async def test_owner_group_opt_in_session_dropped_if_a_switch_to_the_owners_mode_is_under_way(backend, mode, kept):
+    await backend.start()
+    late = asyncio.ensure_future(asyncio.Event().wait())
+
+    async def check(accounts):  # while the owner's turn is being set up
+        backend._mode_fixes[late] = backend._sessions[GROUP], mode
+        return True
+    backend.set_sender_check(check)
+    assert await owner_turn(backend) == "acceptEdits"
+    late.cancel()
+    backend._mode_fixes.clear()
+    assert (GROUP in backend._sessions) is kept  # the reset was confirmed, but the switch may land after it
+
+
+async def test_owner_group_opt_in_log_lines_quote_nothing(backend, monkeypatch, tmp_path, caplog):
+    from hollerback.groups import GroupMembers
+    number = "+15550001111"
+    broken = RuntimeError(f"failed for {number}")
+    client = MagicMock(list_groups=AsyncMock(side_effect=broken))
+    backend.set_sender_check(AsyncMock(side_effect=broken))
+    await backend.start()
+    with caplog.at_level(logging.DEBUG):
+        assert await GroupMembers(client).current(GID) is None
+        assert await owner_turn(backend) == "default"
+        monkeypatch.setattr(SessionStore, "_write", MagicMock(side_effect=OSError(f"no room for {number}")))
+        with pytest.raises(acp_stdio.AgentStartError) as e:
+            await backend.prompt(GROUP, "hello", sender=GUEST)
+        await backend._remember(GROUP, "s", fresh=True)
+        monkeypatch.setattr(SessionStore, "senders", MagicMock(side_effect=OSError(f"no {number}")))
+        await backend._recall_senders(GROUP, "s")
+        monkeypatch.setattr(type(tmp_path), "read_text", MagicMock(side_effect=OSError(f"no {number}")))
+        SessionStore(tmp_path / "s.json").get("a", "g")
+    assert number not in caplog.text and number not in str(e.value)
+    assert caplog.text.count("number ending 11") == 5
+
+
 async def test_owner_group_opt_in_no_one_to_ask_or_a_failing_check_refuses(backend):
     async def broken(accounts):
         raise RuntimeError("no")

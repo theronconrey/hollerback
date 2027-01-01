@@ -37,6 +37,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Mapping
 
+from .logsafe import error_text
+
 log = logging.getLogger(__name__)
 
 SURFACES = ("dm", "group", "guest")
@@ -202,7 +204,7 @@ class TrustProfiles:
                 age = self._first_use.age(conversation_key(conversation), profile.name)
             except (OSError, ValueError) as e:
                 log.error("Can't read or record when profile %s was first used (%s): no profile for this turn",
-                          profile.name, e)
+                          profile.name, error_text(e))
                 return None
             if age > profile.expires_after:
                 log.info("Profile %s has expired for %s: no profile for this turn",

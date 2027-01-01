@@ -148,7 +148,7 @@ class SharedCwdError(LogSafe, RuntimeError):
 
 
 class PermissionModeError(LogSafe, RuntimeError):
-    """The session can't be put in a mode that asks before using tools."""
+    """The session can't be put in the mode it must be in, or it isn't known."""
 
 
 def no_new_privs(command: list[str]) -> list[str]:
@@ -321,7 +321,10 @@ class AcpStdioBackend:
         # serve with claude-acp does) gets the same answer without asking again,
         # but an allow is reused only for an identical request
         self._decided: dict[str, dict[str, tuple[str, str, bool]]] = {}
-        self._mode_fixes: set[asyncio.Task] = set()
+        # a switch the agent made itself being undone -> (session id, the mode it goes back to)
+        self._mode_fixes: dict[asyncio.Task, tuple[str, str]] = {}
+        # session id -> set to end its running turn without the agent's answer
+        self._stop_turn: dict[str, asyncio.Event] = {}
         self._stack: contextlib.AsyncExitStack | None = None
         self._conn = None
         self._proc = None
@@ -813,6 +816,8 @@ class AcpStdioBackend:
         else:
             self._turn_profile.pop(conversation, None)
         try:
+            if not await self._mode_settled(conversation):
+                return None
             sid = await self._session(conn, exited, conversation)
             if conversation in self._cancel_before_start:
                 # cancelled while the session was being opened: don't start the turn
@@ -851,9 +856,14 @@ class AcpStdioBackend:
         turn = asyncio.ensure_future(conn.prompt(
             session_id=sid, prompt=[TextContentBlock(type="text", text=text)]))
         died = asyncio.ensure_future(exited.wait())
+        self._stop_turn[sid] = asyncio.Event()
+        stopped = asyncio.ensure_future(self._stop_turn[sid].wait())
         try:
-            await asyncio.wait({turn, died}, return_when=asyncio.FIRST_COMPLETED)
+            await asyncio.wait({turn, died, stopped}, return_when=asyncio.FIRST_COMPLETED)
             if not turn.done():
+                if stopped.done():
+                    raise PermissionModeError("the agent changed its session's mode, did not change it back "
+                                              "and did not end the turn when it was cancelled")
                 raise AgentExited("the agent process exited during the turn")
             try:
                 resp = turn.result()
@@ -862,6 +872,8 @@ class AcpStdioBackend:
                 raise AgentExited("the connection to the agent closed during the turn") from e
         finally:
             died.cancel()
+            stopped.cancel()
+            self._stop_turn.pop(sid, None)
             if not turn.done():
                 turn.cancel()
             if not turn.done() and not exited.is_set():
@@ -918,7 +930,7 @@ class AcpStdioBackend:
             try:
                 await asyncio.to_thread(self._store.set, self._key_for(conversation), conversation, sid, fresh)
             except OSError as e:
-                log.warning("Could not save the agent session for %s: %s", conversation, e)
+                log.warning("Could not save the agent session for %s: %s", conversation, error_text(e))
 
     async def _note_sender(self, conversation: str, sid: str, sender: str | None) -> None:
         """G10.2: before a group's turn, record whose it is, on disk too: what
@@ -936,7 +948,8 @@ class AcpStdioBackend:
                 await asyncio.to_thread(self._store.add_sender, self._key_for(conversation), conversation,
                                         sid, account)
             except OSError as e:
-                raise RuntimeError(f"could not record whose turn this is in the session file ({e})") from e
+                raise AgentStartError(
+                    f"could not record whose turn this is in the session file ({agent_error(e)})") from e
         if known is not None:
             known.add(account)
 
@@ -953,7 +966,7 @@ class AcpStdioBackend:
             ok = self._sender_check is not None and await self._sender_check(frozenset(known))
         except Exception as e:
             log.error("Could not check who has written in the session of %s (%s): the owner's turn asks",
-                      conversation[:16], e)
+                      conversation[:16], error_text(e))
             return False
         if not ok:
             log.info("The owner's turn in %s asks as usual: its session has taken a turn from someone "
@@ -1060,7 +1073,7 @@ class AcpStdioBackend:
         try:
             known = await asyncio.to_thread(self._store.senders, self._key_for(conversation), conversation, sid)
         except OSError as e:
-            log.warning("Could not read who has written in session %s: %s", sid, e)
+            log.warning("Could not read who has written in session %s: %s", sid, error_text(e))
             return
         if known is not None:
             self._senders[sid] = set(known)
@@ -1096,8 +1109,9 @@ class AcpStdioBackend:
         try:
             await asyncio.wait_for(conn.set_session_mode(session_id=sid, mode_id=owner_mode), MODE_TIMEOUT)
         except asyncio.TimeoutError as e:
-            self._abandon_owner_mode(sid, conversation)
-            raise RuntimeError("the agent did not answer when its session was put in the owner's mode") from e
+            self._abandon_session(sid, conversation)
+            raise PermissionModeError(
+                "the agent did not answer when its session was put in the owner's mode") from e
         except BaseException:
             await self._leave_owner_mode(conn, sid, conversation)  # whatever mode it is in now
             raise
@@ -1116,15 +1130,16 @@ class AcpStdioBackend:
         restored = False
         try:
             await asyncio.wait_for(conn.set_session_mode(session_id=sid, mode_id=own_mode), MODE_TIMEOUT)
-            restored = True
+            # a switch back to the owner's mode still under way could land after this
+            restored = not any(s == sid and mode != own_mode for s, mode in self._mode_fixes.values())
         except Exception as e:
             log.error("Could not put session %s back in mode %r after the owner's turn (%s)", sid, own_mode,
                       agent_error(e))
         finally:
             if not restored:
-                self._abandon_owner_mode(sid, conversation)
+                self._abandon_session(sid, conversation)
 
-    def _abandon_owner_mode(self, sid: str, conversation: str) -> None:
+    def _abandon_session(self, sid: str, conversation: str | None) -> None:
         """The session's mode isn't known: never use it again. Not async, as
         this must also hold while the turn is being cancelled."""
         if self._sessions.get(conversation) == sid:
@@ -1132,7 +1147,7 @@ class AcpStdioBackend:
         self._conversation_of.pop(sid, None)
         self._opened_with.pop(sid, None)
         self._abandoned.add(sid)
-        log.warning("Session %s may still be in the owner's mode: it will not be reused", sid)
+        log.warning("Session %s may be in a mode it must not be in: it will not be reused", sid)
 
     async def _set_mode(self, conn, resp, conversation: str) -> None:
         """Put a new or reopened session in its conversation's mode before its
@@ -1175,29 +1190,49 @@ class AcpStdioBackend:
             return
         log.warning("Agent switched session %s to mode %r; setting it back to %r", session_id, mode, wanted)
         fix = asyncio.ensure_future(self._restore_mode(self._conn, session_id, wanted))
-        self._mode_fixes.add(fix)
-        fix.add_done_callback(self._mode_fixes.discard)
+        self._mode_fixes[fix] = session_id, wanted
+        fix.add_done_callback(lambda done: self._mode_fixes.pop(done, None))
+
+    async def _mode_settled(self, conversation: str) -> bool:
+        """Before a turn: wait until a switch the agent made in this session is
+        undone, or the session dropped (_restore_mode), so no turn starts in a
+        mode nobody confirmed. False if the turn was cancelled meanwhile."""
+        sid = self._sessions.get(conversation)
+        fixes = {fix for fix, (s, _) in self._mode_fixes.items() if s == sid}
+        if not fixes:
+            return True
+        self._cancel_requested.discard(sid)  # an earlier turn's
+        await asyncio.wait(fixes)
+        return not (sid in self._cancel_requested and self._sessions.get(conversation) == sid)
 
     async def _restore_mode(self, conn, session_id: str, wanted: str) -> None:
+        """If the agent doesn't confirm it within MODE_TIMEOUT: cancel the
+        running turn and never use the session again. session/cancel only asks
+        the agent; a turn it hasn't ended MODE_TIMEOUT later fails here, and
+        what it still does in that session is out of our hands (its requests
+        are refused). The process is not killed: it serves other
+        conversations too."""
         try:
-            await conn.set_session_mode(session_id=session_id, mode_id=wanted)
+            await asyncio.wait_for(conn.set_session_mode(session_id=session_id, mode_id=wanted), MODE_TIMEOUT)
             return
         except Exception as e:
             log.error("Could not set session %s back to %r (%s): dropping the session", session_id, wanted, agent_error(e))
         # fail closed: stop the turn and forget the session, so the next
         # message starts a new one in the prompting mode
-        conversation = self._conversation_of.pop(session_id, None)
-        if conversation is not None and self._sessions.get(conversation) == session_id:
-            del self._sessions[conversation]
+        conversation = self._conversation_of.get(session_id)
+        stop = self._stop_turn.get(session_id)  # the running turn's, if any
+        self._abandon_session(session_id, conversation)
         if conversation is not None:
             await self._forget(conversation, session_id)
         self._cancel_requested.add(session_id)
         for task in list(self._asking.get(session_id, ())):
             task.cancel()
         try:
-            await conn.cancel(session_id=session_id)
+            await asyncio.wait_for(conn.cancel(session_id=session_id), MODE_TIMEOUT)
         except Exception as e:
             log.warning("Cancel after a failed mode reset also failed: %s", agent_error(e))
+        if stop is not None:
+            asyncio.get_running_loop().call_later(MODE_TIMEOUT, stop.set)  # nothing if the turn has ended
 
     def set_permission_callback(self, ask_permission: PermissionCallback | None) -> None:
         self._ask_permission = ask_permission

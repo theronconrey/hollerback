@@ -645,6 +645,12 @@ reply, and `clear_all` runs when the last `/events` stream closes.
   switch into the owner's mode timed out, without a reset (the switch could
   land after it), and that turn fails. `_set_mode` has the same timeout: a
   resumed session is then forgotten for a new one, a new one fails the turn.
+  So has `_restore_mode` (the agent switched by itself): unconfirmed, the
+  session is abandoned and `session/cancel` sent; a turn not ended
+  `MODE_TIMEOUT` later is failed here (`_stop_turn`), the process is not
+  killed. `_mode_fixes` holds the restores under way: no turn starts in that
+  session before they end (`_mode_settled`), and `_leave_owner_mode` abandons
+  a session that has one to another mode than its own.
   Don't decide from
   the mode the agent reported at creation: claude-agent-acp starts in
   `default`.

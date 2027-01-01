@@ -15,6 +15,9 @@ The prompt text picks the behaviour:
   "write-hang" ask permission and wait for the answer however long it takes
   "mode"       reply with the session's current mode
   "switch"     switch its own mode to auto (current_mode_update), wait, reply the mode
+  "switch-hang" switch its own mode to auto and then never answer or end the
+               turn, session/cancel or not
+  "switch-fast" switch its own mode to auto and end the turn at once
   "long"       ask permission for a Bash command padded past what a prompt shows
   "ask-twice"  ask permission twice for the same tool call, reply with both answers
   "ask-late"   reply, then ask permission after the turn has ended
@@ -425,6 +428,15 @@ class FakeAgent:
                 session_update="current_mode_update", current_mode_id="auto"))
             await asyncio.sleep(0.5)
             await self._say(session_id, self.modes[session_id])
+            return PromptResponse(stop_reason="end_turn")
+        if text in ("switch-hang", "switch-fast"):
+            from acp.schema import CurrentModeUpdate
+            self.modes[session_id] = "auto"
+            await self.conn.session_update(session_id=session_id, update=CurrentModeUpdate(
+                session_update="current_mode_update", current_mode_id="auto"))
+            if text == "switch-hang":
+                await asyncio.Event().wait()
+            await self._say(session_id, "done")
             return PromptResponse(stop_reason="end_turn")
         if text == "long":
             resp = await self.conn.request_permission(

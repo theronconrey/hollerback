@@ -220,5 +220,6 @@ class GroupMembers:
                 return None
             return frozenset(m["aci"] for m in group.get("members") or ())
         except Exception as e:
-            log.warning("Cannot list group members from signal-cli, the owner's group turn will ask: %s", e)
+            log.warning("Cannot list group members from signal-cli, the owner's group turn will ask: %s",
+                        error_text(e))
             return None
