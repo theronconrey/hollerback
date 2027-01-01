@@ -284,7 +284,7 @@ class SignalClient:
         """Wait for a lookup that is running now (at most OWN_ACI_TIMEOUT), so
         a message that came in right after the stream opened is judged with
         its result. Returns at once if none is, known or not."""
-        if self.own_aci is None and self._aci_lookup is not None and not self._aci_lookup.done():
+        if self._aci_lookup is not None and not self._aci_lookup.done():
             await asyncio.wait({self._aci_lookup})
 
     async def send(self, recipient: str, message: str) -> int:

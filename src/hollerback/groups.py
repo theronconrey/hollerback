@@ -133,7 +133,7 @@ def _render_mentions(text: str, spans: tuple, own_aci: str | None) -> str:
     out = parts[0]
     for part in parts[1:]:
         before, after = out.rstrip(" \t"), part.lstrip(" \t")
-        if not before or before[-1] in "\r\n":
+        if not before or before[-1] == "\n":
             out += after  # the start of a line: its indentation stays
         elif after and after[0] in "\r\n":
             out = before + after

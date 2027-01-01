@@ -245,6 +245,17 @@ async def test_turns_061_reassigned_nothing_is_sent_while_it_is_cancelled(world)
     assert await w.answered(OTHER, "hello again")
 
 
+async def test_turns_061_reassigned_never_without_anyone_to_ask():
+    fake, reply = FakeBackend(hold=True), AsyncMock()
+    r = AgentRouter(fake, reply, progress_after=0)
+    r.submit("g", "one")
+    await asyncio.sleep(5 * T)
+    fake.release("g", "one")
+    await until(lambda: r._conversations["g"].worker is None)
+    assert fake.cancels == [] and reply.await_args.args == ("g", "echo: one")
+    await r.stop()
+
+
 async def test_turns_061_reassigned_during_the_owner_lookup_starts_no_turn():
     fake, looking, go, given = FakeBackend(), asyncio.Event(), asyncio.Event(), []
 
@@ -452,7 +463,7 @@ class SignalCli:
 
     def __init__(self, answer, *events):
         self.answer, self.events, self.up = answer, list(events), True
-        self.lookups, self.streams, self.go, self.end = 0, 0, asyncio.Event(), asyncio.Event()
+        self.broken, self.lookups, self.streams, self.go, self.end = False, 0, 0, asyncio.Event(), asyncio.Event()
         self.client = SignalClient(GATEWAY)
         self.client._client = httpx.AsyncClient(transport=httpx.MockTransport(self.handle))
 
@@ -475,6 +486,8 @@ class SignalCli:
         return httpx.Response(200, json={"result": answer})
 
     async def stream(self):
+        if self.broken:
+            raise httpx.ReadError("")
         for e in self.events:
             yield f"event:receive\ndata:{json.dumps(e)}\n\n".encode()
         await self.end.wait()
@@ -556,8 +569,12 @@ async def test_turns_061_own_aci_backs_off_whatever_the_stream_does(signal_cli, 
     for _ in range(4):
         await s.listen([])
     await until(lambda: len(delays) == 8)
-    for _ in range(4):
-        await s.listen([])
+    for s.broken in (False, True, True, False):  # ended, or broken off: signal-cli was there
+        try:
+            await s.listen([])
+        except httpx.ReadError:
+            pass
+        await asyncio.wait_for(s.client.own_aci_settled(), 5)
     assert delays == [5, 10, 20, 40, 60, 60, 60, 60] and s.streams == 8
     assert s.lookups == 8  # none of the reconnects added one
 
@@ -571,10 +588,22 @@ async def test_turns_061_own_aci_looked_up_at_once_when_signal_cli_is_back(signa
     s.up = False
     with pytest.raises(httpx.ConnectError):
         await s.listen([])
-    s.up, s.answer = True, s.KNOWN
+    s.up, s.client._aci_delay = True, 60.0
+    first = s.client._aci_timer
     await s.listen([])
-    await until(lambda: s.client.own_aci == OWN_ACI)
-    assert s.lookups == 2 and s.client._aci_timer.cancelled()
+    await until(lambda: s.lookups == 2 and s.client._aci_timer is not first)
+    assert first.cancelled()
+    assert s.client._aci_timer.when() - asyncio.get_running_loop().time() > LONG / 2  # from the first delay again
+
+
+async def test_turns_061_own_aci_known_at_start_is_not_looked_up_again(signal_cli):
+    s = signal_cli(SignalCli.KNOWN)
+    assert await s.client.fetch_own_aci() == OWN_ACI
+    s.end.set()
+    for _ in range(3):
+        await s.listen([])
+        assert s.client._aci_lookup is None
+    assert s.lookups == 1
 
 
 async def test_turns_061_own_aci_close_ends_the_lookups(signal_cli):
@@ -594,6 +623,13 @@ async def test_turns_061_own_aci_close_ends_the_lookups(signal_cli):
     n = s.lookups
     await asyncio.sleep(5 * T)
     assert s.lookups == n
+    # closed between a lookup's end and its callback
+    s.client._aci_timer, s.client._aci_lookup = None, signal_cli.task(asyncio.sleep(0))
+    ended = s.client._aci_lookup
+    await asyncio.wait({ended})
+    s.client._stop_aci_lookup()
+    s.client._own_aci_looked_up(ended)
+    assert s.client._aci_timer is None
 
 
 @pytest.mark.parametrize("found", [True, False])
@@ -644,6 +680,7 @@ async def test_turns_061_own_aci_a_mention_waiting_at_the_first_start_is_heard(
 @pytest.mark.parametrize("sent,spans,text", [
     ("to @ can", "o", "to can"),
     ("to  @  can", "o", "to can"),
+    ("to\t@\tcan", "o", "to can"),
     ("a @ @ b", "oo", "a b"),
     ("a @ @b", "oo", "a b"),
     ("a@ @b", "oo", "a b"),
