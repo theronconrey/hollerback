@@ -46,10 +46,15 @@ def env(tmp_path, monkeypatch):
 
         def backend(self, owner=OWNER, owner_mode="acceptEdits", mode=None, shared=True):
             self.cwd.mkdir(exist_ok=True)
-            return AcpStdioBackend([sys.executable, FAKE], cwd=self.cwd, inherit_env=ENV,
-                                   permission_mode=mode, owner_permission_mode=owner_mode,
-                                   owner=owner, shared_cwd=self.shared if shared else None,
-                                   session_store=self.store, namespace="+10000000000")
+            b = AcpStdioBackend([sys.executable, FAKE], cwd=self.cwd, inherit_env=ENV,
+                                permission_mode=mode, owner_permission_mode=owner_mode,
+                                owner=owner, shared_cwd=self.shared if shared else None,
+                                session_store=self.store, namespace="+10000000000")
+
+            async def contacts_only(accounts):  # the gateway's part (G10.2)
+                return accounts <= {OWNER, CONTACT}
+            b.set_sender_check(contacts_only)
+            return b
     return Env()
 
 
@@ -576,11 +581,11 @@ async def test_owner_group_mode_owner_turn_gets_owner_mode_for_that_turn_only(en
     b = env.backend()
     await b.start()
     try:
-        assert await turn(b, GROUP, "mode", ) == "default"
+        assert await asyncio.wait_for(b.prompt(GROUP, "mode", sender=CONTACT), 30) == "default"
         # the owner's turn in an all-trusted group runs in the owner's mode
         assert await asyncio.wait_for(b.prompt(GROUP, "mode", sender=OWNER, owner_turn=True), 30) == "acceptEdits"
         # and the session goes back to the group's prompting mode afterwards
-        assert await turn(b, GROUP, "mode") == "default"
+        assert await asyncio.wait_for(b.prompt(GROUP, "mode", sender=CONTACT), 30) == "default"
         # a non-owner sender in the same group never gets the owner's mode
         assert await asyncio.wait_for(b.prompt(GROUP, "mode", sender=CONTACT, owner_turn=False), 30) == "default"
     finally:
@@ -611,7 +616,7 @@ async def test_owner_group_mode_restored_when_the_session_started_in_its_own_mod
     b = env.backend()
     await b.start()
     try:
-        assert await turn(b, GROUP, "mode") == "default"
+        assert await asyncio.wait_for(b.prompt(GROUP, "mode", sender=CONTACT), 30) == "default"
         assert await asyncio.wait_for(b.prompt(GROUP, "mode", sender=OWNER, owner_turn=True), 30) == "acceptEdits"
         assert await asyncio.wait_for(b.prompt(GROUP, "mode", sender=CONTACT), 30) == "default"
         assert [e["mode"] for e in env.events("set_mode")] == ["acceptEdits", "default"]

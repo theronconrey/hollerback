@@ -31,7 +31,7 @@ class TrustPolicy:
         pairing: PairingStore | None = None,
     ) -> None:
         if policy not in POLICIES:
-            raise ValueError(f"access.dm_policy must be one of {', '.join(POLICIES)}, got {policy!r}")
+            raise ValueError(f"access.dm_policy must be one of {', '.join(POLICIES)}")
         if policy == "pairing" and pairing is None:
             raise ValueError("dm_policy 'pairing' needs a PairingStore")
         self.policy = policy

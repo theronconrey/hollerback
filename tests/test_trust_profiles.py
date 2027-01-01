@@ -416,3 +416,148 @@ async def test_private_turn_reply_goes_to_the_owner_and_the_mark_ends_with_the_t
     await g._send_agent_reply(GROUP, "hello all")
     g._signal.send_group.assert_called_once_with(GID, "hello all")
     g._signal.send.assert_called_once()
+
+
+# ── G10.2: what can't be right is no profile ─────────────────────────────────
+
+NUMBER = "+15550001111"
+STRANGER = "dddddddd-0000-4000-8000-000000000004"
+EXPIRING = {"family": {**PROFILES["family"], "expires_after": 60}}
+
+
+async def test_profile_fails_closed_group_surface_needs_a_contact_in_their_own_right(tmp_path):
+    bindings = {GROUP: "all"}
+    three = {"all": {"servers": ["calendar"]}}
+
+    def gw(policy, **kw):
+        store = GuestStore(tmp_path / "guests.json")
+        store.add(GUEST, None, "read")
+        g = Gateway(signal_account=ACCOUNT, pairing_path=tmp_path / "p.json", dm_policy=policy, owner=OWNER,
+                    trusted_groups=TrustedGroups(None, [GID]), guests=store,
+                    profiles=TrustProfiles(CATALOG, three, bindings), **kw)
+        g._signal = signal_mock()
+        return g
+    # dm_policy open: everyone is heard in a trusted group, which makes nobody a contact
+    g = gw("open", allowed_users=[NUMBER])
+    assert await g._group_role(GID, STRANGER, None) == "contact"
+    assert await g._profile_surface(GROUP, STRANGER) is None
+    assert await g._profile_for(GROUP, STRANGER) is None
+    assert await g._profile_surface(GROUP, OWNER) == "group"
+    assert await g._profile_surface(GROUP, GUEST) == "guest"  # still what they are
+    assert await g._profile_surface(GROUP, CONTACT) is None
+    g._trust.observe(CONTACT, NUMBER, dm=True)  # the account holding a listed number is one
+    assert await g._profile_surface(GROUP, CONTACT) == "group"
+    # a DM's too: bound, but let in only because everyone is
+    bindings.update({STRANGER: "all", CONTACT: "all"})
+    g = gw("open", allowed_users=[NUMBER])
+    assert await g._profile_for(STRANGER, STRANGER) is None
+    g._trust.observe(CONTACT, NUMBER, dm=True)  # as intake does with the DM itself
+    assert (await g._profile_for(CONTACT, CONTACT)).name == "all"
+    # paired: a contact
+    g = gw("pairing")
+    g._pairing.approve(g._pairing.request_code(CONTACT, None))
+    assert await g._profile_surface(GROUP, CONTACT) == "group"
+    assert await g._profile_surface(GROUP, STRANGER) is None
+    # a trust lookup that fails: no profile
+    g._trust.is_contact = MagicMock(side_effect=OSError("no"))
+    assert await g._profile_for(GROUP, CONTACT) is None
+
+
+@pytest.mark.parametrize("entry", [
+    "null", "[]", '"family"', '{"profile": "family"}', '{"first_use": 1}', '{"profile": 5, "first_use": 1}',
+    '{"profile": "family", "first_use": null}', '{"profile": "family", "first_use": true}',
+    '{"profile": "family", "first_use": "1"}', '{"profile": "family", "first_use": NaN}',
+    '{"profile": "family", "first_use": Infinity}', '{"profile": "family", "first_use": -Infinity}',
+    '{"profile": "family", "first_use": 51}',                 # in the future: the clock was set back
+    '{"profile": "family", "first_use": 1' + "0" * 400 + "}",
+    '{"profile": "family", "first_use": -1' + "0" * 400 + "}",
+])
+def test_profile_fails_closed_on_a_first_use_entry_that_cant_be_right(tmp_path, caplog, entry):
+    path = tmp_path / "first-use.json"
+    text = '{"%s": %s}' % (GROUP, entry)
+    path.write_text(text)
+    p = profiles(tmp_path, EXPIRING, clock=lambda: 50.0)  # not yet expired, were it 0 or 1
+    with caplog.at_level("INFO"):
+        assert p.resolve(GROUP, "group") is None
+    assert len(caplog.records) == 1
+    assert path.read_text() == text  # not taken for a first use
+    assert p.resolve(CONTACT, "dm") is not None  # another binding's entry is its own
+
+
+def test_profile_fails_closed_expired_stays_expired_when_the_clock_is_set_back(tmp_path):
+    now = [1000.0]
+    p = profiles(tmp_path, EXPIRING, clock=lambda: now[0])
+    assert p.resolve(GROUP, "group") is not None
+    now[0] = 2000.0
+    assert p.resolve(GROUP, "group") is None
+    now[0] = 500.0
+    assert p.resolve(GROUP, "group") is None
+
+
+@pytest.mark.parametrize("one_object", [True, False])
+def test_profile_fails_closed_first_uses_at_once_all_keep_their_record(tmp_path, monkeypatch, one_object):
+    import threading
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+    load = FirstUse._load
+
+    def slow(self):  # the window between reading the file and writing it back
+        data = load(self)
+        time.sleep(0.02)
+        return data
+    monkeypatch.setattr(FirstUse, "_load", slow)
+    path, n = tmp_path / "first-use.json", 8
+    shared = FirstUse(path)
+    together = threading.Barrier(n)
+
+    def use(i):
+        first_use = shared if one_object else FirstUse(path)
+        together.wait()
+        return first_use.age(f"conversation-{i}", "family")
+    with ThreadPoolExecutor(n) as pool:
+        assert list(pool.map(use, range(n))) == [0.0] * n
+    assert set(json.loads(path.read_text())) == {f"conversation-{i}" for i in range(n)}
+
+
+@pytest.mark.parametrize("extra", [
+    {"profiles": {"p": {"servers": [{"name": "c", "command": "x", "env": {"T": SECRET}}]}}},
+    {"profiles": {"p": {"servers": {"c": {"env": {"T": SECRET}}}}}},
+    {"profiles": {"p": {"servers": [SECRET]}}},
+    {"profiles": {"p": {"surfaces": [{"env": {"T": SECRET}}]}}},
+    {"profiles": {"p": {"tools": {"mcp__c": {"env": {"T": SECRET}}}}}},
+    {"profiles": {"p": {"tools": [SECRET]}}},
+    {"profiles": {"p": {"expires_after": SECRET}}},
+    {"profiles": {"p": SECRET}},
+    {"profiles": SECRET},
+    {"profile_bindings": {CONTACT: {"servers": [{"env": {"T": SECRET}}]}}},
+    {"profile_bindings": {CONTACT: SECRET}},
+    {"profile_bindings": [SECRET]},
+    {"mcp_catalog": SECRET},
+    {"mcp_catalog": {"c": SECRET}},
+    {"mcp_catalog": {"c": {"command": ["x", SECRET]}}},
+    {"mcp_catalog": {"c": {"url": [SECRET]}}},
+    {"mcp_catalog": {"c": {"command": "x", "env": {"T": [SECRET]}}}},
+    {"mcp_catalog": {"c": {"url": "https://example.test", "headers": [SECRET]}}},
+])
+def test_profile_fails_closed_config_errors_never_show_a_value(tmp_path, extra):
+    with pytest.raises(ValueError, match="^agent[.]") as e:
+        load_config(write_config(tmp_path, {"mcp_catalog": CATALOG, **extra}))
+    assert SECRET not in str(e.value)
+
+
+@pytest.mark.parametrize("value", [float("nan"), float("inf"), float("-inf"), 10 ** 400])
+def test_profile_fails_closed_expiry_must_be_finite(tmp_path, value):
+    extra = {"mcp_catalog": CATALOG, "profiles": {"p": {"servers": ["calendar"], "expires_after": value}}}
+    with pytest.raises(ValueError) as e:
+        load_config(write_config(tmp_path, extra))
+    assert str(e.value) == "agent.profiles.p.expires_after must be a positive, finite number of seconds"
+
+
+def test_profile_fails_closed_lines_hold_no_phone_number(tmp_path, caplog, monkeypatch):
+    p = profiles(tmp_path, EXPIRING)
+    monkeypatch.setattr(FirstUse, "_load", MagicMock(side_effect=OSError(f"no {NUMBER}")))
+    assert p.resolve(GROUP, "group") is None
+    assert NUMBER not in caplog.text and "number ending 11" in caplog.text
+    with pytest.raises(ValueError, match="profile_bindings key") as e:
+        load_config(write_config(tmp_path, {**OK, "profile_bindings": {NUMBER: "p"}}))
+    assert NUMBER not in str(e.value) and "number ending 11" in str(e.value)

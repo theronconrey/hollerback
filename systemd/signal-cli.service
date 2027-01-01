@@ -1,14 +1,18 @@
-# Reference unit for signal-cli in HTTP daemon mode.
-# Install as a template unit: signal-cli@.service
-# Enable for a specific account: systemctl --user enable --now signal-cli@+1XXXXXXXXXX
-#
-# Systemd escapes '+' in instance names — use the literal E.164 number when
-# enabling; systemd handles the escaping automatically.
+# User unit for signal-cli in HTTP daemon mode, installed as a template:
+# signal-cli@.service, one instance per phone number.
 #
 # To install:
+#   mkdir -p ~/.config/systemd/user
 #   cp signal-cli.service ~/.config/systemd/user/signal-cli@.service
 #   systemctl --user daemon-reload
 #   systemctl --user enable --now signal-cli@+1XXXXXXXXXX
+#
+# Use the number as it is, with its +. systemd escapes the + in the unit's name
+# (signal-cli@\x2b1XXXXXXXXXX.service), so this file uses %I, the unescaped
+# name: with %i signal-cli would be given \x2b1XXXXXXXXXX as its account.
+#
+# ExecStart needs signal-cli's full path: change it if yours is not at
+# /usr/bin/signal-cli (`command -v signal-cli` shows it).
 #
 # The --http address must match daemon.signal_cli_host / daemon.signal_cli_port
 # in ~/.config/hollerback/config.yaml (default 127.0.0.1:8080). To change it,
@@ -16,13 +20,13 @@
 # editing this file. Keep it on loopback: the HTTP API has no authentication.
 
 [Unit]
-Description=signal-cli daemon (HTTP mode) for %i
+Description=signal-cli daemon (HTTP mode) for %I
 After=network-online.target
 Wants=network-online.target
 
 [Service]
 Type=simple
-ExecStart=/usr/bin/signal-cli --account %i daemon --http 127.0.0.1:8080
+ExecStart=/usr/bin/signal-cli --account %I daemon --http 127.0.0.1:8080
 Restart=on-failure
 RestartSec=5s
 StandardOutput=journal

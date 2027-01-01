@@ -22,16 +22,22 @@ The catalog holds credentials: nothing here logs or prints a server's config.
 
 from __future__ import annotations
 
+import contextlib
+import fcntl
 import hashlib
 import json
 import logging
+import math
 import os
 import re
 import tempfile
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Mapping
+
+from .logsafe import error_text
 
 log = logging.getLogger(__name__)
 
@@ -89,12 +95,30 @@ class FirstUse:
     """When each binding's profile was first used, on disk so that
     `expires_after` survives a restart. One JSON object:
     {conversation: {"profile": name, "first_use": unix seconds}}. A binding
-    moved to another profile starts again."""
+    moved to another profile starts again. An entry that is there but can't be
+    right is an error, never a first use: it would revive an expired profile."""
 
     def __init__(self, path: Path | None, clock: Callable[[], float] = time.time):
         self._path = path
         self._clock = clock
         self._memory: dict[str, dict] = {}  # used alone when there is no path (tests)
+        self._mutex = threading.Lock()
+
+    @contextlib.contextmanager
+    def _locked(self):
+        """One reader-and-writer at a time: turns of several conversations ask
+        from worker threads at once, and each saves the whole file."""
+        with self._mutex:
+            if self._path is None:
+                yield
+                return
+            self._path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            fd = os.open(self._path.with_name(self._path.name + ".lock"), os.O_RDWR | os.O_CREAT, 0o600)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX)
+                yield
+            finally:
+                os.close(fd)
 
     def _load(self) -> dict[str, dict]:
         if self._path is None:
@@ -111,7 +135,6 @@ class FirstUse:
         if self._path is None:
             self._memory = data
             return
-        self._path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         fd, tmp = tempfile.mkstemp(dir=self._path.parent, prefix=self._path.name + ".")
         try:
             with os.fdopen(fd, "w") as f:  # mkstemp creates it 0600
@@ -127,16 +150,25 @@ class FirstUse:
     def age(self, conversation: str, profile: str) -> float:
         """Seconds since this binding's profile was first used; 0 and recorded
         when this is the first use. Raises OSError or ValueError when the file
-        can't be read or written: the caller fails closed."""
-        data = self._load()
-        entry = data.get(conversation)
-        now = self._clock()
-        first = entry.get("first_use") if isinstance(entry, dict) and entry.get("profile") == profile else None
-        if isinstance(first, bool) or not isinstance(first, (int, float)):
+        can't be read or written, or the binding's entry is malformed or in the
+        future (the clock was set back): the caller fails closed."""
+        with self._locked():
+            data = self._load()
+            now = self._clock()
+            if conversation in data:
+                entry = data[conversation]
+                first = entry.get("first_use") if isinstance(entry, dict) else None
+                if (isinstance(first, bool) or not isinstance(first, (int, float))
+                        or not isinstance(entry.get("profile"), str)
+                        or (isinstance(first, float) and not math.isfinite(first)) or first < 0):
+                    raise ValueError("its entry is malformed")
+                if first > now:
+                    raise ValueError("its entry is in the future")
+                if entry["profile"] == profile:
+                    return float(now - first)
             data[conversation] = {"profile": profile, "first_use": now}
             self._save(data)
             return 0.0
-        return max(0.0, now - first)
 
 
 class TrustProfiles:
@@ -172,7 +204,7 @@ class TrustProfiles:
                 age = self._first_use.age(conversation_key(conversation), profile.name)
             except (OSError, ValueError) as e:
                 log.error("Can't read or record when profile %s was first used (%s): no profile for this turn",
-                          profile.name, e)
+                          profile.name, error_text(e))
                 return None
             if age > profile.expires_after:
                 log.info("Profile %s has expired for %s: no profile for this turn",

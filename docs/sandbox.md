@@ -4,6 +4,8 @@
 
 With `agent.backend: acp-stdio`, every conversation except your own DM (contacts' DMs, groups, guests' turns) is served by a second agent process that hollerback starts under [bubblewrap](https://github.com/containers/bubblewrap) (`bwrap`). Your own DM keeps the unsandboxed process with your login and your files. One sandbox serves every non-owner conversation; they stay apart inside it through their own directories, the asking mode and the dot-path rules described in [Agent backends](agent-backends.md).
 
+> The sandbox's own self-test runs at every start, but no agent has yet run in it with a real Claude login. If something fails there, see "If the agent fails" under [Agent backends](agent-backends.md).
+
 **Installing bubblewrap and pasta.** Both are system packages (bubblewrap 0.5 or later, for `--add-seccomp-fd`; it is often already installed with Flatpak, pasta with Podman); `setpriv` and `unshare` (util-linux 2.35 or later, for `unshare --map-current-user`; most distributions install util-linux by default) are needed too:
 
 | Distribution | Command |

@@ -47,3 +47,34 @@ Two things in the first cut did not hold the decision above.
   creates sessions in `default`, the group's own mode, so the session stayed
   in the owner's mode for whoever spoke next. The mode is now always set
   back, and a session whose reset isn't confirmed is not used again.
+
+## Revised 2026-12-31: opt-in since 0.6.0
+
+A security review before 0.6.0 found that the feature turned itself on for
+everyone with `agent.owner_permission_mode` on a mode that doesn't ask, and
+that nothing turned it off. It now needs `agent.owner_mode_in_groups: true`
+(default false), with a warning at start when the mode doesn't ask. An upgrade
+from 0.5.9 changes nothing.
+
+The review also found ways around the membership rule. With the setting on:
+
+- The rule looked at who is in the group, not at who wrote what is in the
+  session. A guest could post an instruction and leave, and the owner's next
+  turn ran unasked with that text in context. The accounts whose turns a
+  group's session has taken are now recorded beside the session, and each must
+  qualify now, by the same test as a member. Where that isn't known (a session
+  from before 0.6.0, a damaged record) the owner's turn asks. Refusing was
+  chosen over starting a fresh session because it loses nothing: the turn
+  runs, with its history, and asks.
+- A turn with a trust profile ran unasked, against the promise that a
+  profile's tools always ask. Such a turn never gets the owner's mode.
+- A member signal-cli lists without an account ID was left out, so the group
+  looked all-trusted. Its membership now counts as unknown for this check.
+  Guests' membership checks are unchanged: such a member is simply not found.
+- Someone who joined was noticed up to 15 seconds late. The members are now
+  looked up at each such turn, without the cache.
+- Setting the mode back could wait for ever. It has 10 seconds; then the
+  session is dropped and the reply is still sent.
+
+Not covered, and in the guide as a warning: a trusted contact's own text, web
+pages the agent fetched, and files in the group's directory.
