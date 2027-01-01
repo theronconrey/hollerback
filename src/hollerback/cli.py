@@ -152,7 +152,13 @@ def start(ctx, account, detach, log_level):
         err_console.print(f"[red]Cannot start:[/red] {e}")
         sys.exit(1)
 
-    asyncio.run(_serve(gw))
+    from .backends.acp_stdio import AgentSetupError
+    from .logsafe import error_text
+    try:
+        asyncio.run(_serve(gw))
+    except AgentSetupError as e:  # through the log, so that a logging.file has it too
+        logging.getLogger(__name__).error("Cannot start: %s", error_text(e))
+        sys.exit(1)
 
 
 async def _serve(gw) -> None:
@@ -484,6 +490,11 @@ def _run_doctor(config_path: Path) -> list[tuple[str, bool, str]]:
         except Exception as e:
             check("pairing approvals", False, f"cannot read {cfg.pairing.storage}: {e}")
 
+    # 10b. what the agent backend starts, and where
+    if cfg.agent.backend == "acp-stdio":
+        for row in _agent_doctor_checks(cfg.agent):
+            check(*row)
+
     # 11. the sandbox for non-owner agent sessions (G8.7)
     from .backends.sandbox import status as sandbox_status
     try:
@@ -509,6 +520,23 @@ def _run_doctor(config_path: Path) -> list[tuple[str, bool, str]]:
         check("home_conversation", True, "not set: no start and stop notices")
 
     return checks
+
+
+def _agent_doctor_checks(agent_cfg) -> list[tuple[str, bool, str]]:
+    """Doctor's rows for agent.command and agent.cwd with acp-stdio: what
+    would stop the gateway at start."""
+    from .backends.acp_stdio import command_problem, cwd_problem
+    command = str(Path(agent_cfg.command[0]).expanduser())
+    cwd = str(Path(agent_cfg.cwd).expanduser()) if agent_cfg.cwd else str(Path.home())
+    missing = command_problem(command, cwd)
+    found = command
+    if not missing and "/" not in command:
+        # doctor has the shell's PATH; the service's is usually shorter
+        found = (f"{shutil.which(command) or command}: found on this shell's PATH; if the service can't "
+                 "find it, write this full path in agent.command")
+    no_cwd = cwd_problem(cwd)
+    return [("agent command found", missing is None, missing or found),
+            ("agent working directory", no_cwd is None, no_cwd or cwd)]
 
 
 def _mcp_doctor_checks(cfg, status_path: Path) -> list[tuple[str, bool, str]]:

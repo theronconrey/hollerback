@@ -71,6 +71,9 @@ class AcpGooseBackend(AcpStdioBackend):
         Its shared sessions still resume, under the versioned shared key."""
         return {}
 
+    def _check_setup(self) -> None:
+        """Nothing: no command is started, and agent.cwd is goose serve's to use."""
+
     def _label(self) -> str:
         return f"goose serve at {self._target_url or self._url}"
 

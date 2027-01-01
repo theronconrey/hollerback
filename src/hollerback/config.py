@@ -93,7 +93,7 @@ def _dm_policy(value) -> str:
     if value is None or value == "":
         return "pairing"
     if value not in DM_POLICIES:
-        raise ValueError(f"access.dm_policy must be one of {', '.join(DM_POLICIES)}, got {value!r}")
+        raise ValueError(f"access.dm_policy must be one of {', '.join(DM_POLICIES)}")
     return value
 
 
@@ -113,7 +113,7 @@ def _group_prefix(value) -> str | None:
     if value is None:
         return None
     if not isinstance(value, str) or not value.strip():
-        raise ValueError(f"access.group_prefix must be a non-empty string, got {value!r}")
+        raise ValueError('access.group_prefix must be a non-empty string, in quotes, e.g. "hb"')
     return value.strip()
 
 

@@ -10,6 +10,10 @@ claude mcp add --transport http hollerback http://127.0.0.1:7322/mcp \
   --header "Authorization: Bearer $(cat ~/.config/hollerback/agent-keys/default.key)"
 ```
 
+Claude CLI stores the key in `~/.claude.json`. Treat that file like a password too, and run the command again after you change the key.
+
+Leave `mcp.host` in `config.yaml` on loopback (`127.0.0.1`, the default). The connection is plain HTTP, so on any other address the keys and messages cross the network in the clear.
+
 **Goose Desktop extension** (not tested for a long time):
 
 1. Select **Extensions** in the left column
@@ -116,7 +120,7 @@ Requests reach your phone only when Claude Code would ask you. A permission mode
 
 An optional extension for the [Pi](https://www.npmjs.com/package/@earendil-works/pi-coding-agent) coding agent. It lets one running Pi session answer your own direct messages: a message from `access.owner` starts a turn in Pi, and the reply goes back on Signal. It hears no one else. It works only while Pi is open, and only once hollerback has made its key the answerer of your DM.
 
-It is not part of the Python package. It was made for Pi 1.11.0 and needs Node 22.18 or later. Get it from the repository at the version of your gateway:
+It is not part of the Python package. It was made for Pi 1.11.0 and needs Node 22.19.0 or later. Get it from the repository at the version of your gateway:
 
 ```bash
 git clone --branch v0.6.0 https://github.com/theronconrey/hollerback

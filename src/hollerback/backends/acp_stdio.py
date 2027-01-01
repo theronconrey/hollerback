@@ -135,6 +135,35 @@ class AgentStartError(LogSafe, RuntimeError):
     """The agent can't be started or its session not be reopened."""
 
 
+class AgentSetupError(AgentStartError):
+    """agent.command or agent.cwd can't be used as configured: `hollerback
+    start` shows it as one line, without a traceback."""
+
+
+def command_problem(command: str, cwd: str, search_path: str | None = None) -> str | None:
+    """Why agent.command's program can't be run, or None. Looked up as it will
+    be when it starts: from agent.cwd, on the gateway's PATH."""
+    if "/" in command:
+        path = os.path.join(cwd, command)
+        if os.path.isfile(path) and os.access(path, os.X_OK):
+            return None
+        return f"agent.command {command} is not there or is not an executable file: correct it in config.yaml"
+    search_path = search_path if search_path is not None else os.environ.get("PATH", os.defpath)
+    if shutil.which(command, path=os.pathsep.join(os.path.join(cwd, p) for p in search_path.split(os.pathsep))):
+        return None
+    return (f"agent.command {command} was not found on the gateway's PATH: install it, or write its full path "
+            f"in config.yaml (`command -v {command}` shows it)")
+
+
+def cwd_problem(cwd: str) -> str | None:
+    """Why agent.cwd can't be the agent's working directory, or None."""
+    if os.path.isdir(cwd):
+        return None
+    if os.path.lexists(cwd):
+        return f"agent.cwd {cwd} is not a directory: change agent.cwd in config.yaml"
+    return f"agent.cwd {cwd} does not exist: create it (mkdir -p), or change agent.cwd in config.yaml"
+
+
 def _connection_errors() -> tuple[type[BaseException], ...]:
     errors: list[type[BaseException]] = [ConnectionError]
     try:  # the WebSocket transport (acp-goose) raises its own close error
@@ -633,6 +662,7 @@ class AcpStdioBackend:
             raise RuntimeError(f"this agent ({self._serves}) does not serve that conversation")
 
     async def start(self) -> None:
+        self._check_setup()
         if self._unsandboxed_warning:
             log.warning(self._unsandboxed_warning)
         if self._serves != "owner":
@@ -644,6 +674,13 @@ class AcpStdioBackend:
         await self._prune_stale_sessions()
         async with self._lock:
             await self._spawn()
+
+    def _check_setup(self) -> None:
+        """Refuse to start with a command or directory that isn't there. Not
+        for the sandboxed agent: its launcher checks its own command line."""
+        if self._spawn_argv is None and (problem := cwd_problem(self._cwd) or command_problem(
+                self._command[0], self._cwd, self._env.get("PATH"))):
+            raise AgentSetupError(problem)
 
     async def _prune_stale_sessions(self) -> None:
         """Forget sessions this gateway stored under an older agent command or

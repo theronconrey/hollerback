@@ -12,6 +12,15 @@ By default hollerback never answers a message itself (`agent.backend: none`): me
 
 **claude-agent-acp:**
 
+It needs Node 22 or later. Install it, and make the directory that the example below uses for your own DM:
+
+```bash
+npm install -g @agentclientprotocol/claude-agent-acp
+mkdir -p ~/agent-work
+```
+
+If npm isn't allowed to write there, put `sudo` in front of it. Then, in `config.yaml`:
+
 ```yaml
 access:
   owner: "<your account ID>"  # from `hollerback pairing list`. Tool requests go to this account; without it they are all refused
@@ -30,7 +39,16 @@ agent:
   # progress_max: 3           # at most this many per turn
 ```
 
-In your own DM claude-agent-acp uses your Claude Code login. Everyone else's sessions run in the [sandbox](sandbox.md), which can't see that login: without `shared_api_key_file` (or `shared_login: owner`) those people get a fixed "I can't answer here right now" reply. Last used with claude-agent-acp 0.120.1. The sandbox has never been run with a real login, only with its self-test and stand-ins.
+Restart the gateway with `hollerback start --detach`, and run `hollerback doctor`: it has a row for the command and one for the directory.
+
+**If the service can't find the command.** A systemd user service has a shorter `PATH` than your shell, usually only the system directories. Write the full path that `command -v claude-agent-acp` prints in `agent.command`. claude-agent-acp also needs `node` on the service's `PATH`. Node from your distribution is there; one from nvm or a similar tool is not. For that, run `systemctl --user edit hollerback`, add these lines with the directory that `dirname "$(command -v node)"` prints, and start the gateway again:
+
+```ini
+[Service]
+Environment=PATH=/home/you/.nvm/versions/node/v22.19.0/bin:/usr/local/bin:/usr/bin
+```
+
+**Logins.** In your own DM claude-agent-acp uses your Claude Code login. If you have none on this machine, install [Claude Code](https://code.claude.com/docs/en/setup), run `claude` once as the same user and sign in. Everyone else's sessions run in the [sandbox](sandbox.md), which can't see that login: without `shared_api_key_file` (or `shared_login: owner`) those people get a fixed "I can't answer here right now" reply. Last used with claude-agent-acp 0.120.1. The sandbox has never been run with a real login, only with its self-test and stand-ins.
 
 Your own DM's agent process gets a trimmed environment (`HOME`, `PATH`, `USER`, `SHELL`, `TERM`, `LOGNAME`); name anything else it needs in `inherit_env`.
 

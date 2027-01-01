@@ -115,7 +115,7 @@ Only if you use the [Claude Code channel](https://github.com/theronconrey/holler
 | Requirement | Last tested | Used by |
 |-------------|-------------|---------|
 | Claude Code | 2.1.326 | the channel; also the login claude-agent-acp uses |
-| Pi | 1.11.0 | the Pi extension (needs Node 22.18 or later) |
+| Pi | 1.11.0 | the Pi extension (needs Node 22.19.0 or later) |
 | claude-agent-acp | 0.120.1 | `agent.backend: acp-stdio` (npm package `@agentclientprotocol/claude-agent-acp`) |
 | Goose (Desktop or CLI) | 1.62.0, not tested for a long time | `agent.backend: acp-goose` (`goose serve`) |
 | bubblewrap (`bwrap`) | 0.13.1 | the [sandbox](https://github.com/theronconrey/hollerback/blob/main/docs/sandbox.md) for other people's agent sessions |
@@ -230,6 +230,8 @@ claude mcp add --transport http hollerback http://127.0.0.1:7322/mcp \
   --header "Authorization: Bearer $(cat ~/.config/hollerback/agent-keys/default.key)"
 ```
 
+This stores the key in `~/.claude.json`, so treat that file like a password as well.
+
 Send the gateway another message and ask Claude to read your Signal messages with hollerback. For other clients see [Connecting an MCP client](https://github.com/theronconrey/hollerback/blob/main/docs/mcp-clients.md).
 
 **7. Keep it running when you log out**
@@ -328,6 +330,7 @@ Not yet, or not lately:
 - **The sandbox** has never run with a real Claude login. Its own self-test runs at every start.
 - **Private replies from a group** (`yes <code> private`) have never been tried live.
 - **Your own permission mode in groups** (`agent.owner_mode_in_groups`) is off by default and has not been tested live.
+- **Claude Desktop** has never been tried itself. Its bridge was checked with a stand-in client.
 - **Goose** hasn't been tested for a long time, as an MCP client or as a backend.
 
 ---
