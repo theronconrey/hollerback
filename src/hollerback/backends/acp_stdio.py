@@ -1158,7 +1158,7 @@ class AcpStdioBackend:
             # doesn't land after the reset
             await asyncio.wait_for(self._mode_settled(sid), MODE_TIMEOUT)
             await asyncio.wait_for(conn.set_session_mode(session_id=sid, mode_id=own_mode), MODE_TIMEOUT)
-            restored = sid not in self._abandoned
+            restored = True
         except Exception as e:
             log.error("Could not put session %s back in mode %r after the owner's turn (%s)", sid, own_mode,
                       agent_error(e))

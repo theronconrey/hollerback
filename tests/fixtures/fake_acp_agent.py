@@ -241,9 +241,13 @@ class FakeAgent:
         insist, _, other = os.environ.get("FAKE_ACP_INSIST", "").partition(":")
         if insist == mode_id:
             if os.environ.get("FAKE_ACP_INSIST_LATE"):
+                self.modes[session_id] = other  # only the news of it is late
+
                 async def late():
                     await asyncio.sleep(0.02)
+                    now = self.modes[session_id]
                     await self._switch(session_id, other)
+                    self.modes[session_id] = now
                 self.late = asyncio.get_running_loop().create_task(late())
             else:
                 await self._switch(session_id, other)

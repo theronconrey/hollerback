@@ -494,16 +494,16 @@ async def test_owner_group_opt_in_a_model_without_auto_mode_keeps_the_groups_his
     backend._env.update(FAKE_ACP_INSIST="auto:acceptEdits", FAKE_ACP_INSIST_LATE=late)
     await backend.start()
     for _ in range(4):
-        assert await owner_turn(backend) in ("acceptEdits", "auto", "default")
+        assert await owner_turn(backend) == "acceptEdits"
         # what was accepted for the owner's turn is not for anyone else's
         assert await asyncio.wait_for(backend.prompt(GROUP, "mode", sender=CONTACT), 10) == "default"
     assert len(backend.events("new_session")) == 1
     if not late:
         assert await owner_turn(backend) == "acceptEdits"
-        sid = backend._sessions[GROUP]
+        sid, sets = backend._sessions[GROUP], len(backend.events("set_mode"))
         backend._mode_changed(sid, "acceptEdits")
         await backend._mode_settled(sid)
-        assert backend.events("set_mode")[-1]["mode"] == "default"
+        assert [e["mode"] for e in backend.events("set_mode")[sets:]] == ["default"]
 
 
 @pytest.mark.parametrize("conversation, wanted, insisted", [
@@ -535,6 +535,38 @@ async def test_owner_group_opt_in_the_owners_mode_by_the_agent_itself_is_undone_
     backend._mode_changed(sid, "acceptEdits")  # in a contact's turn, or while idle
     await backend._mode_settled(sid)
     assert [e["mode"] for e in backend.events("set_mode")[sets:]] == ["default"]
+
+
+async def test_owner_group_opt_in_no_turn_when_the_session_is_dropped_while_it_is_set_up(backend):
+    backend._env["FAKE_ACP_SETMODE_FAIL"] = "default"
+
+    async def check(accounts):
+        backend._mode_changed(backend._sessions[GROUP], "auto")
+        return False
+    backend.set_sender_check(check)
+    await backend.start()
+    with pytest.raises(acp_stdio.PermissionModeError, match="setting it back failed"):
+        await owner_turn(backend)
+    assert backend.events("prompt") == [] and GROUP not in backend._sessions
+
+
+async def test_owner_group_opt_in_a_dropped_session_is_left_alone(backend):
+    await backend.start()
+    assert await owner_turn(backend) == "acceptEdits"
+    sid = backend._sessions[GROUP]
+    await backend._drop_session(backend._conn, sid)
+    conn = MagicMock(set_session_mode=AsyncMock())
+    await backend._leave_owner_mode(conn, sid, GROUP)
+    conn.set_session_mode.assert_not_awaited()
+    backend._mode_changed(sid, "auto")
+    assert backend._mode_fixes == {}
+
+
+async def test_owner_group_opt_in_a_switch_in_each_turn_is_not_insisting(backend):
+    await backend.start()
+    for _ in range(acp_stdio.MODE_RESTORES + 2):
+        assert await asyncio.wait_for(backend.prompt(GROUP, "switch", sender=CONTACT), 10) == "default"
+    assert len(backend.events("new_session")) == 1
 
 
 async def test_owner_group_opt_in_an_agent_that_reports_the_switch_we_asked_for_is_left_alone(backend):
