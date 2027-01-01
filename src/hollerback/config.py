@@ -93,7 +93,7 @@ def _dm_policy(value) -> str:
     if value is None or value == "":
         return "pairing"
     if value not in DM_POLICIES:
-        raise ValueError(f"access.dm_policy must be one of {', '.join(DM_POLICIES)}, got {value!r}")
+        raise ValueError(f"access.dm_policy must be one of {', '.join(DM_POLICIES)}")
     return value
 
 
@@ -113,13 +113,13 @@ def _group_prefix(value) -> str | None:
     if value is None:
         return None
     if not isinstance(value, str) or not value.strip():
-        raise ValueError(f"access.group_prefix must be a non-empty string, got {value!r}")
+        raise ValueError('access.group_prefix must be a non-empty string, in quotes, e.g. "hb"')
     return value.strip()
 
 
 def parse_allowed_users(value) -> list[str]:
-    """Public alias used by `hollerback setup` to validate typed input."""
-    return _allowed_users(value)
+    """The same check for the numbers typed at `hollerback setup`."""
+    return _allowed_users(value, entry="number")
 
 
 _UUID = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
@@ -133,30 +133,34 @@ def _owner(value) -> str | None:
         return None
     if not isinstance(value, str) or not _UUID.fullmatch(value.strip()):
         raise ValueError(
-            f"access.owner must be a Signal account ID (UUID) from `hollerback pairing list`, got {value!r}")
+            "access.owner must be a Signal account ID (UUID) from `hollerback pairing list`, "
+            "not a phone number")
     return value.strip().lower()
 
 
-def _allowed_users(value) -> list[str]:
+def _allowed_users(value, entry: str = "access.allowed_users entry") -> list[str]:
     """access.allowed_users: a list of phone-number strings. Anything else
-    would fail closed but lock the owner out without saying why."""
+    would fail closed but lock the owner out without saying why. An error says
+    which entry it is, counted from 1, and not what it holds: that may be a
+    phone number, and the error ends in the journal."""
     if value is None:
         return []
     if not isinstance(value, list):
         raise ValueError(
-            f"access.allowed_users must be a list of phone numbers, got {type(value).__name__}: {value!r}"
+            f"access.allowed_users must be a list of phone numbers, got {type(value).__name__}; write each one "
+            f'on a line of its own, quoted, e.g. - "+15551234567"'
         )
     out = []
-    for item in value:
+    for place, item in enumerate(value, 1):
         if not isinstance(item, str):
             raise ValueError(
-                f"access.allowed_users entry {item!r} is not a string; quote phone numbers "
+                f"{entry} {place} is not a string; quote phone numbers "
                 f'in config.yaml, e.g. - "+15551234567"'
             )
         item = item.strip()
         if not _E164.fullmatch(item):
             raise ValueError(
-                f"access.allowed_users entry {item!r} is not an E.164 number "
+                f"{entry} {place} is not an E.164 number "
                 f'(a + followed by 7-15 digits, no spaces or dashes, e.g. "+15551234567")'
             )
         out.append(item)

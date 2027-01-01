@@ -152,7 +152,13 @@ def start(ctx, account, detach, log_level):
         err_console.print(f"[red]Cannot start:[/red] {e}")
         sys.exit(1)
 
-    asyncio.run(_serve(gw))
+    from .backends.acp_stdio import AgentSetupError
+    from .logsafe import error_text
+    try:
+        asyncio.run(_serve(gw))
+    except AgentSetupError as e:  # through the log, so that a logging.file has it too
+        logging.getLogger(__name__).error("Cannot start: %s", error_text(e))
+        sys.exit(1)
 
 
 async def _serve(gw) -> None:
@@ -472,7 +478,7 @@ def _run_doctor(config_path: Path) -> list[tuple[str, bool, str]]:
     check("systemd unit active", active,
           "" if active else "run: hollerback start --detach")
 
-    # 10. pairing approvals (informational; review after upgrading, see README)
+    # 10. pairing approvals (informational; review after upgrading)
     if cfg.access.dm_policy == "pairing":
         try:
             from .pairing import PairingStore
@@ -483,6 +489,11 @@ def _run_doctor(config_path: Path) -> list[tuple[str, bool, str]]:
                   if approved else "none")
         except Exception as e:
             check("pairing approvals", False, f"cannot read {cfg.pairing.storage}: {e}")
+
+    # 10b. what the agent backend starts, and where
+    if cfg.agent.backend == "acp-stdio":
+        for row in _agent_doctor_checks(cfg.agent):
+            check(*row)
 
     # 11. the sandbox for non-owner agent sessions (G8.7)
     from .backends.sandbox import status as sandbox_status
@@ -509,6 +520,23 @@ def _run_doctor(config_path: Path) -> list[tuple[str, bool, str]]:
         check("home_conversation", True, "not set: no start and stop notices")
 
     return checks
+
+
+def _agent_doctor_checks(agent_cfg) -> list[tuple[str, bool, str]]:
+    """Doctor's rows for agent.command and agent.cwd with acp-stdio: what
+    would stop the gateway at start."""
+    from .backends.acp_stdio import command_problem, cwd_problem
+    command = str(Path(agent_cfg.command[0]).expanduser())
+    cwd = str(Path(agent_cfg.cwd).expanduser()) if agent_cfg.cwd else str(Path.home())
+    missing = command_problem(command, cwd)
+    found = command
+    if not missing and "/" not in command:
+        # doctor has the shell's PATH; the service's is usually shorter
+        found = (f"{shutil.which(command) or command}: found on this shell's PATH; if the service can't "
+                 "find it, write this full path in agent.command")
+    no_cwd = cwd_problem(cwd)
+    return [("agent command found", missing is None, missing or found),
+            ("agent working directory", no_cwd is None, no_cwd or cwd)]
 
 
 def _mcp_doctor_checks(cfg, status_path: Path) -> list[tuple[str, bool, str]]:
@@ -553,8 +581,14 @@ def _mcp_doctor_checks(cfg, status_path: Path) -> list[tuple[str, bool, str]]:
 
 
 SIGNAL_CLI_HINT = "install it from https://github.com/AsamK/signal-cli/releases"
-JAVA_HINT = ("Java 25 or later from your distribution "
-             "(Fedora: sudo dnf install java-25-openjdk-headless)")
+
+
+def _java_hint(need: int = 25) -> str:
+    """Which Java to install: the version needed, and never one older than 25,
+    which every signal-cli since 0.14 needs. The package name is known for 25."""
+    if need > 25:
+        return f"Java {need} or later"
+    return "Java 25 or later from your distribution (Fedora: sudo dnf install java-25-openjdk-headless)"
 
 
 def _signal_cli_template() -> Path:
@@ -593,7 +627,7 @@ def _java_check(cli_bin: str | None) -> tuple[str, bool, str]:
     label = f"Java {need}+"
     java = shutil.which("java")
     if not java:
-        return label, False, f"{why}: install {JAVA_HINT}"
+        return label, False, f"{why}: install {_java_hint(need)}"
     try:
         result = subprocess.run([java, "-version"], capture_output=True, text=True, timeout=20)
     except (OSError, ValueError, subprocess.SubprocessError) as e:
@@ -602,7 +636,7 @@ def _java_check(cli_bin: str | None) -> tuple[str, bool, str]:
     if major is None:
         return label, False, f"can't read the version from java -version; {why}"
     if major < need:
-        return label, False, f"found {line}, but {why}: install {JAVA_HINT}"
+        return label, False, f"found {line}, but {why}: install {_java_hint(need)}"
     if known is None and major >= 25:
         return label, True, line
     return label, True, f"{line} ({why})"
@@ -629,7 +663,8 @@ def _java_version(output: str) -> tuple[str, int | None]:
 def channel_cmd(ctx, agent_name, log_level):
     """Claude Code channel: push trusted Signal messages into a running session.
 
-    Claude Code starts this over stdio (see the README). It follows the
+    Claude Code starts this over stdio (see "Claude Code channel" in
+    docs/mcp-clients.md in the repository). It follows the
     gateway's /events stream, so `hollerback start` must be running.
     """
     import httpx as _httpx
@@ -969,7 +1004,10 @@ def pairing_list(ctx):
     store = _pairing_store(cfg)
     approved = store.list_approved()
     if approved:
-        table = Table("Approved via pairing", "Signal account (ACI)", "Also in access.allowed_users")
+        # the whole account ID also in a narrow terminal: it is what access.owner takes
+        table = Table("Approved via pairing")
+        table.add_column("Signal account (ACI)", no_wrap=True)
+        table.add_column("Also in allowed_users")
         for aci, number in approved:
             table.add_row(number or "(hidden)",
                           aci or "(not yet seen: rekeyed on next message)",
@@ -982,7 +1020,9 @@ def pairing_list(ctx):
         console.print("[dim]No pending codes.[/dim]")
         return
     import datetime
-    table = Table("Code", "Number", "Signal account (ACI)", "Expires")
+    table = Table("Code", "Number")
+    table.add_column("Signal account (ACI)", no_wrap=True)
+    table.add_column("Expires")
     for p in pending:
         exp = datetime.datetime.fromtimestamp(p.expires_at).strftime("%H:%M:%S")
         number = p.source if p.legacy else (p.number or "(hidden)")
@@ -1223,7 +1263,7 @@ def setup(ctx):
 
     if not shutil.which("java"):
         err_console.print("[red]✗[/red] java not found.\n"
-                          f"  Install {JAVA_HINT}")
+                          f"  Install {_java_hint()}")
         missing.append("java")
     else:
         console.print("[green]✓[/green] java found")
@@ -1333,6 +1373,7 @@ def setup(ctx):
         console.print(line, markup=False, highlight=False, soft_wrap=True)
 
 
+DOCS_URL = "https://github.com/theronconrey/hollerback/blob/main/docs"
 CHANNEL_SERVER = "hollerback-channel"  # .mcp.json name for the stdio channel
 
 
@@ -1391,10 +1432,18 @@ def client_instructions(cfg: Config, config_path: Path, key_file: Path, key: str
         "    hollerback start               (foreground)",
         "    hollerback start --detach      (systemd user unit)",
         "",
+        *([
+            "Approve yourself: send the gateway's number any message from your own Signal app.",
+            "It answers with a code:",
+            "    hollerback pairing approve <code>",
+            "    hollerback pairing list        (shows your Signal account ID)",
+            "Put that account ID in access.owner in config.yaml and restart the gateway.",
+            "",
+        ] if cfg.access.dm_policy == "pairing" else []),
         "Agent backends run contacts', groups' and guests' sessions in a bubblewrap",
         "sandbox (agent.sandbox: bwrap, the default): install bubblewrap and passt",
         "(dnf/apt/pacman install bubblewrap passt) and set agent.shared_api_key_file;",
-        "see README, Sandbox.",
+        f"see {DOCS_URL}/sandbox.md",
         "",
         "Verify health (includes the sandbox self-test):",
         "    hollerback doctor",

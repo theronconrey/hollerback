@@ -39,7 +39,12 @@ detail out of it. How a feature behaves goes in its guide: `docs/trust.md`
 tools), `docs/agent-backends.md` (agent backends, permission prompts, status,
 trust profiles), `docs/sandbox.md`, `docs/security.md`. Every change a user
 can notice gets a row in `CHANGELOG.md` (what changed, what to do), under
-"Unreleased" until it is tagged. Put new text in the section it belongs to,
+"Unreleased" until it is tagged. A version's section is also its GitHub
+release notes (`release.yml`), so its links are absolute and it opens with
+what hollerback is. README links are absolute too, to `main` (PyPI shows the
+README; the one tag in it is in the `signal-cli.service` URL and the version
+in the status line: bump both at a release, and the `git clone --branch` in
+`docs/mcp-clients.md`). Put new text in the section it belongs to,
 and update what it contradicts elsewhere ("What doesn't work yet" and "Where
 this is going" in the README, this file). Describe what the code does, not
 what the goal's outcome says it should do. The `docs` checks in `plan.toml`
@@ -71,7 +76,7 @@ message is buffered, acknowledged, or shown to an agent.
 - `allowlist`: only `access.allowed_users`; everyone else is dropped silently.
 - `open`: everyone.
 
-`access.allowed_users` must be quoted E.164 strings; config loading rejects anything else. Those numbers are trusted straight from config and never written to `pairing.json`. 0.1.x `pairing.json` approvals are plain strings: UUID-shaped ones (senders who hid their number) load as ACI approvals; the rest load as number-only legacy entries, rekeyed to the sender's ACI on their first message (see `PairingStore._load` in `pairing.py`).
+`access.allowed_users` must be quoted E.164 strings; config loading rejects anything else. Its errors name the entry's place, and the one for `access.owner` no value: both may hold a phone number, and a config error ends in the journal. Those numbers are trusted straight from config and never written to `pairing.json`. 0.1.x `pairing.json` approvals are plain strings: UUID-shaped ones (senders who hid their number) load as ACI approvals; the rest load as number-only legacy entries, rekeyed to the sender's ACI on their first message (see `PairingStore._load` in `pairing.py`).
 
 ## MCP auth
 
@@ -778,6 +783,9 @@ by length after it. ACIs, group ids and group names may be logged.
 - Python 3.12+ managed with `uv`
 - signal-cli running as HTTP daemon, default `127.0.0.1:8080` (`daemon.signal_cli_host` / `daemon.signal_cli_port` in config.yaml; keep it on loopback)
 - Any MCP client over streamable HTTP
+
+- `systemd/signal-cli.service` is a template (`signal-cli@.service`): use `%I`, never `%i`, for the number, since systemd escapes its `+`.
+- The sdist is a whitelist (`only-include` in `pyproject.toml`): add a new guide there.
 
 ## Running
 
