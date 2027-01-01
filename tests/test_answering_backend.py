@@ -357,7 +357,7 @@ async def test_answering_backend_without_a_registry_is_as_before(tmp_path):
     await gw._handle(IncomingMessage(sender_aci=OWNER, sender_number=None, text="hi", timestamp=1))
     await until(lambda: gw._signal.send.call_args_list)
     assert gw._signal.send.call_args.args == (OWNER, "echo: hi")
-    assert await gw._answering_lines() == []
+    assert await gw._answering_lines() == [] and await gw._given_away(OWNER) is False
     await gw._router.stop()
 
 
@@ -466,7 +466,7 @@ async def test_answering_midturn_waiting_note_is_not_sent(world):
     fake = Asking()
     fake.gate = asyncio.Event()
     w = world(backend=fake)
-    w.gw._router._taken = None  # the turn goes on: this is about the note's own check
+    w.gw._router._taken = agent_router._never  # the turn goes on: this is about the note's own check
     w.gw._router._progress_after = 1000  # waiting notes on, no timed note in this test
     await w.hear(OTHER, "ask for me")
     await until(lambda: w.turns(OTHER))

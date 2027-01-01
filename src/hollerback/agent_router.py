@@ -49,6 +49,10 @@ async def _always(_: str, __: str) -> bool:
     return True
 
 
+async def _never(_: str) -> bool:
+    return False
+
+
 @dataclass
 class _Conversation:
     queue: asyncio.Queue = field(default_factory=asyncio.Queue)
@@ -94,7 +98,7 @@ class AgentRouter:
                  progress_max: int = PROGRESS_MAX, send_note: SendReply | None = None,
                  owner_turn_ok: "Callable[[str, str], Awaitable[bool]] | None" = None,
                  turn_done: "Callable[[str], None] | None" = None,
-                 taken: "Callable[[str], Awaitable[bool]] | None" = None):
+                 taken: Callable[[str], Awaitable[bool]] = _never):
         """`is_allowed(conversation, sender)` is asked before every turn and
         before every reply, so a sender (or group) revoked meanwhile neither
         reaches the agent nor hears back. It is the one question "may this
@@ -220,7 +224,6 @@ class AgentRouter:
 
     async def _one_turn(self, conversation: str, c: _Conversation, text: str, sender: str) -> None:
         c.superseded.clear()
-        c.recheck.clear()
         c.starting = True
         try:
             allowed = await self._allowed(conversation, sender)
@@ -300,7 +303,7 @@ class AgentRouter:
                 pass
             c.recheck.clear()
             try:
-                if self._taken is not None and await self._taken(conversation):
+                if await self._taken(conversation):
                     log.info("Cancelling the agent's turn for %s: no longer the backend's to answer", conversation)
                     return
             except Exception as e:

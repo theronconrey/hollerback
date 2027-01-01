@@ -165,7 +165,7 @@ async def test_turns_061_reassigned_only_when_known(world, caplog, how):  # noqa
         answered = True
     else:
         if how == "invalid after it was pi's":  # the last valid answering says pi
-            w.gw._router._taken, taken = None, w.gw._router._taken
+            w.gw._router._taken, taken = agent_router._never, w.gw._router._taken
             w.set({"contacts": "pi"})
             registry.answering()
             w.set(raw="{not yaml")
@@ -194,18 +194,26 @@ async def test_turns_061_reassigned_only_when_known(world, caplog, how):  # noqa
         assert "its turn goes on: RuntimeError" in caplog.text and KEY_A not in caplog.text
 
 
-async def test_turns_061_reassigned_untrusted_sender_is_as_before(world):  # noqa: F811
+async def test_turns_061_reassigned_untrusted_sender_is_as_before(world, monkeypatch):  # noqa: F811
     # the turn of someone no longer trusted runs on and its reply is dropped
-    w = world(backend=FakeBackend(hold=True))
+    monkeypatch.setattr(agent_router, "RECHECK_INTERVAL", LONG)
+    w, asked = world(backend=FakeBackend(hold=True)), []
+    real = w.gw._router._taken
+
+    async def counted(conversation):
+        asked.append(conversation)
+        return await real(conversation)
+    w.gw._router._taken = counted
     await w.hear(OTHER, "a long job")
     await until(lambda: w.turns(OTHER))
     w.gw._trust.is_trusted = lambda aci, number: False
     await until(lambda: "stop" in w.typing(OTHER))
     await asyncio.sleep(5 * T)
-    assert w.fake.cancels == []
+    assert w.fake.cancels == [] and asked == [OTHER]  # once, for the refused typing refresh
     w.fake.release(OTHER, "a long job")
     await until(lambda: w.idle(OTHER))
     assert w.fake.finished and w.replies(OTHER) == []
+    assert not any(t.get_name().startswith("agent-watch") and not t.cancelling() for t in asyncio.all_tasks())
 
 
 async def test_turns_061_reassigned_nothing_is_sent_while_it_is_cancelled(world):  # noqa: F811
