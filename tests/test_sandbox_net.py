@@ -201,6 +201,7 @@ def test_sandbox_net_real_thousands_of_host_addresses(env, monkeypatch):  # noqa
 # ── G8.14 ────────────────────────────────────────────────────────────────────
 import asyncio  # noqa: E402
 import errno  # noqa: E402
+import io  # noqa: E402
 import os  # noqa: E402
 import pickle  # noqa: E402
 import platform  # noqa: E402
@@ -671,11 +672,19 @@ def test_sandbox_net_ipv6_without_the_filter_reaches_the_host(env, monkeypatch):
 
 
 def test_sandbox_net_ipv6_table_only_where_the_kernel_has_ipv6(monkeypatch):
+    asked = []
+    def opens(*a, **k):
+        asked.append(a)
+        return io.BytesIO()  # anything with a close()
     def no_family(*a, **k):
         raise OSError(errno.EAFNOSUPPORT, "Address family not supported by protocol")
     def other(*a, **k):
         raise OSError(errno.EMFILE, "Too many open files")
-    assert sandbox_net.has_ipv6() is True  # this machine
+    if os.path.exists("/proc/net/if_inet6"):  # this machine has IPv6
+        assert sandbox_net.has_ipv6() is True
+    monkeypatch.setattr(sandbox_net.socket, "socket", opens)
+    assert sandbox_net.has_ipv6() is True
+    assert asked == [(socket.AF_INET6, socket.SOCK_DGRAM)]
     monkeypatch.setattr(sandbox_net.socket, "socket", no_family)
     assert sandbox_net.has_ipv6() is False
     monkeypatch.setattr(sandbox_net.socket, "socket", other)

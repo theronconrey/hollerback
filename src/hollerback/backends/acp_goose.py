@@ -18,7 +18,7 @@ from pathlib import Path
 
 from acp import connect_to_agent
 
-from ..logsafe import LogSafe
+from ..logsafe import LogSafe, agent_error
 from .acp_stdio import AcpStdioBackend, AgentStartError, _Client
 
 log = logging.getLogger(__name__)
@@ -80,7 +80,7 @@ class AcpGooseBackend(AcpStdioBackend):
     _target_url: str | None = None
 
     async def _open(self, stack: contextlib.AsyncExitStack):
-        from websockets.exceptions import InvalidStatus
+        from websockets.exceptions import InvalidHandshake, InvalidStatus
 
         url, secret = self._url, self._secret
         if self._discover and not url:
@@ -102,7 +102,10 @@ class AcpGooseBackend(AcpStdioBackend):
                 raise GooseAuthError(
                     f"goose serve at {url} refused the secret (HTTP {status}); check agent.secret "
                     f"or {SECRET_ENV}") from None
-            raise
+            raise AgentStartError(f"goose serve at {url} can't be reached (HTTP {status}): check agent.url") from None
+        except (OSError, InvalidHandshake) as e:  # a timeout is an OSError too
+            raise AgentStartError(f"goose serve at {url} can't be reached ({agent_error(e)}): start it, or "
+                                  "correct agent.url") from e
         stack.push_async_callback(transport.close)
         conn = connect_to_agent(_Client(self), transport)
         stack.push_async_callback(conn.close)

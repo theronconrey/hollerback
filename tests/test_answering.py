@@ -30,13 +30,13 @@ PI, B, C = ({"name": "pi", "key": KEY_A}, {"name": "b", "key": KEY_B, "answers":
 KEYS = (KEY_A, KEY_B, KEY_C)
 BACKEND = {"backend": "acp-stdio", "command": "claude-agent-acp"}
 SENT = {"success": True, "error": None}
-OUT_OF_SCOPE = {"success": False, "error": NOT_ANSWERED}
+OUT_OF_SCOPE = {"success": False, "error": NOT_ANSWERED, "code": "not_answered"}
 VIAS = ["mcp", "/send", "reply false", "/typing"]
 NULL = "<an empty answering: section>"
 
 
 def named(*names) -> dict:
-    return {"success": False, "error": not_the_answerer(names)}
+    return {"success": False, "error": not_the_answerer(names), "code": "not_the_answerer"}
 
 
 def write(path, answering=None, agents=(PI, B, C), owner=OWNER.upper(), agent=None, **top):

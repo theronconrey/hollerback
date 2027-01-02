@@ -14,7 +14,7 @@ from pathlib import Path
 
 import yaml
 
-from .config import _trusted_groups
+from .config import _trusted_groups, keep_owner, read_yaml
 from .logsafe import error_text
 from .signal_client import IncomingMessage
 
@@ -55,8 +55,7 @@ class TrustedGroups:
             return
         self._stamp, self._loaded = stamp, True
         try:
-            with open(self._path) as f:
-                raw = yaml.safe_load(f) or {}
+            raw = read_yaml(self._path) or {}
             if not isinstance(raw, dict):
                 raise ValueError("config.yaml must be a mapping")
             access = raw.get("access") or {}
@@ -146,8 +145,7 @@ def edit_trusted_groups(config_path: Path, add: str | None = None, remove: str |
     """Add or remove one id in access.trusted_groups; every other value in
     config.yaml is kept. The file is rewritten (atomically, mode 0600), so
     comments and key order are not kept. Returns the new list."""
-    with open(config_path) as f:
-        raw = yaml.safe_load(f) or {}
+    raw = read_yaml(config_path) or {}
     access = raw.setdefault("access", {})
     if access is None:
         access = raw["access"] = {}
@@ -159,7 +157,8 @@ def edit_trusted_groups(config_path: Path, add: str | None = None, remove: str |
     access["trusted_groups"] = groups
     fd, tmp = tempfile.mkstemp(dir=config_path.parent, prefix=".config_")
     try:
-        with os.fdopen(fd, "w") as f:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            keep_owner(f.fileno(), config_path)
             yaml.dump(raw, f, default_flow_style=False)
         os.chmod(tmp, 0o600)
         os.replace(tmp, config_path)

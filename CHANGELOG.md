@@ -15,6 +15,25 @@ Published releases are on [PyPI](https://pypi.org/project/hollerback/) and tagge
 
 | What changed | What to do |
 |---|---|
+| A send refused because of the key's rights has a fixed `code` beside `error`: `not_answered` or `not_the_answerer`, on `/send`, `/typing` and in the send tools' results. The `error` texts are as they were. See [refusal codes](https://github.com/theronconrey/hollerback/blob/main/docs/mcp-clients.md#refusal-codes). | Nothing. Clients can compare `code` instead of the text. |
+| A key written in two `mcp.agents` entries is named by a warning at start and a failing `hollerback doctor` row. It still loads, and is still refused for both. | If you see it, give each entry its own key. |
+| `hollerback enable` and `hollerback start` remove temporary files with keys that a killed `enable` or `disable` left. | Files left by 0.6.0 beside `config.yaml` are named `.config_*` and are not removed: delete any you find. |
+| `hollerback disable` says where the key's file is, warns when no enabled key is left, and no longer says "Nothing was changed" when `config.yaml` was rewritten. | Nothing. |
+| `config.yaml` is read and written as UTF-8 in every locale, and keeps its owner when a command rewrites it, also under `sudo`. A command that can't keep the owner changes nothing and says so. | If your `config.yaml` is in another encoding, save it as UTF-8. Run the commands as the file's owner. |
+| Errors about `mcp.agents` say what is wrong (not a list, no name, no key) and show no key, also not one pasted into `name`. | Nothing. |
+| An open `GET /mcp` stream ends within about 15 seconds of its key being disabled. | Nothing. |
+| `hollerback channel` without `--agent` uses the first enabled key. With none enabled it stops and says so. | Nothing, or enable a key. |
+| An IPv6 `mcp.host` is printed in brackets in the addresses `setup` and `enable` show. | Nothing. |
+| An agent that exits as soon as it is started, as claude-agent-acp does when `node` is not on the service's `PATH`, ends `hollerback start` with one line that gives its exit status and, if that is the reason, names `node`. So does a goose serve that can't be reached. Before, each ended with a traceback. An agent for contacts, groups and guests (the sandbox) that can't start is one line in the log. | Nothing. |
+| `hollerback doctor` has a new row with `agent.backend: acp-stdio`: whether the program that runs the agent (`node` for claude-agent-acp) is on the service's `PATH`, and which `PATH` it looked at. If it can't tell the service's `PATH` it warns instead of failing. | If the row fails, see [If the service can't find the command](https://github.com/theronconrey/hollerback/blob/main/docs/agent-backends.md). |
+| `hollerback doctor` no longer fails the agent's working directory where the gateway doesn't use it: with the sandbox on and no `access.owner`. | Nothing. |
+| `agent.command: ./agent` is now the file `agent` in `agent.cwd`. Before, the `./` was dropped and `agent` was looked up on the `PATH`; that still happens when there is no such file in `agent.cwd`. | Nothing, unless `agent.cwd` and your `PATH` both have one: the one in `agent.cwd` is now used, with new agent sessions. |
+| `hollerback setup` goes on without Java, and `hollerback doctor` warns instead of failing while signal-cli isn't installed: signal-cli also ships a native build, which needs no Java. Doctor passes the Java row for a native build, and still fails it when the installed signal-cli needs a newer Java than it finds. The hint names the Java package for Fedora, Ubuntu and Arch. | Nothing. |
+| `hollerback setup` makes the `agent-keys` directory with mode 0700, and sets an existing one to it. | Nothing. Without running setup again: `chmod 700 ~/.config/hollerback/agent-keys`. |
+| `hollerback pairing list` shows the whole code in a narrow terminal. | Nothing. |
+| With `mcp.host` on an address that isn't loopback, the log has one warning at each start: keys and messages cross the network unencrypted. The gateway starts as before. | Set `mcp.host: 127.0.0.1` unless you need the other address. |
+| Log lines about the agent session file, the MCP status file and the Claude settings check no longer show a phone number that is in a path, or text from a settings file. | Nothing. |
+| claude-agent-acp's `auth/status_update` and `quota/status_update` notifications, which hollerback doesn't use, no longer log a traceback. | Nothing. |
 | Giving a conversation to a key in `answering` while the agent backend's turn runs there now cancels that turn, within about 10 seconds. Its open permission requests are withdrawn and nothing more of it is sent. Before, the agent worked on to its end and its reply was dropped. | Nothing. |
 | After `yes <code> private`, the group gets no more progress notes of that turn. | Nothing. |
 | With `agent.busy: cancel`, a newer message that arrives just before the owner's turn in a group starts replaces the older one. Before, both were answered. | Nothing. |

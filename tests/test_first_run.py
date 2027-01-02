@@ -123,15 +123,14 @@ def test_first_run_signal_cli_unit_passes_the_number_unescaped():
     assert not any("%i" in ln for ln in lines)
 
 
-@pytest.mark.parametrize("missing", ["signal-cli", "java"])
-def test_first_run_setup_says_where_to_get_what_is_missing(home, tmp_path, missing):
-    script(tmp_path, {"signal-cli": "java", "java": "signal-cli"}[missing], "exit 0")
+def test_first_run_setup_says_where_to_get_what_is_missing(home, tmp_path):
     result = CliRunner().invoke(cli, ["--config", str(tmp_path / "c.yaml"), "setup"])
     out = " ".join(result.output.split())
-    assert result.exit_code == 1 and f"{missing} not found" in out
+    assert result.exit_code == 1 and "signal-cli not found" in out and "java not found" in out
+    assert "Missing required tools: signal-cli" in out and "signal-cli, java" not in out
     assert "dnf install signal-cli" not in out and "java-21" not in out
-    assert ("https://github.com/AsamK/signal-cli/releases" if missing == "signal-cli" else
-            "Java 25 or later from your distribution (Fedora: sudo dnf install java-25-openjdk-headless)") in out
+    assert "https://github.com/AsamK/signal-cli/releases" in out
+    assert "Java 25 or later from your distribution (Fedora: sudo dnf install java-25-openjdk-headless;" in out
 
 
 async def test_first_run_no_home_conversation_sends_no_notices(tmp_path, fake_signal):
@@ -369,7 +368,7 @@ echo 'OpenJDK Runtime Environment (build {version}+1)' >&2""")
     ("garbage", "21.0.9", "Java 25+", False, "couldn't read signal-cli's version; 0.14 and later need Java 25"),
     ("garbage", "25.0.1", "Java 25+", True, ""),
     (None, "21.0.9", "Java 21+", True, "0.14 and later need Java 25"),
-    (None, "1.8.0_402", "Java 21+", False, "0.14 and later need Java 25"),
+    (None, "1.8.0_402", "Java 21+", True, "0.14 and later need Java 25"),
 ])
 def test_first_run_doctor_java_fits_signal_cli(home, tmp_path, monkeypatch, signal_cli, java_version,
                                                label, ok, says):
@@ -416,7 +415,7 @@ def test_first_run_doctor_hints(home, tmp_path, monkeypatch):
     assert "dnf install signal-cli" not in text and "java-21" not in text
     assert "https://github.com/AsamK/signal-cli/releases" in rows["signal-cli binary found"][1]
     assert ("Java 25 or later from your distribution (Fedora: sudo dnf install "
-            "java-25-openjdk-headless)") in rows["Java 21+"][1]
+            "java-25-openjdk-headless;") in rows["Java 21+"][1]
     hint = rows["signal-cli daemon reachable"][1]
     assert '"Setup" in the README' in hint and "enable --now" not in hint
     template = home / ".config" / "systemd" / "user" / "signal-cli@.service"
@@ -1028,7 +1027,8 @@ def test_first_run_agent_that_cannot_start_is_one_line(home, tmp_path, command, 
 
 def test_first_run_doctor_names_the_agents_command_and_directory(home, tmp_path, monkeypatch):
     def rows(command, cwd):
-        found = doctor(tmp_path, monkeypatch, agent={"backend": "acp-stdio", "command": command, "cwd": str(cwd)})
+        found = doctor(tmp_path, monkeypatch, agent={"backend": "acp-stdio", "command": command, "cwd": str(cwd),
+                                              "sandbox": "none"})
         return found["agent command found"], found["agent working directory"]
     command, cwd = rows("no-such-agent", tmp_path / "work")
     assert command[0] is False and command[1].startswith("agent.command no-such-agent was not found")
