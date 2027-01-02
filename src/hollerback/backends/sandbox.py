@@ -36,7 +36,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from ..config import path_contains
-from ..logsafe import LogSafe, agent_error
+from ..logsafe import LogSafe, agent_error, mask_numbers
 from .sandbox_net import SECCOMP_LAYERS, SUPPORTED_MACHINE
 from .sandbox_net import _seccomp_filters as seccomp_filters
 
@@ -1236,10 +1236,11 @@ class SandboxedBackend:
             try:
                 self._shared = await self._start_shared()
             except Exception as e:
-                self._unavailable = str(e) or type(e).__name__
+                self._unavailable = (mask_numbers(" ".join(str(e).split())) if isinstance(e, LogSafe)
+                                     else agent_error(e))
         if self._unavailable is not None:
             log.error("Contacts' DMs, groups and guests get a fixed 'unavailable' reply, with no agent turn, "
-                      "because the sandbox can't run: %s. Your own DM works as before.", self._unavailable)
+                      "because the sandboxed agent can't run: %s. Your own DM works as before.", self._unavailable)
         else:
             log.info("Contacts', groups' and guests' sessions run in a bubblewrap sandbox")
 
@@ -1347,12 +1348,19 @@ def status(agent_cfg, owner_home: str | None = None) -> list[tuple[str, bool, st
 
 
 def settings_from(agent_cfg, owner_home: str | None = None, extra_ro: tuple[str, ...] = ()) -> SandboxSettings:
+    from .acp_stdio import command_path
     home = owner_home or str(Path.home())
+    owner_cwd = str(Path(agent_cfg.cwd).expanduser()) if agent_cfg.cwd else home
+    command = list(agent_cfg.command)
+    if command:
+        command[0] = command_path(command[0], owner_cwd)
+        if command[0].startswith("./"):
+            command[0] = os.path.join(owner_cwd, command[0][2:])
     return SandboxSettings(
-        command=[str(Path(agent_cfg.command[0]).expanduser()), *agent_cfg.command[1:]] if agent_cfg.command else [],
+        command=command,
         shared_cwd=str(Path(agent_cfg.shared_cwd).expanduser()),
         home=str(Path(agent_cfg.sandbox_home).expanduser()),
-        owner_cwd=str(Path(agent_cfg.cwd).expanduser()) if agent_cfg.cwd else home,
+        owner_cwd=owner_cwd,
         inherit_env=list(agent_cfg.shared_inherit_env), login=agent_cfg.shared_login,
         api_key_file=str(agent_cfg.shared_api_key_file) if agent_cfg.shared_api_key_file else None,
         owner_home=owner_home, extra_ro=extra_ro)

@@ -172,26 +172,33 @@ async def test_own_aci_lookup_at_gateway_start(tmp_path, monkeypatch):
 
 async def test_own_aci_lookup_retried_on_reconnect():
     # G4.3 review F1: a lookup that failed at start is tried again when the
-    # event stream (re)connects, until it succeeds
-    from unittest.mock import AsyncMock, MagicMock
+    # event stream (re)connects, until it succeeds. G11.3: beside the open
+    # stream (test_turns_061.py has its timing)
+    import asyncio
+    import httpx
     from hollerback.signal_client import SignalClient
-    c = SignalClient(ACCOUNT)
-    calls = []
+    c, up, calls = SignalClient(ACCOUNT), False, []
 
-    async def lookup():
+    def signal_cli(request):
+        if request.url.path.endswith("/events"):
+            if not up:
+                raise httpx.ConnectError("signal-cli not up")
+            return httpx.Response(200, text=":\n\n")
         calls.append(1)
-        if len(calls) >= 2:
-            c.own_aci = OWN_ACI
-        return c.own_aci
-    c.fetch_own_aci = lookup
-    c._client.stream = MagicMock(side_effect=ConnectionError("signal-cli not up"))
-    for _ in range(3):
-        try:
-            async for _m in c._subscribe():
-                pass
-        except ConnectionError:
+        return httpx.Response(200, json={"result": [{"number": ACCOUNT, "uuid": OWN_ACI}]})
+    c._client = httpx.AsyncClient(transport=httpx.MockTransport(signal_cli))
+
+    async def connect():
+        async for _m in c.subscribe():
             pass
-    assert len(calls) == 2  # retried once more, then known: no further lookups
+    with pytest.raises(httpx.ConnectError):
+        await connect()
+    assert calls == []
+    up = True
+    for _ in range(3):
+        await connect()
+        await asyncio.wait_for(c.own_aci_settled(), 5)
+    assert len(calls) == 1 and c.own_aci == OWN_ACI  # then known: no further lookups
     await c.close()
 
 

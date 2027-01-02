@@ -19,8 +19,8 @@ from click.core import ParameterSource
 from rich.console import Console
 from rich.table import Table
 
-from .config import (DEFAULT_CONFIG_PATH, MCP_STATUS_FILE, PROFILE_FIRST_USE_FILE, AgentEntry, Config, is_e164,
-                     load_config, save_config)
+from .config import (DEFAULT_CONFIG_PATH, MCP_STATUS_FILE, PROFILE_FIRST_USE_FILE, AgentEntry, Config,
+                     OwnerNotKept, bracketed, is_e164, load_config, save_config, shared_keys)
 from .profiles import FirstUse, TrustProfiles
 
 console = Console()
@@ -37,6 +37,18 @@ def _load_or_exit(path: Path) -> Config:
     except Exception as e:
         err_console.print(f"[red]Config error:[/red] {e}")
         sys.exit(1)
+
+
+def _rewrite_or_exit(path: Path, write) -> None:
+    """Call `write`, which replaces config.yaml unless it would change owner."""
+    try:
+        write()
+    except OwnerNotKept as e:
+        click.echo(f"Could not change {path}: {e}. Nothing was changed.", err=True)
+        sys.exit(1)
+
+
+SHARED_KEY = "mcp.agents entries {} have the same key, so it is refused for all of them: give each its own"
 
 
 # ── root ──────────────────────────────────────────────────────────────────────
@@ -146,17 +158,22 @@ def start(ctx, account, detach, log_level):
         except OSError as e:
             err_console.print(f"[yellow]Not logging to {cfg.logging.file}: {e}[/yellow]")
 
+    from .integrations import remove_leftovers
+    remove_leftovers(config_path)
+    for entries in shared_keys(cfg.mcp.agents):  # here, not in load_config: that runs at every live re-read
+        logging.getLogger(__name__).warning(SHARED_KEY.format(" and ".join(entries)))
+
     try:
         gw = _build_gateway(cfg, acct, config_path)
     except ValueError as e:
         err_console.print(f"[red]Cannot start:[/red] {e}")
         sys.exit(1)
 
-    from .backends.acp_stdio import AgentSetupError
+    from .backends.acp_stdio import AgentStartError
     from .logsafe import error_text
     try:
         asyncio.run(_serve(gw))
-    except AgentSetupError as e:  # through the log, so that a logging.file has it too
+    except AgentStartError as e:  # through the log, so that a logging.file has it too
         logging.getLogger(__name__).error("Cannot start: %s", error_text(e))
         sys.exit(1)
 
@@ -382,7 +399,8 @@ def doctor(ctx):
 
     table = Table(show_header=False, box=None, padding=(0, 1))
     for label, ok, detail in checks:
-        icon = "[green]✓[/green]" if ok else "[red]✗[/red]"
+        icon = "[red]✗[/red]" if not ok else \
+            "[yellow]⚠[/yellow]" if detail.startswith("warning: ") else "[green]✓[/green]"
         row = f"{label}"
         if detail:
             row += f"  [dim]{detail}[/dim]"
@@ -415,6 +433,9 @@ def _run_doctor(config_path: Path) -> list[tuple[str, bool, str]]:
     except Exception as e:
         check("Config file exists and parses", False, str(e))
         return checks
+
+    for entries in shared_keys(cfg.mcp.agents):
+        check("Every agent has its own key", False, SHARED_KEY.format(" and ".join(entries)))
 
     # 2. signal-cli binary
     cli_bin = shutil.which("signal-cli")
@@ -492,7 +513,7 @@ def _run_doctor(config_path: Path) -> list[tuple[str, bool, str]]:
 
     # 10b. what the agent backend starts, and where
     if cfg.agent.backend == "acp-stdio":
-        for row in _agent_doctor_checks(cfg.agent):
+        for row in _agent_doctor_checks(cfg.agent, cfg.access.owner):
             check(*row)
 
     # 11. the sandbox for non-owner agent sessions (G8.7)
@@ -522,21 +543,75 @@ def _run_doctor(config_path: Path) -> list[tuple[str, bool, str]]:
     return checks
 
 
-def _agent_doctor_checks(agent_cfg) -> list[tuple[str, bool, str]]:
-    """Doctor's rows for agent.command and agent.cwd with acp-stdio: what
-    would stop the gateway at start."""
-    from .backends.acp_stdio import command_problem, cwd_problem
-    command = str(Path(agent_cfg.command[0]).expanduser())
+def _service_path() -> tuple[str | None, str, bool]:
+    """The PATH the systemd user service has, as far as can be told from here,
+    what to call it, and whether it is what the gateway gets. None: look at
+    this shell's, because there is no service, or its PATH can't be told. A
+    running gateway's own comes first, then one set in the unit, then the user
+    manager's."""
+    import shlex
+    unknown = None, "this shell's PATH (the service's can't be told)", False
+    if not (Path.home() / ".config" / "systemd" / "user" / "hollerback.service").exists():
+        return None, "this shell's PATH", True
+
+    def ask(*args: str) -> list[str]:
+        try:
+            r = subprocess.run(["systemctl", "--user", *args], capture_output=True, text=True, timeout=10)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            return []
+        return r.stdout.splitlines() if r.returncode == 0 else []
+
+    def path_in(variables: list[str]) -> str | None:
+        return next((v.removeprefix("PATH=") for v in variables if re.match(r"PATH=(?!\$')", v)), None)
+
+    unit = dict(line.split("=", 1) for line in
+                ask("show", "hollerback", "-p", "MainPID", "-p", "Environment", "-p", "EnvironmentFiles")
+                if "=" in line)
+    if (pid := unit.get("MainPID", "0")) != "0":
+        try:
+            path = path_in(Path(f"/proc/{pid}/environ").read_bytes().decode(errors="replace").split("\0"))
+        except OSError:
+            path = None
+        return (path, "the running service's PATH", True) if path else unknown
+    if unit.get("EnvironmentFiles"):  # it may set a PATH: not followed
+        return unknown
+    try:
+        path = path_in(shlex.split(unit.get("Environment", "")))
+    except ValueError:
+        return unknown
+    path = path or path_in(ask("show-environment"))
+    return (path, "the service's PATH", True) if path else unknown
+
+
+def _agent_doctor_checks(agent_cfg, owner: str | None) -> list[tuple[str, bool, str]]:
+    """Doctor's rows for agent.command, what runs it, and agent.cwd with
+    acp-stdio: what would stop the gateway at start."""
+    from .backends.acp_stdio import _find, command_path, command_problem, cwd_problem, interpreter
     cwd = str(Path(agent_cfg.cwd).expanduser()) if agent_cfg.cwd else str(Path.home())
+    command = command_path(agent_cfg.command[0], cwd)
     missing = command_problem(command, cwd)
     found = command
     if not missing and "/" not in command:
         # doctor has the shell's PATH; the service's is usually shorter
         found = (f"{shutil.which(command) or command}: found on this shell's PATH; if the service can't "
                  "find it, write this full path in agent.command")
+    rows = [("agent command found", missing is None, missing or found)]
+    path, whose, sure = _service_path()
+    script = _find(command, cwd, path) or _find(command, cwd)
+    if script and (needs := interpreter(script)):
+        there = _find(needs, cwd, path)
+        where = "" if "/" in needs else f" on {whose}"
+        rows.append((f"agent's interpreter found ({needs})", bool(there or not sure),
+                     f"{there}: found{where}" if there else
+                     f"{'' if sure else 'warning: '}{needs} was not found{where}, and the agent can't run without "
+                     f"it: see \"If the service can't find the command\" in {DOCS_URL}/agent-backends.md"))
     no_cwd = cwd_problem(cwd)
-    return [("agent command found", missing is None, missing or found),
-            ("agent working directory", no_cwd is None, no_cwd or cwd)]
+    if no_cwd and not owner and agent_cfg.sandbox == "bwrap":
+        # only your own DM's agent runs there, and without an owner there is none
+        rows.append(("agent working directory", True, f"not used without access.owner ({no_cwd})"))
+    else:
+        rows.append(("agent working directory", no_cwd is None, no_cwd or cwd))
+    return rows
 
 
 def _mcp_doctor_checks(cfg, status_path: Path) -> list[tuple[str, bool, str]]:
@@ -588,7 +663,19 @@ def _java_hint(need: int = 25) -> str:
     which every signal-cli since 0.14 needs. The package name is known for 25."""
     if need > 25:
         return f"Java {need} or later"
-    return "Java 25 or later from your distribution (Fedora: sudo dnf install java-25-openjdk-headless)"
+    return ("Java 25 or later from your distribution (Fedora: sudo dnf install java-25-openjdk-headless; "
+            "Ubuntu: sudo apt install openjdk-25-jre-headless; Arch: sudo pacman -S jre25-openjdk-headless) "
+            "or from https://adoptium.net")
+
+
+def _is_native(cli_bin: str | None) -> bool:
+    """Whether the installed signal-cli is the native build, which needs no
+    Java: a program, where the Java build is a shell script."""
+    try:
+        with open(cli_bin or "", "rb") as f:
+            return f.read(4) == b"\x7fELF"
+    except OSError:
+        return False
 
 
 def _signal_cli_template() -> Path:
@@ -621,22 +708,31 @@ def _signal_cli_java(cli_bin: str | None) -> tuple[int | None, str]:
 def _java_check(cli_bin: str | None) -> tuple[str, bool, str]:
     """Doctor's Java row, for the signal-cli that is installed. If that one
     doesn't say what it needs, only Java 25 passes: too old a Java is the
-    likely reason, and the check is there to tell."""
+    likely reason, and the check is there to tell. A native build needs none,
+    and with no signal-cli to judge by, the row only warns."""
+    if _is_native(cli_bin):
+        return "Java", True, "not needed: the installed signal-cli is a native build"
     known, why = _signal_cli_java(cli_bin)
     need = known or (25 if cli_bin else 21)
     label = f"Java {need}+"
+
+    def bad(detail: str) -> tuple[str, bool, str]:
+        return (label, False, detail) if cli_bin else \
+            (label, True, f"warning: {detail}. signal-cli's native build needs no Java")
     java = shutil.which("java")
     if not java:
-        return label, False, f"{why}: install {_java_hint(need)}"
+        if known and why.startswith("signal-cli "):  # it ran just now, and said its version
+            return label, True, "no java on the PATH, but the installed signal-cli runs without it"
+        return bad(f"java was not found, and {why}: install {_java_hint(need)}")
     try:
         result = subprocess.run([java, "-version"], capture_output=True, text=True, timeout=20)
     except (OSError, ValueError, subprocess.SubprocessError) as e:
-        return label, False, f"cannot run java -version ({type(e).__name__})"
+        return bad(f"cannot run java -version ({type(e).__name__})")
     line, major = _java_version(f"{result.stderr or ''}\n{result.stdout or ''}")
     if major is None:
-        return label, False, f"can't read the version from java -version; {why}"
+        return bad(f"can't read the version from java -version; {why}")
     if major < need:
-        return label, False, f"found {line}, but {why}: install {_java_hint(need)}"
+        return bad(f"found {line}, but {why}: install {_java_hint(need)}")
     if known is None and major >= 25:
         return label, True, line
     return label, True, f"{line} ({why})"
@@ -656,7 +752,7 @@ def _java_version(output: str) -> tuple[str, int | None]:
 
 @cli.command("channel")
 @click.option("--agent", "agent_name", default=None,
-              help="Which mcp.agents key to use (default: the first).")
+              help="Which mcp.agents key to use (default: the first enabled one).")
 @click.option("--log-level", default="WARNING",
               type=click.Choice(["DEBUG", "INFO", "WARNING", "ERROR"]))
 @click.pass_context
@@ -682,7 +778,10 @@ def channel_cmd(ctx, agent_name, log_level):
     if not cfg.mcp.enabled or not agents:
         err_console.print("[red]The channel needs the MCP server: set mcp.enabled and an mcp.agents key.[/red]")
         sys.exit(1)
-    agent = next((a for a in agents if a.name == agent_name), None) if agent_name else agents[0]
+    agent = next((a for a in agents if (a.name == agent_name if agent_name else a.enabled)), None)
+    if agent is None and not agent_name:
+        err_console.print("[red]No mcp.agents entry is enabled:[/red] `hollerback enable <name>` switches one on.")
+        sys.exit(1)
     if agent is None:
         err_console.print(f"[red]No mcp.agents entry named {agent_name!r}[/red]")
         sys.exit(1)
@@ -764,7 +863,7 @@ def groups_trust(ctx, group_id):
     if group_id in cfg.access.trusted_groups:
         console.print(f"Already trusted: {found[group_id]['name'] or group_id}")
     else:
-        edit_trusted_groups(config_path, add=group_id)
+        _rewrite_or_exit(config_path, lambda: edit_trusted_groups(config_path, add=group_id))
         console.print(f"[green]✓[/green] Trusted {found[group_id]['name'] or group_id}. "
                       "A running gateway picks this up on the next group message.")
     if cfg.access.dm_policy == "open":
@@ -783,7 +882,7 @@ def groups_untrust(ctx, group_id):
     if group_id not in cfg.access.trusted_groups:
         err_console.print(f"[red]Not a trusted group:[/red] {group_id}")
         sys.exit(1)
-    edit_trusted_groups(config_path, remove=group_id)
+    _rewrite_or_exit(config_path, lambda: edit_trusted_groups(config_path, remove=group_id))
     console.print(f"[green]✓[/green] No longer trusted: {group_id}")
 
 
@@ -1020,7 +1119,10 @@ def pairing_list(ctx):
         console.print("[dim]No pending codes.[/dim]")
         return
     import datetime
-    table = Table("Code", "Number")
+    # the code is what `pairing approve` takes: whole at any width
+    table = Table()
+    table.add_column("Code", no_wrap=True, min_width=max(len(p.code) for p in pending))
+    table.add_column("Number")
     table.add_column("Signal account (ACI)", no_wrap=True)
     table.add_column("Expires")
     for p in pending:
@@ -1129,7 +1231,7 @@ def disable_cmd(ctx, name):
     gateway follows at once. config.yaml is rewritten: every value is kept,
     comments are not."""
     from .config import RESERVED_AGENT_NAME
-    from .integrations import ConfigEditError, disable, disabled_lines, show
+    from .integrations import ConfigEditError, ConfigUnsure, disable, disabled_lines, show
     config_path = ctx.obj["config_path"]
     cfg = _load_keys_or_exit(config_path)
     if name == RESERVED_AGENT_NAME:
@@ -1143,13 +1245,16 @@ def disable_cmd(ctx, name):
         sys.exit(1)
     try:
         result = disable(config_path, name)
+    except ConfigUnsure as e:
+        click.echo(str(e), err=True)
+        sys.exit(1)
     except ConfigEditError as e:
         click.echo(f"Could not change {config_path}: {e}. Nothing was changed.", err=True)
         sys.exit(1)
     except Exception as e:  # the type only: the text could quote the file
         click.echo(f"Could not change {config_path} ({type(e).__name__}). Nothing was changed.", err=True)
         sys.exit(1)
-    for line in disabled_lines(cfg, name, result):
+    for line in disabled_lines(cfg, config_path, name, result):
         click.echo(line)
     if result.changed:
         click.echo(f"Rewrote {config_path}: every other value is kept, comments are not. "
@@ -1262,9 +1367,9 @@ def setup(ctx):
         console.print("[green]✓[/green] signal-cli found")
 
     if not shutil.which("java"):
-        err_console.print("[red]✗[/red] java not found.\n"
+        err_console.print("[yellow]⚠[/yellow] java not found. signal-cli needs it, unless yours is the "
+                          "native build.\n"
                           f"  Install {_java_hint()}")
-        missing.append("java")
     else:
         console.print("[green]✓[/green] java found")
 
@@ -1345,11 +1450,12 @@ def setup(ctx):
             console.print("Aborted.")
             sys.exit(0)
 
-    save_config(cfg, config_path)
+    _rewrite_or_exit(config_path, lambda: save_config(cfg, config_path))
     console.print(f"\n[green]✓[/green] Config written to {config_path}")
 
     key_file = config_path.parent / "agent-keys" / "default.key"
     key_file.parent.mkdir(parents=True, exist_ok=True)
+    os.chmod(key_file.parent, 0o700)
     key_file.write_text(cfg.mcp.agents[0].key)
     os.chmod(key_file, 0o600)
 
@@ -1386,7 +1492,7 @@ def client_instructions(cfg: Config, config_path: Path, key_file: Path, key: str
     import json
     import shlex
     host = "127.0.0.1" if cfg.mcp.host in ("0.0.0.0", "::") else cfg.mcp.host
-    mcp_url = f"http://{host}:{cfg.mcp.port}/mcp"
+    mcp_url = f"http://{bracketed(host)}:{cfg.mcp.port}/mcp"
     binary = shutil.which("hollerback") or "hollerback"
     channel_args = ["channel"]
     if config_path.expanduser().resolve() != DEFAULT_CONFIG_PATH.expanduser().resolve():

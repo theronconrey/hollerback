@@ -34,7 +34,7 @@ class Rig:
                           dm_policy=policy, allowed_users=list(allowed),
                           trusted_groups=groups, group_prefix="!bot")
         self.signal = MagicMock(send=AsyncMock(return_value=1), send_read_receipt=AsyncMock(),
-                                status=StreamStatus(), own_aci=None)
+                                status=StreamStatus(), own_aci=None, own_aci_settled=AsyncMock())
         self.gw._signal = self.signal
         self.mcp = build_mcp_server(
             signal_account=GATEWAY, trust=self.gw._trust, signal_client=self.signal,

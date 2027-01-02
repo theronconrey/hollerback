@@ -24,7 +24,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
-from .logsafe import error_text
+from .logsafe import error_text, mask_numbers
 
 log = logging.getLogger(__name__)
 
@@ -89,7 +89,8 @@ class SessionStore:
         except (OSError, ValueError) as e:
             if strict and isinstance(e, OSError):
                 raise
-            log.warning("Ignoring unreadable agent session file %s: %s", self._path, error_text(e))
+            log.warning("Ignoring unreadable agent session file %s: %s", mask_numbers(str(self._path)),
+                        error_text(e))
             return {}, {}
         agents = raw.get("agents") if isinstance(raw, dict) else None
         if not isinstance(agents, dict):

@@ -2,8 +2,8 @@ name: Gate check
 
 # Runs `python3 scripts/gate.py check <goal>` for the goal a branch is named
 # after (m9/g9.4 is G9.4) and hands back the goal's receipts file: printed in
-# the log between two marker lines and uploaded as an artifact. It pushes
-# nothing; committing the receipt is described in docs/roadmap/PROCESS.md,
+# the log between two marker lines and uploaded as an artifact. The receipt
+# this run added is printed in base64 too. It pushes nothing; committing the receipt is described in docs/roadmap/PROCESS.md,
 # "Check receipts from CI".
 
 on:
@@ -36,7 +36,7 @@ jobs:
     steps:
       # The pushed commit with its whole history: a receipt names its commit,
       # and the gate compares commits by ancestry.
-      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
           fetch-depth: 0
@@ -45,10 +45,10 @@ jobs:
       # Same setup as ci.yml's test and pi-integration jobs. Nothing here may
       # leave a file git sees in the checkout (.venv is ignored, the Pi SDK is
       # installed globally): gate.py refuses a dirty tree.
-      - uses: actions/setup-python@bb5e5575e12eb054fcabfc659449102a2e4d0c9d # v6
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
-      - uses: actions/setup-node@60edb5dd545a775178f52524783378180af0d1f8 # v6
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 22
       # setup-node's Node lives in the runner's tool cache, outside /usr. The
@@ -73,7 +73,7 @@ jobs:
               echo "$NODE_UNDER_USR/bin" >> "$GITHUB_PATH"
               ;;
           esac
-      - uses: astral-sh/setup-uv@7de2e473a0ea5c3b2a3b86fc1e446248e4d499fb # v6
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           enable-cache: true
 
@@ -113,7 +113,7 @@ jobs:
           test -d "$PI_SDK_ROOT" || { echo "the Pi SDK directory does not exist"; exit 1; }
 
       # Exits non-zero when a check fails or the tree is not clean, which
-      # fails the job; the two steps after it still run.
+      # fails the job; the steps after it still run.
       - name: Run the goal's checks
         env:
           GOAL: ${{ steps.goal.outputs.goal }}
@@ -131,9 +131,26 @@ jobs:
           fi
           echo "-----END RECEIPTS $GOAL-----"
 
+      # GitHub masks some text in logs, which would change a receipt copied
+      # from the step above. Only what this run added to the pushed commit's
+      # file is printed here: `base64 -d` gives the line to append.
+      - name: Print this run's receipt in base64
+        if: ${{ !cancelled() && steps.goal.outputs.goal != '' }}
+        env:
+          GOAL: ${{ steps.goal.outputs.goal }}
+        run: |
+          file="docs/roadmap/receipts/$GOAL.jsonl"
+          before="$(git cat-file -s "HEAD:$file" 2> /dev/null || echo 0)"
+          echo "-----BEGIN RECEIPT BASE64 $GOAL-----"
+          if [ -f "$file" ] && [ "$(stat -c %s "$file")" -gt "$before" ]; then
+            tail -c "+$((before + 1))" "$file" | base64 -w 0
+            echo
+          fi
+          echo "-----END RECEIPT BASE64 $GOAL-----"
+
       - name: Upload the receipts
         if: ${{ !cancelled() && steps.goal.outputs.goal != '' }}
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v6
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: receipts-${{ steps.goal.outputs.goal }}
           path: docs/roadmap/receipts/${{ steps.goal.outputs.goal }}.jsonl

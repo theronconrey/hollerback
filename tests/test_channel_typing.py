@@ -52,7 +52,7 @@ class Rig:
         self.signal = MagicMock(send=send, send_group=send_group, send_typing=send_typing,
                                 send_read_receipt=AsyncMock(), close=AsyncMock(),
                                 list_groups=AsyncMock(return_value=[]),
-                                status=StreamStatus(), own_aci=None)
+                                status=StreamStatus(), own_aci=None, own_aci_settled=AsyncMock())
         self.gw._signal = self.signal
         if self.gw._channel_typing is not None:
             self.gw._channel_typing = ChannelTyping(self.gw._send_typing, limit=limit, interval=interval)
@@ -62,7 +62,8 @@ class Rig:
         mcp = build_mcp_server(
             signal_account=GATEWAY, trust=self.gw._trust, signal_client=self.signal,
             message_buffer=self.gw._buffer, agents=[("t", KEY)], host="127.0.0.1", port=0,
-            groups=self.groups, channel_typing=self.gw._channel_typing)
+            groups=self.groups, channel_typing=self.gw._channel_typing,
+            agent_backend=self.gw._agent_backend is not None)
         self.server = uvicorn.Server(uvicorn.Config(
             mcp.streamable_http_app(), host="127.0.0.1", port=0, log_level="warning",
             timeout_graceful_shutdown=1))
@@ -427,7 +428,8 @@ async def test_channel_typing_safe_older_gateway_is_never_asked(tmp_path):
 @pytest.mark.parametrize("off", [{"agent_typing": False}, {"agent_backend": MagicMock()}])
 async def test_channel_typing_safe_off_is_a_no_op(tmp_path, off):
     rig = Rig(tmp_path, **off)
-    assert rig.gw._channel_typing is None
+    # beside a backend it is there for the conversations a key answers (G11.3); none here
+    assert (rig.gw._channel_typing is None) is ("agent_typing" in off)
     rig.gw._router = None  # the backend isn't under test
     async with rig:
         ch = await rig.connect()

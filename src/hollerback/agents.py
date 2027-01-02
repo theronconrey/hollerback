@@ -46,6 +46,9 @@ class AgentRegistry:
         self._loaded = config_path is None
         # whether the entries are a valid file's (start's, until the first read)
         self._valid = True
+        # whether they aren't because the file's access.owner is another one:
+        # only a restart (or the old setting) helps (G11.3, for `status`)
+        self.owner_changed = False
         # verify runs in worker threads (to_thread) from several requests; one
         # must not see the old keys while another thread is re-reading the file
         # (re-entrant: caller holds it around entry)
@@ -69,6 +72,7 @@ class AgentRegistry:
         self._stamp, self._loaded = stamp, True
         # emptied first: nothing below can leave the old keys in force
         old, self._entries, self._valid = self._entries, (), False
+        self.owner_changed = False
         try:
             # the whole file, as at start (decisions/integrations.md, 3); its
             # load-time warnings are logged again
@@ -83,6 +87,7 @@ class AgentRegistry:
             return
         if owner_changed:
             # as an invalid file: no key, the last valid answering. No values
+            self.owner_changed = True
             log.warning("access.owner in %s is not the one this gateway started with, refusing every "
                         "agent key until it is restarted (or the setting is put back)", self._path)
             return

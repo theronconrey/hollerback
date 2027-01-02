@@ -14,7 +14,7 @@ from pathlib import Path
 
 import yaml
 
-from .config import _trusted_groups
+from .config import _trusted_groups, keep_owner, read_yaml
 from .logsafe import error_text
 from .signal_client import IncomingMessage
 
@@ -55,8 +55,7 @@ class TrustedGroups:
             return
         self._stamp, self._loaded = stamp, True
         try:
-            with open(self._path) as f:
-                raw = yaml.safe_load(f) or {}
+            raw = read_yaml(self._path) or {}
             if not isinstance(raw, dict):
                 raise ValueError("config.yaml must be a mapping")
             access = raw.get("access") or {}
@@ -115,27 +114,38 @@ def addressed_text(msg: IncomingMessage, own_aci: str | None, prefix: str | None
 def _render_mentions(text: str, spans: tuple, own_aci: str | None) -> str:
     """Drop the gateway's own mention placeholder; every other mention becomes
     '@someone'. Never a name: signal-cli's mention "name" is the member's
-    phone number (or ACI), and other members never agreed to share it."""
+    phone number (or ACI), and other members never agreed to share it. The
+    spaces on both sides of a dropped one become one, or none at the start or
+    end of a line (G11.3); all other white space stays as it was sent."""
     own = own_aci.lower() if own_aci else None
-    out, k = [], 0
+    parts, k = [""], 0  # the text between the dropped mentions
     for ch in text:
         if ch != MENTION_PLACEHOLDER:
-            out.append(ch)
+            parts[-1] += ch
             continue
         uuid = spans[k] if k < len(spans) else None
         k += 1
         if own and uuid and uuid.lower() == own:
-            continue
-        out.append("@someone")
-    return "".join(out)
+            parts.append("")
+        else:
+            parts[-1] += "@someone"
+    out = parts[0]
+    for part in parts[1:]:
+        before, after = out.rstrip(" \t"), part.lstrip(" \t")
+        if not before or before[-1] == "\n":
+            out += after  # the start of a line: its indentation stays
+        elif after and after[0] in "\r\n":
+            out = before + after
+        else:
+            out = before + (" " if (before, after) != (out, part) else "") + after
+    return out
 
 
 def edit_trusted_groups(config_path: Path, add: str | None = None, remove: str | None = None) -> list[str]:
     """Add or remove one id in access.trusted_groups; every other value in
     config.yaml is kept. The file is rewritten (atomically, mode 0600), so
     comments and key order are not kept. Returns the new list."""
-    with open(config_path) as f:
-        raw = yaml.safe_load(f) or {}
+    raw = read_yaml(config_path) or {}
     access = raw.setdefault("access", {})
     if access is None:
         access = raw["access"] = {}
@@ -147,7 +157,8 @@ def edit_trusted_groups(config_path: Path, add: str | None = None, remove: str |
     access["trusted_groups"] = groups
     fd, tmp = tempfile.mkstemp(dir=config_path.parent, prefix=".config_")
     try:
-        with os.fdopen(fd, "w") as f:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            keep_owner(f.fileno(), config_path)
             yaml.dump(raw, f, default_flow_style=False)
         os.chmod(tmp, 0o600)
         os.replace(tmp, config_path)

@@ -1,14 +1,18 @@
-"""Tests for scripts/ci_goal.py: which goal a CI run checks (G9.1)."""
+"""Tests for scripts/ci_goal.py: which goal a CI run checks (G9.1), and for the
+base64 copy of the run's receipt that gate-check.yml prints (G11.5)."""
 
 from __future__ import annotations
 
+import base64
 import subprocess
 import sys
 import textwrap
 from pathlib import Path
 
 import pytest
+import yaml
 
+WORKFLOW = Path(__file__).resolve().parents[1] / ".github" / "workflows" / "gate-check.yml"
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "ci_goal.py"
 
 PLAN = textwrap.dedent(
@@ -213,3 +217,49 @@ def test_ci_goal_reads_the_repository_plan_by_default() -> None:
     assert proc.stdout == "G9.1\n"
     assert run(None, "--branch", "main").returncode != 0
     assert run(None, "--goal", "G0.999").returncode != 0
+
+
+# --- gate-check.yml's step that prints the run's receipt in base64 ---
+
+
+def receipt_step() -> dict:
+    steps = yaml.safe_load(WORKFLOW.read_text())["jobs"]["check"]["steps"]
+    [step] = [s for s in steps if "RECEIPT BASE64" in s.get("run", "")]
+    return step
+
+
+@pytest.mark.parametrize("committed", [None, b"", b'{"old": 1}\n{"old": 2}\n'])
+@pytest.mark.parametrize("added", [b"", b'{"actor": "ci", "tail": "' + "\u00e9".encode() * 300 + b'"}\n'])
+def test_gate_check_prints_only_this_runs_receipt_in_base64(tmp_path: Path, committed, added) -> None:
+    def git(*args: str) -> None:
+        subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", *args],
+                       cwd=tmp_path, check=True, timeout=30)
+
+    file = tmp_path / "docs" / "roadmap" / "receipts" / "G9.4.jsonl"
+    file.parent.mkdir(parents=True)
+    (tmp_path / "other").write_text("x")
+    if committed is not None:
+        file.write_bytes(committed)
+    git("init", "-q")
+    git("add", "-A")
+    git("commit", "-q", "-m", "x")
+    if added:
+        with file.open("ab") as fh:
+            fh.write(added)
+    proc = subprocess.run(
+        ["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", receipt_step()["run"]],
+        cwd=tmp_path, env={"PATH": "/usr/bin:/bin", "GOAL": "G9.4"},
+        capture_output=True, text=True, timeout=30, check=False,
+    )
+    assert proc.returncode == 0 and proc.stderr == "", proc.stderr
+    begin, *printed, end = proc.stdout.splitlines()
+    assert (begin, end) == ("-----BEGIN RECEIPT BASE64 G9.4-----", "-----END RECEIPT BASE64 G9.4-----")
+    assert len(printed) == (1 if added else 0)
+    assert base64.b64decode("".join(printed)) == added
+
+
+def test_gate_check_prints_the_receipt_also_when_a_check_failed() -> None:
+    step = receipt_step()
+    assert step["if"] == "${{ !cancelled() && steps.goal.outputs.goal != '' }}"
+    assert step["env"] == {"GOAL": "${{ steps.goal.outputs.goal }}"}
+    assert "${{" not in step["run"]

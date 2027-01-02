@@ -36,7 +36,7 @@ SCOPES = [  # a's answers (None: the entry has none) -> where it may send
     (["groups"], [GID, GID2]), (["group:" + GID], [GID]), (["groups", "contacts"], [OTHER, C_NUM, T1, GID, GID2]),
     (["owner", "group:" + GID2], [OWNER, O_NUM, GID2]), ([], []),
 ]
-REFUSED = {"success": False, "error": NOT_ANSWERED}
+REFUSED = {"success": False, "error": NOT_ANSWERED, "code": "not_answered"}
 SENT = {"success": True, "error": None}
 
 
