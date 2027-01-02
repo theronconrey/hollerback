@@ -44,7 +44,8 @@ release notes (`release.yml`), so its links are absolute and it opens with
 what hollerback is. README links are absolute too, to `main` (PyPI shows the
 README; the one tag in it is in the `signal-cli.service` URL and the version
 in the status line: bump both at a release, and the `git clone --branch` in
-`docs/mcp-clients.md`). Put new text in the section it belongs to,
+`docs/mcp-clients.md`, the version in `SECURITY.md`, and, in a pull request of
+its own, the one in `integrations/pi/README.md`). Put new text in the section it belongs to,
 and update what it contradicts elsewhere ("What doesn't work yet" and "Where
 this is going" in the README, this file). Describe what the code does, not
 what the goal's outcome says it should do. The `docs` checks in `plan.toml`
