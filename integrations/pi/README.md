@@ -29,7 +29,7 @@ You need Linux or another POSIX system, Node 22.19.0 or later, Pi 1.11.0 with a 
 **1. Get the extension** at the version of your gateway, and register it with Pi:
 
 ```sh
-git clone --branch v0.6.1 https://github.com/theronconrey/hollerback
+git clone --branch v0.6.0 https://github.com/theronconrey/hollerback
 pi install ./hollerback/integrations/pi
 ```
 
