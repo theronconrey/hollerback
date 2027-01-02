@@ -97,7 +97,7 @@ async function runtime(factories, fauxOptions = {}) {
   const modelRuntime = await sdk.ModelRuntime.create({ authPath: join(agentDir, 'auth.json'), modelsPath: null,
     modelsStorePath: join(agentDir, 'models-cache.json'), allowModelNetwork: false, refreshOnCreate: false });
   modelRuntime.registerNativeProvider(faux.provider);
-  const starts = [], errors = [], previews = [], notices = [], plans = new Map();
+  const starts = [], errors = [], previews = [], notices = [], statuses = [], plans = new Map();
   let settled = 0, approve = false;
   const observer = pi => {
     pi.on('before_agent_start', e => {
@@ -115,10 +115,13 @@ async function runtime(factories, fauxOptions = {}) {
   const { session } = await sdk.createAgentSession({ cwd, agentDir, settingsManager, resourceLoader: loader,
     sessionManager: sdk.SessionManager.inMemory(cwd), modelRuntime, model: faux.getModel(), noTools: true, thinkingLevel: 'off' });
   await session.bindExtensions({ mode: 'tui', onError: e => errors.push(e), uiContext: {
-    notify: text => notices.push(text), setStatus() {}, setWidget() {},
-    confirm: async (title, text) => { previews.push(`${title}\n${text}`); return approve; },
+    notify: text => notices.push(text), setStatus: (_key, text) => { statuses.push(text); }, setWidget() {},
+    confirm: async (title, text, { signal }) => { // As Pi's dialog: an abort closes it, a no.
+      previews.push(`${title}\n${text}`);
+      return Promise.race([approve, once(signal, 'abort').then(() => false)]);
+    },
   } });
-  return { session, faux, starts, previews, notices, errors, plans, setApprove(value) { approve = value; },
+  return { session, faux, starts, previews, notices, statuses, errors, plans, setApprove(value) { approve = value; },
     wait: n => until(() => settled >= n || errors.length, `agent_settled ${n}`).then(() => assert.deepEqual(errors, [])),
     async close() { session.dispose(); await modelRuntime.dispose(); } };
 }
@@ -492,7 +495,7 @@ async function rig({ respond, whoami, config = {}, ask, pause, realLock = false 
   const { createHollerbackExtension } = await loadPrototype();
   const { createTransport } = await import('../transport.mjs');
   const gw = await gateway({ respond, whoami });
-  const delivered = [], answers = []; // Barriers at the transport/extension boundary, not timers.
+  const delivered = [], answers = [], follows = []; // Barriers at the transport/extension boundary, not timers.
   const lock = `/tmp/hollerback-pi-${process.getuid()}/${new URL(gw.config.baseUrl).port}-${ownerAci}.lock`;
   const locked = () => existsSync(lock);
   let releases = 0;
@@ -503,14 +506,16 @@ async function rig({ respond, whoami, config = {}, ask, pause, realLock = false 
         const standing = await (ask ? ask() : transport.whoami(opts));
         answers.push(standing);
         return standing;
-      }, follow: opts => transport.follow({ ...opts,
-        onMessage(dm) { opts.onMessage(dm); delivered.push(dm.id); } }) };
+      }, follow(opts) {
+        follows.push(opts);
+        return transport.follow({ ...opts, onMessage(dm) { opts.onMessage(dm); delivered.push(dm.id); } });
+      } };
     } });
   const r = await runtime([factory]);
   const plan = (seq, text) => r.plans.set(id(seq), [
     answer(fauxToolCall('hollerback_reply', { messageId: id(seq), text }), { stopReason: 'toolUse' }), answer('done')]);
   const cmd = args => r.session.prompt(`/hollerback ${args}`);
-  return { gw, r, delivered, answers, config, cmd, plan, locked,
+  return { gw, r, delivered, answers, follows, config, cmd, plan, locked,
     released: n => until(() => releases >= n, `disarmed ${n} time(s)`),
     releases: () => releases,
     async arm(mode = 'auto') {
@@ -742,6 +747,7 @@ async function retryArming() {
             oneNotice(t.notices(), notYet, `${label}, ${mode}: one notice for all tries`);
             await t.cmd('status');
             oneNotice(t.notices(), new RegExp(`Arming${mode === 'auto' ? ' auto' : ''} \\(waiting for hollerback\\)`), label);
+            assert.equal(t.r.statuses.at(-1), 'Signal: waiting for hollerback', label);
             await t.cmd(mode);
             oneNotice(t.notices(), /Already armed or arming/, label);
             t.gw.emit(100 + n, 'DM 0'); // Nobody listens yet.
@@ -772,6 +778,12 @@ async function retryArming() {
       oneNotice(t.notices(), enableHint, label);
       assert.equal(t.gw.count('/whoami'), asked + 1);
     }
+    // Off ends a pause under way, however long it is: this one never ends by itself.
+    t.gw.setWhoami(unavailable[0][1]);
+    await t.cmd('auto');
+    assert.equal((await next()).signal.aborted, false);
+    await t.cmd('off');
+    await t.released(++n);
     assert.deepEqual(t.r.starts, []);
     assert.deepEqual(t.gw.posts, []);
     assert.deepEqual(t.r.errors, []);
@@ -788,7 +800,9 @@ async function retryStops() {
     assert.ok(t.locked(), label);
   };
   const silent = async label => { // Longer than the first pause, 1 s: no try is left behind.
+    const ended = Date.now();
     await until(() => !t.locked(), `${label}: lock released`);
+    assert.ok(Date.now() - ended < 500, `${label}: the pause was cut short`);
     const asked = t.gw.count('/whoami');
     t.gw.setWhoami(who('pi'));
     await delay(1300);
@@ -853,6 +867,7 @@ async function retryBeforeTurn() {
         await until(() => t.r.session.isIdle, 'idle');
       }
       const old = seq;
+      let open;
       for (const [label, whoami] of unavailable) {
         t.notices();
         const calls = t.r.faux.state.callCount, events = t.gw.count('/events');
@@ -860,6 +875,11 @@ async function retryBeforeTurn() {
           t.dm(++seq);
           await until(() => t.delivered.includes(id(seq)), 'second DM queued');
           t.gw.setWhoami(whoami);
+          if (mode === 'on' && label === '500') { // The confirmation of the draft is open meanwhile.
+            t.r.setApprove(new Promise(() => {}));
+            open = t.cmd(`send ${id(old)}`);
+            await until(() => t.r.previews.length === 1, 'confirmation open');
+          }
           whoami(res);
         });
         t.dm(++seq);
@@ -868,10 +888,10 @@ async function retryBeforeTurn() {
         oneNotice(t.notices(), forNow, `${label}, ${mode}`);
         await until(() => t.gw.listeners() === 0, `${label}: the connection ended`);
         t.dm(++seq); // During the outage.
-        if (mode === 'on' && old) {
-          await t.cmd(`send ${id(old)}`);
-          oneNotice(t.notices(), /No pending draft/, label);
-        }
+        await open; // The outage closed it.
+        await t.cmd('status');
+        oneNotice(t.notices(), /Arming.* \(waiting for hollerback\); 0 queued/, label);
+        t.r.setApprove(true);
         step.end();
         const second = await next();
         assert.equal(second.ms, 2000, label);
@@ -881,7 +901,12 @@ async function retryBeforeTurn() {
         await until(() => t.gw.count('/events') > events, `${label}: armed again`);
         oneNotice(t.notices(), /^Hollerback: Armed/, label);
         assert.equal(t.r.faux.state.callCount, calls, `${label}: no turn for what came before`);
+        if (mode === 'on') {
+          await t.cmd(`send ${id(old)}`);
+          oneNotice(t.notices(), /No pending draft/, `${label}: a draft from before the outage is gone`);
+        }
         const starts = t.r.starts.length;
+        t.follows.at(-2).onMessage({ id: id(++seq), text: 'late callback of the ended connection' });
         t.dm(++seq);
         if (mode === 'auto') await until(() => t.gw.posts.length > posts, `${label}: the next DM is answered`);
         else {
@@ -974,7 +999,7 @@ async function whoamiInFlight() {
     await asked;
     await t.cmd('off');
     await t.released(2);
-    assert.equal(t.notices().filter(notice => enableHint.test(notice)).length, 0, 'off is not a refusal');
+    assert.equal(t.notices().filter(notice => enableHint.test(notice) || notYet.test(notice)).length, 0, 'off is neither a refusal nor an outage');
     // A local turn starts while the answer is awaited: the yes is stale by then, so it asks again.
     t.gw.setWhoami(who('pi'));
     await t.arm();
