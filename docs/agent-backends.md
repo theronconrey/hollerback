@@ -39,14 +39,16 @@ agent:
   # progress_max: 3           # at most this many per turn
 ```
 
-Restart the gateway with `hollerback start --detach`, and run `hollerback doctor`: it has a row for the command and one for the directory.
+Restart the gateway with `hollerback start --detach`, and run `hollerback doctor`: it has a row for the command, one for what runs it (`node` for claude-agent-acp) and one for the directory. The row for the directory fails only where the directory is used: with the sandbox on and no `access.owner`, nothing runs there.
 
-**If the service can't find the command.** A systemd user service has a shorter `PATH` than your shell, usually only the system directories. Write the full path that `command -v claude-agent-acp` prints in `agent.command`. claude-agent-acp also needs `node` on the service's `PATH`. Node from your distribution is there; one from nvm or a similar tool is not, and then the start ends with `ConnectionError: Connection closed` in the log. For that, run `systemctl --user edit hollerback`, add these lines with the directory that `dirname "$(command -v node)"` prints, and start the gateway again:
+**If the service can't find the command.** A systemd user service has a shorter `PATH` than your shell, usually only the system directories. Write the full path that `command -v claude-agent-acp` prints in `agent.command`. claude-agent-acp also needs `node` on the service's `PATH`. Node from your distribution is there; one from nvm or a similar tool is not, and then `hollerback start` ends with `Cannot start: agent.command ... exited as soon as it was started, with status 127: it needs node, which is not on the gateway's PATH`. Version 0.6.0 ended with a traceback instead, whose last line was `ConnectionError: Connection closed` or `ConnectionResetError: Connection lost`. `hollerback doctor` looks for `node` on the service's `PATH`, as far as it can tell: that of the running service, or else one set in the unit, or else the one systemd gives your user services. When it can't tell, or no unit is installed, it looks on your shell's `PATH`; the row says which one it was. To give the service your `node`, run `systemctl --user edit hollerback`, add these lines with the directory that `dirname "$(command -v node)"` prints, and start the gateway again:
 
 ```ini
 [Service]
 Environment=PATH=/home/you/.nvm/versions/node/v22.19.0/bin:/usr/local/bin:/usr/bin
 ```
+
+`agent.command: ./agent` is the file `agent` in `agent.cwd`. Only if there is none is `agent` looked up on the `PATH`.
 
 **Logins.** In your own DM claude-agent-acp uses your Claude Code login. If you have none on this machine, install [Claude Code](https://code.claude.com/docs/en/setup), run `claude` once as the same user and sign in. Everyone else's sessions run in the [sandbox](sandbox.md), which can't see that login: without `shared_api_key_file` (or `shared_login: owner`) those people get a fixed "I can't answer here right now" reply. Last used with claude-agent-acp 0.120.1. The sandbox has never been run with a real login, only with its self-test and stand-ins.
 
@@ -63,7 +65,7 @@ agent:
   secret: "<GOOSE_SERVER__SECRET_KEY of that goose serve>"
 ```
 
-Or `discover: true` instead of `url` and `secret`: hollerback finds a `goose serve` run by your user and reads its port and secret from that process. With Goose Desktop open, that is Desktop's own server (preferred over others); it uses TLS with Goose's self-signed certificate, `~/.config/goose/tls/server.pem`, which hollerback trusts (`agent.tls_cert` names a different file). hollerback only uses a process that itself holds the listening socket, so the secret is never sent to anything else on that port. A wrong secret or an untrusted certificate is reported as an error that names the setting.
+Or `discover: true` instead of `url` and `secret`: hollerback finds a `goose serve` run by your user and reads its port and secret from that process. With Goose Desktop open, that is Desktop's own server (preferred over others); it uses TLS with Goose's self-signed certificate, `~/.config/goose/tls/server.pem`, which hollerback trusts (`agent.tls_cert` names a different file). hollerback only uses a process that itself holds the listening socket, so the secret is never sent to anything else on that port. A wrong secret or an untrusted certificate is reported as an error that names the setting. If goose serve can't be reached when the gateway starts, `hollerback start` ends with one line that says so.
 
 **Conversations.** Each sender gets their own agent session. One turn runs at a time per sender: with `agent.busy: queue` (default) later messages wait their turn; with `cancel` a new message cancels the running turn. The agent's reply is sent as one Signal message: its final message only (the text after its last tool call, so narration such as "Let me check" isn't sent), without SDK notices (logged instead), and with Markdown headings, lists, code fences and links rewritten as plain text.
 

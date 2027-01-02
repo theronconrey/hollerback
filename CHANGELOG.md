@@ -24,6 +24,16 @@ Published releases are on [PyPI](https://pypi.org/project/hollerback/) and tagge
 | An open `GET /mcp` stream ends within about 15 seconds of its key being disabled. | Nothing. |
 | `hollerback channel` without `--agent` uses the first enabled key. With none enabled it stops and says so. | Nothing, or enable a key. |
 | An IPv6 `mcp.host` is printed in brackets in the addresses `setup` and `enable` show. | Nothing. |
+| An agent that exits as soon as it is started, as claude-agent-acp does when `node` is not on the service's `PATH`, ends `hollerback start` with one line that gives its exit status and, if that is the reason, names `node`. So does a goose serve that can't be reached. Before, each ended with a traceback. An agent for contacts, groups and guests (the sandbox) that can't start is one line in the log. | Nothing. |
+| `hollerback doctor` has a new row with `agent.backend: acp-stdio`: whether the program that runs the agent (`node` for claude-agent-acp) is on the service's `PATH`, and which `PATH` it looked at. If it can't tell the service's `PATH` it warns instead of failing. | If the row fails, see [If the service can't find the command](https://github.com/theronconrey/hollerback/blob/main/docs/agent-backends.md). |
+| `hollerback doctor` no longer fails the agent's working directory where the gateway doesn't use it: with the sandbox on and no `access.owner`. | Nothing. |
+| `agent.command: ./agent` is now the file `agent` in `agent.cwd`. Before, the `./` was dropped and `agent` was looked up on the `PATH`; that still happens when there is no such file in `agent.cwd`. | Nothing, unless `agent.cwd` and your `PATH` both have one: the one in `agent.cwd` is now used, with new agent sessions. |
+| `hollerback setup` goes on without Java, and `hollerback doctor` warns instead of failing while signal-cli isn't installed: signal-cli also ships a native build, which needs no Java. Doctor passes the Java row for a native build, and still fails it when the installed signal-cli needs a newer Java than it finds. The hint names the Java package for Fedora, Ubuntu and Arch. | Nothing. |
+| `hollerback setup` makes the `agent-keys` directory with mode 0700, and sets an existing one to it. | Nothing. Without running setup again: `chmod 700 ~/.config/hollerback/agent-keys`. |
+| `hollerback pairing list` shows the whole code in a narrow terminal. | Nothing. |
+| With `mcp.host` on an address that isn't loopback, the log has one warning at each start: keys and messages cross the network unencrypted. The gateway starts as before. | Set `mcp.host: 127.0.0.1` unless you need the other address. |
+| Log lines about the agent session file, the MCP status file and the Claude settings check no longer show a phone number that is in a path, or text from a settings file. | Nothing. |
+| claude-agent-acp's `auth/status_update` and `quota/status_update` notifications, which hollerback doesn't use, no longer log a traceback. | Nothing. |
 
 ## 0.6.0 - 2027-01-01
 

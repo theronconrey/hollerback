@@ -198,6 +198,11 @@ SIGNAL_CLI_REMOTE_WARNING = (
     "stream cross the network in the clear, and anyone who can reach signal-cli "
     "controls the Signal account. Only use this through an SSH tunnel or VPN."
 )
+MCP_REMOTE_WARNING = (
+    "mcp.host is %s, which is not a loopback address. The MCP server is plain HTTP: "
+    "agent keys and message text cross the network in the clear, and anyone who "
+    "picks up a key can use it. Only use this through an SSH tunnel or VPN."
+)
 
 
 @dataclass

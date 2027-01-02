@@ -191,6 +191,16 @@ def _drop_mcp_session_text(record: logging.LogRecord) -> bool:
     return _drop_quoted_text(record) if record.pathname.endswith(_MCP_SESSION) else True
 
 
+# claude-agent-acp pushes these to every client. hollerback has no use for
+# them, and the ACP SDK before 1.2 logs an error for a method it can't route
+_UNUSED_NOTIFICATIONS = tuple(f"Unhandled error while handling notification method={m}"
+                              for m in ("auth/status_update", "quota/status_update"))
+
+
+def _drop_unused_notifications(record: logging.LogRecord) -> bool:
+    return record.getMessage() not in _UNUSED_NOTIFICATIONS
+
+
 def quiet_libraries() -> None:
     """Keep message text out of the log lines of the libraries hollerback
     talks through, whatever the log level. Called before the MCP server is
@@ -199,7 +209,9 @@ def quiet_libraries() -> None:
         logger = logging.getLogger(name)
         if logger.getEffectiveLevel() < logging.INFO:
             logger.setLevel(logging.INFO)
-    # addFilter ignores a filter that is already there
+    # addFilter ignores a filter that is already there. This one first: it goes
+    # by the message as the SDK wrote it
+    logging.getLogger("acp.connection").addFilter(_drop_unused_notifications)
     for name in _TEXT_QUOTES:
         logging.getLogger(name).addFilter(_drop_quoted_text)
     for name in _ERRORS_QUOTE:

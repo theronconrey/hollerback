@@ -601,6 +601,21 @@ reply, and `clear_all` runs when the last `/events` stream closes.
   with bwrap: others unavailable. Shared store key adds
   `SANDBOX_SESSIONS_MARKER`; both backends `keep_keys` each other's. `hollerback
   doctor` rows: agent sandbox, bubblewrap installed, sandbox self-test, sandbox login.
+- Start errors (G11.2): `cli.start` shows an `AgentStartError` as one line
+  ("Cannot start: ..."), so its text must be a whole, LogSafe sentence.
+  `AcpStdioBackend._spawn` raises one when the connection closes before
+  `initialize` is answered (`_exit_problem`: exit status, and
+  `missing_interpreter` from the script's #! line, not for the sandboxed
+  agent); `_wait_exit` logs nothing for a process that never got that far.
+  `AcpGooseBackend._open` raises one when goose serve can't be reached.
+  Nothing is refused before the spawn because of a missing interpreter: that
+  check could be wrong, and then a working setup wouldn't start.
+  `command_path` is the one place agent.command's program is made from the
+  setting (it is in the session keys: a change there drops stored sessions).
+  Doctor looks for the interpreter on `cli._service_path()`: the running
+  service's /proc environ, the unit's Environment, `show-environment`, else
+  the shell's PATH, where a miss is only a `warning: ` row (ok, shown as ⚠)
+  if there is a service.
 - Typing indicator (G8.1): `AgentRouter` takes a `typing(conversation, on)`
   callback (`Gateway._send_typing`: DM by ACI, group by groupId, signal-cli
   `sendTyping`, `stop` to clear). Started after the turn's trust check,
@@ -782,7 +797,10 @@ never `%s`/`%r` of an exception or `log.exception`, but:
 
 A group's name goes through `_logged_name` (`guest_requests.scrub`).
 `quiet_libraries()` covers the MCP and ACP SDKs, sse_starlette, websockets
-and uvicorn; it runs in `build_mcp_server` and before an agent is spawned. An
+and uvicorn; it runs in `build_mcp_server` and before an agent is spawned. It
+also drops the ACP SDK's error for `auth/status_update` and
+`quota/status_update` (G11.2: the SDK before 1.2 can't route them), by the exact
+message, so every other notification's error stays. An
 agent's stderr is always our pipe (the ACP SDK's default changed to our own
 stderr in 1.2), logged at DEBUG in full until the process's first prompt and
 by length after it. ACIs, group ids and group names may be logged.
