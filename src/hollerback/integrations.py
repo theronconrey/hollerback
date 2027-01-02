@@ -9,13 +9,14 @@ here prints, logs or raises with a key or with the text of a config error.
 """
 
 import copy
+import fcntl
 import hmac
+import logging
 import os
 import re
 import secrets
 import signal
 import stat
-import tempfile
 import threading
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
@@ -23,8 +24,10 @@ from pathlib import Path
 
 import yaml
 
-from .config import (CONVERSATION_CLASSES, DEFAULT_CONFIG_PATH, RESERVED_AGENT_NAME, Config, _is_class,
-                     load_config, scope_covers)
+from .config import (CONVERSATION_CLASSES, DEFAULT_CONFIG_PATH, RESERVED_AGENT_NAME, Config, OwnerNotKept,
+                     _is_class, bracketed, keep_owner, load_config, read_yaml, scope_covers)
+
+log = logging.getLogger(__name__)
 
 LEGACY_AGENT_NAME = "default"  # what config loading calls the legacy mcp.secret
 
@@ -34,13 +37,104 @@ class ConfigEditError(Exception):
     holds a value from the file or another error's text."""
 
 
+class ConfigUnsure(Exception):
+    """config.yaml may have been changed: it can't be told. For the terminal."""
+
+
+# ── temporary files ──────────────────────────────────────────────────────────
+
+# config.yaml's (it has every key) beside it, and a key file's in the key directory
+CONFIG_TMP_PREFIX = ".hollerback-config."
+_CONFIG_TMP = re.compile(re.escape(CONFIG_TMP_PREFIX) + r"[0-9a-f]{16}")
+_KEY_TMP = re.compile(r"\.[a-z0-9][a-z0-9-]{0,31}\.key\.[0-9a-f]{16}")
+
+
+def _create_temp(prefix: str, dir_fd: int | None = None) -> tuple[int, str]:
+    """A new, empty file of ours, 0600: (descriptor, name). It is locked
+    (flock) until the descriptor is closed, which a killed process does too:
+    `remove_leftovers` takes only files nobody has locked."""
+    while True:
+        name = prefix + secrets.token_hex(8)
+        fd = os.open(name, os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600,
+                     dir_fd=dir_fd)
+        try:
+            os.fchmod(fd, 0o600)  # whatever the umask
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:  # a clean-up took it before we locked it: it removes it
+                os.close(fd)
+                continue
+            except OSError:  # a filesystem without locks: nothing is cleaned up there either
+                pass
+            if os.fstat(fd).st_nlink:
+                return fd, name
+            os.close(fd)  # removed before we locked it
+        except BaseException:
+            os.close(fd)
+            try:
+                os.unlink(name, dir_fd=dir_fd)
+            except OSError:
+                pass
+            raise
+
+
+def remove_leftovers(config_path: Path) -> int:
+    """Remove the temporary files a killed `enable` or `disable` left, which
+    hold keys: in the key directory and beside config.yaml. Only a regular
+    file with exactly such a name, of this user or of config.yaml's owner,
+    that no running command has locked; a symlink is never followed. Best
+    effort: returns how many were removed, and never raises an OSError."""
+    real = Path(os.path.realpath(config_path))
+    try:
+        owners = {os.geteuid(), os.stat(real).st_uid}
+    except OSError:
+        owners = {os.geteuid()}
+    removed = 0
+    for directory, shape in ((real.parent, _CONFIG_TMP), (key_dir(config_path), _KEY_TMP)):
+        try:
+            dir_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        except OSError:
+            continue
+        try:
+            for name in filter(shape.fullmatch, os.listdir(dir_fd)):
+                try:
+                    removed += _remove_leftover(name, dir_fd, owners)
+                except OSError:
+                    pass
+        except OSError:
+            pass
+        finally:
+            os.close(dir_fd)
+    if removed:
+        log.info("Removed %d temporary file(s) with keys that an interrupted command had left", removed)
+    return removed
+
+
+def _remove_leftover(name: str, dir_fd: int, owners: set[int]) -> bool:
+    # looked at before it is opened: opening a device or a pipe can do something
+    if not stat.S_ISREG(os.stat(name, dir_fd=dir_fd, follow_symlinks=False).st_mode):
+        return False
+    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=dir_fd)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid not in owners:
+            return False
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)  # an OSError: in use, or no locks here
+        # the command may have renamed it into place before we had the lock
+        if not os.path.samestat(st, os.stat(name, dir_fd=dir_fd, follow_symlinks=False)):
+            return False
+        os.unlink(name, dir_fd=dir_fd)
+        return True
+    finally:
+        os.close(fd)
+
+
 # ── the document ─────────────────────────────────────────────────────────────
 
 def load_document(path: Path) -> dict:
     """config.yaml as the mapping YAML gives, with everything in it:
     settings hollerback doesn't know included."""
-    with open(path) as f:
-        raw = yaml.safe_load(f)
+    raw = read_yaml(path)
     if raw is None:
         return {}
     if not isinstance(raw, dict):
@@ -71,23 +165,26 @@ def explicit_agents(raw: dict) -> list:
 def write_document(path: Path, raw: dict) -> None:
     """Replace config.yaml with this document, or leave it exactly as it was.
 
-    Written to a temporary file in the same directory (created 0600), synced,
+    Written to a temporary file in the same directory (`_create_temp`), synced,
     loaded with `load_config` as the gateway will (an invalid result is never
     put in place: it would lock every key out, G9.2), given the old file's
-    mode and renamed over it. A symlinked config.yaml stays a symlink: its
+    mode and owner (`keep_owner`) and renamed over it. A symlinked config.yaml stays a symlink: its
     target is what gets replaced. Comments and layout are not kept (the file
     is dumped from the parsed document); key order is."""
     real = Path(os.path.realpath(path))
     mode = stat.S_IMODE(os.stat(real).st_mode)
-    fd, tmp = tempfile.mkstemp(dir=real.parent, prefix=".config_")
+    fd, tmp = _create_temp(str(real.parent / CONFIG_TMP_PREFIX))
     try:
-        with os.fdopen(fd, "w") as f:
+        try:
+            keep_owner(fd, real)
+        except OwnerNotKept as e:
+            raise ConfigEditError(str(e)) from None
+        with open(fd, "w", encoding="utf-8", closefd=False) as f:  # fd keeps the lock
             yaml.safe_dump(raw, f, default_flow_style=False, sort_keys=False, allow_unicode=True)
             f.flush()
             os.fsync(f.fileno())
         try:
-            with open(tmp) as f:
-                same = yaml.safe_load(f) == raw
+            same = read_yaml(Path(tmp)) == raw
             load_config(Path(tmp))
         except Exception as e:  # the type only: the text could quote the file
             raise ConfigEditError(
@@ -102,6 +199,8 @@ def write_document(path: Path, raw: dict) -> None:
         except OSError:
             pass
         raise
+    finally:
+        os.close(fd)
     try:  # the rename itself, best effort: the new file is already in place
         dir_fd = os.open(real.parent, os.O_RDONLY)
         try:
@@ -221,20 +320,46 @@ def disable_in(raw: dict, name: str) -> Disabled:
 
 def disable(path: Path, name: str) -> Disabled:
     """`hollerback disable <name>` on the config at `path`.
-    Writes only if something changes."""
+    Writes only if something changes. An exception means that nothing was
+    changed, except ConfigUnsure: as in `_enable`, the file is asked."""
+    old = path.read_bytes()
     raw = load_document(path)
     result = disable_in(raw, name)
     if result.changed:
-        write_document(path, raw)
+        try:
+            write_document(path, raw)
+        except Exception as e:
+            now = _config_now(path, old, raw)
+            if now == "old":
+                raise
+            if now == "unknown":
+                raise ConfigUnsure(
+                    f"Stopped ({type(e).__name__}): config.yaml may have been rewritten with {show(name)} "
+                    "disabled (it can't be read back as it was written). Look at config.yaml, then run the "
+                    "same command again.") from None
     return result
 
 
-def disabled_lines(cfg: Config, name: str, result: Disabled) -> list[str]:
+def _after_disable(cfg: Config, config_path: Path, name: str) -> list[str]:
+    """Where the disabled key still is, and whether any other works."""
+    lines = []
+    if NAME_SHAPE.fullmatch(name) and os.path.lexists(key_file(config_path, name)):
+        lines.append(f"Its key file is still there: {key_file(config_path, name)}. It is not deleted; "
+                     "delete it if you won't enable the key again.")
+    if not any(a.enabled for a in cfg.mcp.agents if a.name != name):
+        lines.append("Warning: no enabled key is left under mcp.agents, so every MCP client and the Claude "
+                     "Code channel is refused. `hollerback enable <name>` switches one on.")
+    return lines
+
+
+def disabled_lines(cfg: Config, config_path: Path, name: str, result: Disabled) -> list[str]:
     """What `hollerback disable` says: the switch, then for every answering
-    entry it removed who answers those conversations now."""
+    entry it removed who answers those conversations now, then
+    `_after_disable`."""
     shown = show(name)
+    after = _after_disable(cfg, config_path, name)
     if not result.changed:
-        return [f"{shown} is already disabled and is the answerer of nothing. Nothing was changed."]
+        return [f"{shown} is already disabled and is the answerer of nothing. Nothing was changed.", *after]
     lines = []
     if result.migrated:
         lines.append(f"The legacy mcp.secret is now the mcp.agents entry {LEGACY_AGENT_NAME}, "
@@ -259,7 +384,7 @@ def disabled_lines(cfg: Config, name: str, result: Disabled) -> list[str]:
         else:
             lines.append(f"{head} Now nobody is assigned and there is no agent backend: "
                          "every enabled key whose answers covers it may send.")
-    return lines
+    return lines + after
 
 
 # ── enable ───────────────────────────────────────────────────────────────────
@@ -456,7 +581,7 @@ class _StagedKey:
         self.created = self.replaced = False
         self.old_mode: int | None = None  # the directory's, if it was changed to 0700
         self.tmp: str | None = None       # None: the file already holds this key, 0600
-        self.fd = -1
+        self.fd = self.out = -1           # the directory; the temporary file, for its lock
         try:
             try:
                 os.mkdir(directory, 0o700)
@@ -474,17 +599,11 @@ class _StagedKey:
             data = self.data
             if self._holds(data):
                 return
-            self.tmp = f".{self.file}.{secrets.token_hex(8)}"
-            out = os.open(self.tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
-                          0o600, dir_fd=self.fd)
-            try:
-                os.fchmod(out, 0o600)  # whatever the umask
-                done = 0
-                while done < len(data):
-                    done += os.write(out, data[done:])
-                os.fsync(out)
-            finally:
-                os.close(out)
+            self.out, self.tmp = _create_temp(f".{self.file}.", self.fd)
+            done = 0
+            while done < len(data):
+                done += os.write(self.out, data[done:])
+            os.fsync(self.out)
         except BaseException as e:
             self.abort()
             if isinstance(e, OSError):  # the type only
@@ -582,6 +701,9 @@ class _StagedKey:
             self.created = False
 
     def _close(self) -> None:
+        if self.out >= 0:
+            out, self.out = self.out, -1
+            os.close(out)
         if self.fd >= 0:
             fd, self.fd = self.fd, -1  # first: never closed twice
             os.close(fd)
@@ -698,6 +820,7 @@ def _enable(path: Path, plan: Plan, answerer: bool, note: list[str]) -> Enabled:
     shown = show(plan.name)
     enabled_note = (f"Interrupted, but {shown} is enabled: config.yaml has its entry and the key file is in "
                     "place. Run the command again to see its rights and the next step.")
+    remove_leftovers(path)
     old = path.read_bytes()
     raw = load_document(path)
     before = copy.deepcopy(raw)
@@ -806,7 +929,7 @@ def enabled_lines(cfg: Config, config_path: Path, plan: Plan, result: Enabled) -
 
 def _base_url(cfg: Config) -> str:
     host = "127.0.0.1" if cfg.mcp.host in ("0.0.0.0", "::") else cfg.mcp.host
-    return f"http://{host}:{cfg.mcp.port}"
+    return f"http://{bracketed(host)}:{cfg.mcp.port}"
 
 
 def _release_tag() -> str:
