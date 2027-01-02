@@ -114,19 +114,31 @@ def addressed_text(msg: IncomingMessage, own_aci: str | None, prefix: str | None
 def _render_mentions(text: str, spans: tuple, own_aci: str | None) -> str:
     """Drop the gateway's own mention placeholder; every other mention becomes
     '@someone'. Never a name: signal-cli's mention "name" is the member's
-    phone number (or ACI), and other members never agreed to share it."""
+    phone number (or ACI), and other members never agreed to share it. The
+    spaces on both sides of a dropped one become one, or none at the start or
+    end of a line (G11.3); all other white space stays as it was sent."""
     own = own_aci.lower() if own_aci else None
-    out, k = [], 0
+    parts, k = [""], 0  # the text between the dropped mentions
     for ch in text:
         if ch != MENTION_PLACEHOLDER:
-            out.append(ch)
+            parts[-1] += ch
             continue
         uuid = spans[k] if k < len(spans) else None
         k += 1
         if own and uuid and uuid.lower() == own:
-            continue
-        out.append("@someone")
-    return "".join(out)
+            parts.append("")
+        else:
+            parts[-1] += "@someone"
+    out = parts[0]
+    for part in parts[1:]:
+        before, after = out.rstrip(" \t"), part.lstrip(" \t")
+        if not before or before[-1] == "\n":
+            out += after  # the start of a line: its indentation stays
+        elif after and after[0] in "\r\n":
+            out = before + after
+        else:
+            out = before + (" " if (before, after) != (out, part) else "") + after
+    return out
 
 
 def edit_trusted_groups(config_path: Path, add: str | None = None, remove: str | None = None) -> list[str]:

@@ -208,6 +208,7 @@ def build_mcp_server(
     groups=None,
     guest_access=None,
     channel_typing=None,
+    agent_backend: bool = False,
     registry: AgentRegistry | None = None,
     owner: str | None = None,
 ) -> FastMCP:
@@ -225,6 +226,8 @@ def build_mcp_server(
                       send_signal_message tool description (always in context)
     groups:           groups.TrustedGroups (re-read live); None: no group is trusted
     channel_typing:   channel_typing.ChannelTyping behind POST /typing; None: it shows nothing
+    agent_backend:    an agent backend runs beside it and shows its own indicator wherever no key
+                      was assigned to answer, so /typing shows nothing there
     registry:         agents.AgentRegistry (re-read live) that verifies keys; None: `agents` as given
     owner:            access.owner (an ACI), for a conversation's classes; None: unset
     """
@@ -719,6 +722,12 @@ def build_mcp_server(
             return (contact["aci"] or contact["number"]).lower()
         return _dm_standing(agent, answering, contact, recipient), dm
 
+    def _shows_typing(st) -> bool:
+        """For a caller that may answer: whether the indicator is its to show
+        (G11.3). Beside an agent backend only where it is the assigned
+        answerer; the backend answers, and shows, everywhere else."""
+        return bool(st.answerers) or not agent_backend
+
     @mcp.custom_route("/typing", methods=["POST"])
     async def typing_route(request):
         """POST {"id": <event id from /events>, "phone_number": <number or aci>}
@@ -746,7 +755,7 @@ def build_mcp_server(
         ev_epoch, _, ev_seq = event_id.partition("-")
         known = (ev_epoch == message_buffer.epoch and _SEQ.fullmatch(ev_seq)
                  and int(ev_seq) <= message_buffer.last_seq)
-        if channel_typing is None or not known:
+        if channel_typing is None or not known or not _shows_typing(st):
             return JSONResponse({"success": False, "error": None})
         conversation = await conversation_of()
         if conversation is None:
@@ -766,7 +775,7 @@ def build_mcp_server(
             if now[0] is None:
                 return False
             st, conversation_of = await _typing_place(now, recipient, group_id)
-            return st.may_answer and await conversation_of() == conversation
+            return st.may_answer and _shows_typing(st) and await conversation_of() == conversation
 
         return JSONResponse({"success": channel_typing.start(conversation, int(ev_seq), still_allowed),
                              "error": None})

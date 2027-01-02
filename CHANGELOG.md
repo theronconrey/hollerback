@@ -34,6 +34,13 @@ Published releases are on [PyPI](https://pypi.org/project/hollerback/) and tagge
 | With `mcp.host` on an address that isn't loopback, the log has one warning at each start: keys and messages cross the network unencrypted. The gateway starts as before. | Set `mcp.host: 127.0.0.1` unless you need the other address. |
 | Log lines about the agent session file, the MCP status file and the Claude settings check no longer show a phone number that is in a path, or text from a settings file. | Nothing. |
 | claude-agent-acp's `auth/status_update` and `quota/status_update` notifications, which hollerback doesn't use, no longer log a traceback. | Nothing. |
+| Giving a conversation to a key in `answering` while the agent backend's turn runs there now cancels that turn, within about 10 seconds. Its open permission requests are withdrawn and nothing more of it is sent. Before, the agent worked on to its end and its reply was dropped. | Nothing. |
+| After `yes <code> private`, the group gets no more progress notes of that turn. | Nothing. |
+| With `agent.busy: cancel`, a newer message that arrives just before the owner's turn in a group starts replaces the older one. Before, both were answered. | Nothing. |
+| Beside an agent backend, the Claude Code channel shows the typing indicator in conversations that `answering` gives to its key. Elsewhere the backend shows its own, as before. | Nothing. `agent.typing: false` turns both off. |
+| `status` says that a restart is needed after `access.owner` was changed in `config.yaml`, and adds the first 8 characters of the id to groups that look the same. | Nothing. |
+| If hollerback can't look up its own Signal account id (it needs it to recognise @mentions and replies), it logs that once instead of at every reconnect, and tries again in the background, at most a minute apart. The event stream no longer waits for it when it reconnects. | Nothing. |
+| Removing the gateway's @mention from a message no longer leaves a double space. | Nothing. |
 
 ## 0.6.0 - 2027-01-01
 

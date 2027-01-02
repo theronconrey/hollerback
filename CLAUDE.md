@@ -65,6 +65,7 @@ agent answering.
 
 - signal-cli in daemon mode: use SSE at `GET /api/v1/events`. The `receive` JSON-RPC method does not work in daemon mode.
 - Sender identity is the Signal ACI (`sourceUuid`). The phone number is display and allowlist matching only, and is often hidden. Envelopes without `sourceUuid` are dropped.
+- The gateway's own ACI (`SignalClient.own_aci`; mentions, quotes) is looked up once at start, at most 5 s. If that fails, G11.3 looks again beside the event stream, never before it: as soon as the stream first opens, and when signal-cli is back after a refused connection; otherwise 5 s later, doubled up to 60 s, until known. A plain reconnect adds no lookup. Each failure is one WARNING until it is another one. `_handle_group` waits for a lookup that is running (`own_aci_settled`), so a mention that arrives with the stream isn't lost; DMs and the stream don't wait.
 
 ## Trust
 
@@ -253,9 +254,18 @@ router asks before each turn, reply, progress note (also the waiting note)
 and typing refresh, is now `_sender_trusted` (the trust check as it was) and
 then `_backend_answers` (DEBUG), so a queued message gets no turn and a
 running turn sends no reply or note and its typing is stopped at the next
-refresh; there is no second mechanism in `AgentRouter` (only its log lines
-and docstring changed). The turn is not cancelled, and its permission
-requests still go to the owner. `_group_names` is now filled for every
+refresh. G11.3 cancels the running turn: `AgentRouter._watch`, one task per
+turn (from after its trust check, so also during the owner-turn lookup), asks
+`taken` (`Gateway._given_away`) every `RECHECK_INTERVAL` (10 s) whatever the
+typing and notes settings, and at once when `is_allowed` refuses a note or a
+typing refresh (`_Conversation.recheck`). Its end is the cancel, by the worker
+as for busy `cancel` (the backend's `cancel` withdraws the open permission
+requests); notes are stopped before the cancel and no reply is sent.
+`_given_away` is True only if the live file loads and names a key: an
+unloadable file, a changed access.owner or an error never cancels, though
+`_backend_answers` still refuses by the last valid answering. A sender no
+longer trusted doesn't cancel either (the reply is dropped, as before).
+`_group_names` is now filled for every
 heard group message, backend or not. Status: `_handle` passes
 `await Gateway._answering_lines()` to `_status_report(answering)`; the lines
 come from `AgentRegistry.answering_view()` (in a thread): answering and, of
@@ -265,7 +275,11 @@ report's other lines: `Answering <class>: the agent backend.` or `<name>
 (key enabled)` / `(key disabled, so nobody answers there)` / the
 can't-be-loaded wording; `_class_label` shows `group:<id>` as `_label` does
 when `_group_names` has its name, else `group <first 8 of the id>`; nothing
-with answering unset or no registry. `ChannelTyping` needed no change:
+with answering unset or no registry. G11.3: after a live change of
+access.owner (`AgentRegistry.owner_changed`) the lines start with one saying a
+restart is needed, also with answering unset, and the keys' lines say the
+same; `_label` adds ` (<first 8 of the id>)` where another group in
+`_group_names` is shown the same, unnamed ones too. `ChannelTyping`:
 /typing's `still_allowed` (G9.6) already asks `_caller` and `may_answer` at
 each refresh; tests `*answering_channel_typing*` hold it with the real
 `ChannelTyping`. Tests: `tests/test_answering_backend.py` (the gateway from
@@ -478,7 +492,10 @@ every 10 s after re-checking `/send`'s recipient rules, and clears on a
 successful send to that conversation (`_deliver`; not the channel's permission
 prompts, sent with `"reply": false`), after `CHANNEL_TYPING_LIMIT`
 (120 s) or at shutdown. The id stops a late `/typing` showing it after the
-reply. Not built with `agent.typing: false` or an agent backend. G8.15:
+reply. Not built with `agent.typing: false`. Beside an agent backend (G11.3,
+`build_mcp_server(agent_backend=True)`) `/typing` starts and refreshes it only
+where the key is the assigned answerer (`_shows_typing`: `Standing.answerers`
+not empty); with nobody assigned the backend answers and shows its own. G8.15:
 `/typing` needs an id of that conversation's own message no older than the
 limit (`MessageBuffer.conversation_of`); a reply answers the oldest waiting
 message, and with more waiting it is shown again at once (`_Entry.pending`,
@@ -631,7 +648,8 @@ reply, and `clear_all` runs when the last `/events` stream closes.
   `agent.progress_every` (default 300, 0 = only the first), at most
   `agent.progress_max` (default 3), each after `_allowed` and bounded by
   `NOTE_TIMEOUT`; cancelled (not awaited) as soon as the turn ends, before
-  the reply (a send already in flight may land just after it). `Gateway._ask_owner` calls `router.waiting(conv)` before
+  the reply (a send already in flight may land just after it). None goes out
+  for a turn marked private (`_send_progress_note`, G11.3). `Gateway._ask_owner` calls `router.waiting(conv)` before
   `PermissionBroker.ask` unless the conversation or the turn's sender is
   the owner: `WAITING_NOTE` once per turn, no tool or input. Notes are fixed
   gateway strings sent by `Gateway._send_progress_note` (DM by ACI, group by

@@ -28,6 +28,7 @@ STOP_GRACE = 5.0  # the same at shutdown, kept short: stop() waits for it
 AGENT_ERROR_REPLY = "Sorry, the agent couldn't answer that. Try again in a moment."
 TYPING_INTERVAL = 10.0  # seconds between typing refreshes; Signal clears one after about 15 s
 TYPING_TIMEOUT = 5.0  # seconds a typing call may take before it is given up
+RECHECK_INTERVAL = 10.0  # seconds between checks that a running turn's conversation is still ours (G11.3)
 # progress notes (G8.6): fixed gateway text, never the agent's
 PROGRESS_NOTE = "Still working on it."
 WAITING_NOTE = "Still working on it: waiting for the owner's approval."
@@ -48,15 +49,20 @@ async def _always(_: str, __: str) -> bool:
     return True
 
 
+async def _never(_: str) -> bool:
+    return False
+
+
 @dataclass
 class _Conversation:
     queue: asyncio.Queue = field(default_factory=asyncio.Queue)
     worker: asyncio.Task | None = None
     turn: asyncio.Task | None = None
-    starting: bool = False  # dequeued, trust check in progress, turn not started yet
+    starting: bool = False  # dequeued, its checks in progress, turn not started yet
     sender: str | None = None  # whose message the running turn answers
     token: object | None = None  # the turn's identity until its reply is handed over (turn_token)
     superseded: asyncio.Event = field(default_factory=asyncio.Event)
+    recheck: asyncio.Event = field(default_factory=asyncio.Event)  # ask `taken` now (_watch)
     started_at: float | None = None  # monotonic time the running turn started
     notes: "_Notes | None" = None  # the running turn's progress notes
 
@@ -91,13 +97,20 @@ class AgentRouter:
                  progress_after: float = PROGRESS_AFTER, progress_every: float = PROGRESS_EVERY,
                  progress_max: int = PROGRESS_MAX, send_note: SendReply | None = None,
                  owner_turn_ok: "Callable[[str, str], Awaitable[bool]] | None" = None,
-                 turn_done: "Callable[[str], None] | None" = None):
+                 turn_done: "Callable[[str], None] | None" = None,
+                 taken: Callable[[str], Awaitable[bool]] = _never):
         """`is_allowed(conversation, sender)` is asked before every turn and
         before every reply, so a sender (or group) revoked meanwhile neither
         reaches the agent nor hears back. It is the one question "may this
         turn still say anything here": the gateway's also asks whether the
         backend still answers the conversation (G9.7, `answering`), so "no
-        longer trusted" below includes "no longer the backend's to answer". `typing(conversation, on)`, if
+        longer trusted" below includes "no longer the backend's to answer". It
+        never ends a running turn; `taken(conversation)` does (G11.3): True
+        only if the conversation is known to be someone else's to answer now.
+        It is asked every RECHECK_INTERVAL while a turn runs, whatever the
+        typing and notes settings, and at once when is_allowed refuses a note
+        or a typing refresh. The turn is then cancelled as by a newer message
+        under busy "cancel": nothing of it is sent. `typing(conversation, on)`, if
         given, shows the typing indicator while a turn runs (from after its
         trust check, refreshed every TYPING_INTERVAL) and clears it once
         however the turn ends; its failures never affect the turn.
@@ -121,6 +134,7 @@ class AgentRouter:
         # turn_done(conversation) is called once a turn that started is over
         # and its reply, if any, has been sent: per-turn state ends here
         self._turn_done = turn_done
+        self._taken = taken
         self._typing = typing
         self._progress_after = progress_after
         self._progress_every = progress_every
@@ -226,9 +240,16 @@ class AgentRouter:
         c.sender = sender
         c.token = object()
         typing = self._start_typing(conversation, sender)
+        taken = asyncio.create_task(self._watch(conversation, c), name=f"agent-watch-{conversation}")
         notes = None
         try:
-            owner_turn = bool(self._owner_turn_ok and await self._owner_turn_ok(conversation, sender))
+            c.starting = True  # still: a newer message during the lookup replaces this one
+            try:
+                owner_turn = bool(self._owner_turn_ok and await self._owner_turn_ok(conversation, sender))
+            finally:
+                c.starting = False
+            if c.superseded.is_set() or taken.done():
+                return
             c.turn = asyncio.create_task(self._backend.prompt(conversation, text, sender=sender,
                                                               owner_turn=owner_turn),
                                          name=f"agent-turn-{conversation}")
@@ -236,10 +257,13 @@ class AgentRouter:
             c.notes = notes = self._start_notes(conversation, sender)
             superseded = asyncio.create_task(c.superseded.wait())
             try:
-                await asyncio.wait({c.turn, superseded}, return_when=asyncio.FIRST_COMPLETED)
+                await asyncio.wait({c.turn, superseded, taken}, return_when=asyncio.FIRST_COMPLETED)
                 if not c.turn.done():
-                    # a newer message arrived: cancel this turn and let it end
-                    # before the next one starts
+                    # a newer message arrived, or the conversation is someone
+                    # else's now: cancel this turn and let it end before the
+                    # next one starts. No note goes out meanwhile
+                    c.notes = None
+                    self._stop_notes(notes)
                     await self._cancel_turn(conversation, c.turn)
                     return
                 reply = self._result(conversation, c.turn)
@@ -261,12 +285,29 @@ class AgentRouter:
                 log.info("Not sending agent reply to %s: no longer trusted, or not the backend's to answer",
                          conversation)
         finally:
+            taken.cancel()
             self._stop_notes(notes)
             c.token = None
             if self._turn_done is not None:
                 self._turn_done(conversation)
             if typing is not None:
                 await self._stop_typing(conversation, typing)
+
+    async def _watch(self, conversation: str, c: _Conversation) -> None:
+        """Runs beside a turn and ends, which cancels the turn, only once
+        `taken` says so; an error is not an answer (G11.3)."""
+        while True:
+            try:
+                await asyncio.wait_for(c.recheck.wait(), RECHECK_INTERVAL)
+            except asyncio.TimeoutError:
+                pass
+            c.recheck.clear()
+            try:
+                if await self._taken(conversation):
+                    log.info("Cancelling the agent's turn for %s: no longer the backend's to answer", conversation)
+                    return
+            except Exception as e:
+                log.error("Cannot tell who answers %s, its turn goes on: %s", conversation, type(e).__name__)
 
     # ── progress notes ───────────────────────────────────────────────────────
 
@@ -299,6 +340,7 @@ class AgentRouter:
             allowed = False
         if not allowed:
             log.debug("Progress note for %s not sent: no longer trusted", conversation)
+            self._conversations[conversation].recheck.set()
             return
         if self._closed:  # stop() began during the trust check
             return
@@ -343,6 +385,7 @@ class AgentRouter:
                 allowed = False
             if not allowed:
                 log.debug("Typing indicator for %s stopped: no longer trusted", conversation)
+                self._conversations[conversation].recheck.set()
                 t.revoked = True
                 await self._typing_call(conversation, False)
                 return
