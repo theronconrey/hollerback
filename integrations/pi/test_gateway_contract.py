@@ -70,11 +70,12 @@ PI = {'name': 'pi', 'key': KEY, 'hears': ['owner'], 'answers': ['owner']}
 CURSOR = {'name': 'cursor', 'key': 'synthetic-other-key-123456789'}
 
 
-async def ask(port, text='synthetic owner reply'):
+async def ask(port, text='synthetic owner reply', owner=OWNER):
     """What the extension's client makes of GET /whoami, and of a POST /send after it."""
     child = await asyncio.create_subprocess_exec(
         'node', str(Path(__file__).with_name('gateway-probe.mjs')),
-        env={**os.environ, 'PI_TEST_GATEWAY_URL': f'http://127.0.0.1:{port}', 'PI_TEST_SEND': text},
+        env={**os.environ, 'PI_TEST_GATEWAY_URL': f'http://127.0.0.1:{port}', 'PI_TEST_SEND': text,
+             'PI_TEST_OWNER': owner},
         stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
     )
     try:
@@ -121,13 +122,13 @@ async def test_node_whoami_against_hollerback(tmp_path):
                 await asyncio.sleep(0.01)
         port = gateway._mcp_server.servers[0].sockets[0].getsockname()[1]
 
-        assert await ask(port) == {'answerer': True, 'status': 'sent'}
+        assert await ask(port) == {'whoami': 'answerer', 'status': 'sent'}
         signal.send.assert_awaited_once_with(OWNER, 'synthetic owner reply')
         # Markdown is refused for its text, not for the key
-        assert await ask(port, '# heading') == {'answerer': True, 'status': 'unknown'}
+        assert await ask(port, '# heading') == {'whoami': 'answerer', 'status': 'unknown'}
         signal.send.reset_mock()
 
-        refused = {'answerer': False, 'status': 'refused'}
+        refused = {'whoami': 'not answerer', 'status': 'refused'}
         configure(answering={'owner': 'cursor'})
         assert await ask(port) == refused
         # out of its `answers`, whoever answers there
@@ -142,10 +143,25 @@ async def test_node_whoami_against_hollerback(tmp_path):
 
         # nobody assigned: the gateway takes the send, but this key is not the answerer
         configure()
-        assert await ask(port) == {'answerer': False, 'status': 'sent'}
+        assert await ask(port) == {'whoami': 'not answerer', 'status': 'sent'}
         # and it follows the owner making it the answerer again
         configure(answering={'owner': 'pi'})
-        assert await ask(port) == {'answerer': True, 'status': 'sent'}
+        assert await ask(port) == {'whoami': 'answerer', 'status': 'sent'}
+
+        # HOLLERBACK_PI_OWNER_ACI is a contact's account: not armed, also where the key may send
+        # to that contact (a key of all rights, nobody assigned to contacts) and where it may not
+        gateway._pairing.approve(gateway._pairing.request_code(CONTACT, None))
+        signal.send.reset_mock()
+        assert await ask(port, owner=CONTACT) == {'whoami': 'other owner', 'status': 'refused'}
+        configure(agents=({**PI, 'hears': ['all'], 'answers': ['all']}, CURSOR),
+                  answering={'owner': 'pi', 'contacts': 'cursor'})
+        assert await ask(port, owner=CONTACT) == {'whoami': 'other owner', 'status': 'refused'}
+        signal.send.assert_not_awaited()
+        configure(agents=({'name': 'pi', 'key': KEY}, CURSOR), answering={'owner': 'pi'})
+        assert await ask(port, owner=CONTACT) == {'whoami': 'other owner', 'status': 'sent'}
+        # its own key, not shown the owner's DM
+        configure(agents=({**PI, 'hears': []}, CURSOR), answering={'owner': 'pi'})
+        assert await ask(port) == {'whoami': 'not heard', 'status': 'sent'}
     finally:
         if gateway._mcp_server is not None:
             gateway._mcp_server.should_exit = True
@@ -172,7 +188,7 @@ async def test_node_whoami_without_an_owner(tmp_path):
                     await task
                     raise RuntimeError('Hollerback test listener stopped')
                 await asyncio.sleep(0.01)
-        assert await ask(server.servers[0].sockets[0].getsockname()[1]) == {'answerer': False, 'status': 'sent'}
+        assert await ask(server.servers[0].sockets[0].getsockname()[1]) == {'whoami': 'not answerer', 'status': 'sent'}
     finally:
         server.should_exit = True
         await asyncio.wait_for(task, timeout=5)

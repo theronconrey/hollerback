@@ -7,8 +7,10 @@ const MAX_JSON_RESULT = 16 * 1024; // Read at most this much of a /send or /whoa
 const MAX_EPOCHS = 64;
 const ACI = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const EVENT_ID = /^([0-9a-f]{1,32})-(0|[1-9][0-9]{0,17})$/;
-// hollerback's two fixed refusals of a send (docs/mcp-clients.md). It gives no error
-// code, so a refusal is told from a lint or signal-cli error by its wording alone.
+// hollerback's two refusals of a send because of the key's rights (docs/mcp-clients.md,
+// "Refusal codes"). 0.6.0 sends no code: only then its two fixed wordings tell them
+// from a lint or signal-cli error.
+const REFUSAL_CODES = new Set(['not_answered', 'not_the_answerer']);
 const NOT_ANSWERED = 'This key may not send to that conversation.';
 const ANSWERED_BY = 'That conversation is answered by ';
 const DM_FIELDS = new Set(['aci', 'text', 'seq', 'timestamp', 'phone_number', 'group_id', 'group_name', 'role']);
@@ -21,8 +23,8 @@ function gatewayOrigin(value) {
   // Check the raw authority too: URL silently canonicalizes alternate IPv4
   // spellings, backslashes, whitespace, dot segments and empty userinfo.
   if (typeof value !== 'string' ||
-      !/^https?:\/\/(?:localhost|127\.0\.0\.1|\[::1\])(?::[0-9]{1,5})?\/?$/i.test(value)) {
-    throw new TypeError('Expected a loopback HTTP(S) gateway origin');
+      !/^https?:\/\/(?:127\.0\.0\.1|\[::1\])(?::[0-9]{1,5})?\/?$/i.test(value)) {
+    throw new TypeError('Expected a literal loopback HTTP(S) gateway origin');
   }
   try {
     const url = new URL(value);
@@ -186,30 +188,48 @@ function redirect(response) {
     (response.status >= 300 && response.status < 400);
 }
 
-function answersOwner(result) {
-  // The answerer of the owner's DM is this key: its own name, from the same answer.
-  // Being allowed to send (may_answer with no answerer) is not enough.
-  if (!object(result) || typeof result.name !== 'string' || !result.name ||
-      !Array.isArray(result.hears) || !Array.isArray(result.answers) || !object(result.owner_dm)) return false;
-  const { hears, may_answer: mayAnswer, answerer } = result.owner_dm;
-  return typeof hears === 'boolean' && mayAnswer === true && answerer === result.name;
+function refusedKey(result) {
+  if (Object.hasOwn(result, 'code')) return REFUSAL_CODES.has(result.code);
+  return result.error === NOT_ANSWERED || Boolean(result.error?.startsWith(ANSWERED_BY));
 }
+
+// What an answer to GET /whoami?conversation=<the configured owner> says: the values of whoami().
+function ownerStanding(result) {
+  if (!object(result) || typeof result.name !== 'string' || !result.name ||
+      !Array.isArray(result.hears) || !Array.isArray(result.answers) ||
+      !object(result.owner_dm) || !object(result.conversation)) return 'not answerer';
+  const dm = result.owner_dm, asked = result.conversation;
+  // One account's DM has one answer. hollerback doesn't say whether the two are the same
+  // account, so a contact who gets exactly the owner's answer can't be told from the owner.
+  if (['hears', 'may_answer', 'answerer'].some(field => dm[field] !== asked[field])) return 'other owner';
+  // The answerer is this key: its own name, from the same answer. Being allowed to send
+  // (may_answer with no answerer) is not enough.
+  if (dm.may_answer !== true || dm.answerer !== result.name || typeof dm.hears !== 'boolean') return 'not answerer';
+  return dm.hears ? 'answerer' : 'not heard';
+}
+
+// The whole answer arrived, or too much of it: asking again would not help.
+class BadResult extends Error {}
 
 async function jsonResult(response, signal) {
   const length = response.headers.get('content-length');
   if (length !== null && Number(length) > MAX_JSON_RESULT) {
     cancel(response.body);
-    throw new Error('Result too large');
+    throw new BadResult('Result too large');
   }
   const bytes = new Uint8Array(MAX_JSON_RESULT);
   let size = 0;
   for await (const chunk of chunks(response.body, signal)) {
-    if (size + chunk.byteLength > bytes.length) throw new Error('Result too large');
+    if (size + chunk.byteLength > bytes.length) throw new BadResult('Result too large');
     bytes.set(chunk, size);
     size += chunk.byteLength;
   }
   signal.throwIfAborted();
-  return JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes.subarray(0, size)));
+  try {
+    return JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes.subarray(0, size)));
+  } catch {
+    throw new BadResult('Result is not JSON');
+  }
 }
 
 export function createTransport({
@@ -327,24 +347,28 @@ export function createTransport({
     }
   }
 
-  // GET /whoami, once: has hollerback made this key the answerer of the owner's DM?
-  // Every failure is a no. Never throws, retries or follows a redirect.
-  async function isAnswerer({ signal } = {}) {
+  // GET /whoami, once, about the configured owner's DM. Only 'answerer' is a yes: hollerback
+  // made this key the answerer of the owner's DM, and this is that DM. 'failed' (no answer, or
+  // 408, 429 or 5xx) may be asked again; 'not answerer', 'other owner' (the configured account
+  // is not hollerback's owner) and 'not heard' (the key isn't shown that DM) are a definite no.
+  // Never throws, retries or follows a redirect.
+  async function whoami({ signal } = {}) {
     const timeout = new AbortController();
     const attempt = signal ? AbortSignal.any([signal, timeout.signal]) : timeout.signal;
     const timer = setTimeout(() => timeout.abort(), whoamiTimeoutMs);
     try {
-      const response = await request(fetchImpl, `${origin}/whoami`, {
+      const response = await request(fetchImpl, `${origin}/whoami?conversation=${owner}`, {
         method: 'GET', redirect: 'manual', signal: attempt,
         headers: { Authorization: authorization, Accept: 'application/json' },
       });
       if (redirect(response) || response.status !== 200) {
         cancel(response.body);
-        return false;
+        const { status } = response;
+        return status >= 500 || status === 408 || status === 429 ? 'failed' : 'not answerer';
       }
-      return answersOwner(await jsonResult(response, attempt));
-    } catch {
-      return false;
+      return ownerStanding(await jsonResult(response, attempt));
+    } catch (error) {
+      return error instanceof BadResult ? 'not answerer' : 'failed';
     } finally {
       clearTimeout(timer);
     }
@@ -388,7 +412,7 @@ export function createTransport({
           (result.success && result.error !== null)) return unknown('Invalid gateway send result');
       if (result.success) return { status: 'sent' };
       // Refused before dispatch: this key may not answer the owner's DM (any more).
-      if (result.error === NOT_ANSWERED || result.error?.startsWith(ANSWERED_BY)) {
+      if (refusedKey(result)) {
         return { status: 'refused', error: 'Gateway refused this key' };
       }
       // HTTP 200 / success:false also wraps arbitrary signal-cli errors after
@@ -403,5 +427,5 @@ export function createTransport({
     }
   }
 
-  return { follow, isAnswerer, send };
+  return { follow, whoami, send };
 }

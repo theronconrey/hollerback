@@ -4,14 +4,14 @@ import { createTransport } from './transport.mjs';
 
 const transport = createTransport({
   baseUrl: process.env.PI_TEST_GATEWAY_URL,
-  ownerAci: '11111111-1111-4111-8111-111111111111',
+  ownerAci: process.env.PI_TEST_OWNER ?? '11111111-1111-4111-8111-111111111111',
   token: 'synthetic-probe-key-123456789',
 });
 // The /whoami tests: print what the client makes of the gateway's answer, and of a send.
 if (process.env.PI_TEST_SEND !== undefined) {
-  const answerer = await transport.isAnswerer({ signal: AbortSignal.timeout(5000) });
+  const whoami = await transport.whoami({ signal: AbortSignal.timeout(5000) });
   const { status } = await transport.send(process.env.PI_TEST_SEND);
-  process.stdout.write(JSON.stringify({ answerer, status }));
+  process.stdout.write(JSON.stringify({ whoami, status }));
   process.exit();
 }
 const stop = new AbortController();

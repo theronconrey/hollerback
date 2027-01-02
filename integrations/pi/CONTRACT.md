@@ -4,7 +4,7 @@
 >
 > - The brief says confirmation-only, armed by command. The extension arms itself hands-free on session start, and with `/hollerback auto`, and then sends each reply after its turn without confirmation. Only draft mode (`/hollerback on`) sends nothing until the user runs `/hollerback send` and confirms. So the explicit local `send` is not the only place that can POST.
 > - It arms, in either mode, and starts a turn for a DM only when Hollerback's `GET /whoami` says its key is the answerer of the owner's DM. `HOLLERBACK_PI_DISARM=1` stops it arming on session start.
-> - `createTransport` also takes `streamIdleMs` and `whoamiTimeoutMs`, and also returns `isAnswerer({signal})`, true only on that answer. `send` can also return the status `refused`: this key may not answer the owner's DM. That disarms the extension.
+> - `createTransport` also takes `streamIdleMs` and `whoamiTimeoutMs`, and also returns `whoami({signal})`: `answerer` only on that answer, `failed` when there was none and the extension asks again, anything else a no. `send` can also return the status `refused`: this key may not answer the owner's DM. That disarms the extension.
 > - `extension.test.mjs`, named below, was never added.
 
 Node 22 / installed Pi 1.11.0. No Python or gateway changes, no package install, no live Signal or external model calls in tests. The prototype is confirmation-only; do not implement auto-send.

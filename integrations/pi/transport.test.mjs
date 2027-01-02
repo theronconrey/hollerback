@@ -68,10 +68,11 @@ test('pins owner ACI and accepts only explicit loopback origins and safe bearer 
     assert.equal(isOwnerAci(value), false);
     assert.throws(() => transport(() => {}, { ownerAci: value }), /Invalid owner ACI/);
   }
-  for (const baseUrl of ['http://localhost:8765/', 'http://[::1]:8765', 'https://127.0.0.1']) {
+  for (const baseUrl of ['http://127.0.0.1:8765/', 'http://[::1]:8765', 'https://127.0.0.1']) {
     assert.doesNotThrow(() => transport(() => {}, { baseUrl }));
   }
   for (const baseUrl of [undefined, 'http://0.0.0.0', 'http://127.1', 'http://2130706433',
+    'http://localhost:8765', // The extension refuses it too: it may be looked up.
     'file:///tmp/example', 'http://localhost.example.test', 'http://127.0.0.1@external.example',
     `http://${token}@127.0.0.1`, 'http://@127.0.0.1', 'http://[::ffff:127.0.0.1]',
     'http://127.0.0.1:99999', 'http://localhost:0', 'http://localhost/path', 'http://localhost/abc/..',
@@ -302,6 +303,14 @@ test('send maps strict gateway results without leaking diagnostics and uses one 
     [Response.json({ success: false, error: 'This key may not send to that conversation.' }), 'refused'],
     [Response.json({ success: false, error: 'That conversation is answered by cursor.' }), 'refused'],
     [Response.json({ success: false, error: `That conversation is answered by ${token}.` }), 'refused'],
+    // A code decides, when there is one; an unknown one is neither refusal.
+    [Response.json({ success: false, error: 'This key may not send to that conversation.', code: 'not_answered' }), 'refused'],
+    [Response.json({ success: false, error: 'Reworded.', code: 'not_answered' }), 'refused'],
+    [Response.json({ success: false, error: 'Reworded.', code: 'not_the_answerer' }), 'refused'],
+    [Response.json({ success: false, error: 'This key may not send to that conversation.', code: 'later' }), 'unknown'],
+    [Response.json({ success: false, error: 'That conversation is answered by cursor.', code: 'later' }), 'unknown'],
+    [Response.json({ success: false, error: 'That conversation is answered by cursor.', code: null }), 'unknown'],
+    [Response.json({ success: true, error: null, code: null }), 'sent'],
     [new Response(token, { status: 401 }), 'refused'],
     [new Response(token, { status: 403 }), 'refused'],
     [new Response(token, { status: 400 }), 'rejected'],
@@ -371,13 +380,24 @@ test('send timeout or cancellation mid-POST or mid-response is unknown; never re
 });
 
 const yes = { name: 'kitchen', hears: ['owner'], answers: ['owner'],
-  owner_dm: { hears: true, may_answer: true, answerer: 'kitchen' } };
+  owner_dm: { hears: true, may_answer: true, answerer: 'kitchen' },
+  conversation: { hears: true, may_answer: true, answerer: 'kitchen' } };
 
-test('isAnswerer asks /whoami once with the key; only an assigned answerer that may answer is a yes', async () => {
-  const dm = extra => ({ ...yes, owner_dm: { ...yes.owner_dm, ...extra } });
+test('whoami asks once, with the key, about the configured owner; only an assigned answerer that may answer is a yes', async () => {
+  const dm = extra => ({ ...yes, owner_dm: { ...yes.owner_dm, ...extra }, conversation: { ...yes.conversation, ...extra } });
+  const asked = extra => ({ ...yes, conversation: { ...yes.conversation, ...extra } });
+  const no = 'not answerer';
   for (const [response, want] of [
-    [Response.json(yes), true],
-    [Response.json({ ...yes, conversation: null }), true], // Fields it doesn't know are ignored.
+    [Response.json(yes), 'answerer'],
+    [Response.json({ ...yes, extra: null }), 'answerer'], // Fields it doesn't know are ignored.
+    [Response.json({ ...yes, conversation: undefined }), false],
+    [Response.json({ ...yes, conversation: null }), false],
+    [Response.json(asked({ answerer: null })), 'other owner'],
+    [Response.json(asked({ may_answer: false })), 'other owner'],
+    [Response.json(asked({ hears: false })), 'other owner'],
+    // The answerer of that contact, but not of the owner.
+    [Response.json({ ...yes, owner_dm: { hears: true, may_answer: false, answerer: 'pi' } }), 'other owner'],
+    [Response.json(dm({ hears: false })), 'not heard'],
     [Response.json(dm({ answerer: null })), false],
     [Response.json(dm({ answerer: 'pi' })), false],
     [Response.json(dm({ answerer: 'Kitchen' })), false],
@@ -391,19 +411,23 @@ test('isAnswerer asks /whoami once with the key; only an assigned answerer that 
     [Response.json(yes, { status: 201 }), false],
     [Response.json(yes, { status: 401 }), false],
     [Response.json(yes, { status: 404 }), false],
-    [Response.json(yes, { status: 503 }), false],
+    [Response.json(yes, { status: 408 }), 'failed'],
+    [Response.json(yes, { status: 429 }), 'failed'],
+    [Response.json(yes, { status: 499 }), false],
+    [Response.json(yes, { status: 500 }), 'failed'],
+    [Response.json(yes, { status: 503 }), 'failed'],
     [Response.json(yes, { status: 302, headers: { Location: '/whoami' } }), false],
     [new Response(`${JSON.stringify(yes)}}`), false],
     [new Response(Uint8Array.of(0xff)), false],
     [new Response(null), false],
-    [new Response(bytes([JSON.stringify(yes)], { fail: true })), false],
+    [new Response(bytes([JSON.stringify(yes)], { fail: true })), 'failed'],
   ]) {
     const calls = [];
     const client = transport((url, options) => { calls.push({ url, ...options }); return response; });
-    assert.equal(await client.isAnswerer(), want);
+    assert.equal(await client.whoami(), want || no);
     assert.equal(calls.length, 1);
     const [call] = calls;
-    assert.equal(call.url, `${origin}/whoami`);
+    assert.equal(call.url, `${origin}/whoami?conversation=${owner}`);
     assert.equal(call.method, 'GET');
     assert.equal(call.redirect, 'manual');
     assert.equal(call.headers.Authorization, `Bearer ${token}`);
@@ -411,7 +435,7 @@ test('isAnswerer asks /whoami once with the key; only an assigned answerer that 
   }
 });
 
-test('isAnswerer is a no on a network error, timeout, stall, oversized body or cancellation', { timeout: 2_000 }, async () => {
+test('whoami has failed on a network error, timeout, stall or cancellation; an oversized body is a no', { timeout: 2_000 }, async () => {
   for (const mode of ['network error', 'fetch-timeout', 'body-timeout', 'caller-abort', 'advertised size', 'actual size']) {
     const controller = new AbortController();
     let attempts = 0, bodyCancelled = false;
@@ -427,13 +451,13 @@ test('isAnswerer is a no on a network error, timeout, stall, oversized body or c
       cancel() { bodyCancelled = true; } });
       return new Response(body, { headers: mode === 'advertised size' ? { 'Content-Length': '999999' } : {} });
     }, { whoamiTimeoutMs: sized ? 60_000 : 20 });
-    assert.equal(await client.isAnswerer({ signal: controller.signal }), false, mode);
+    assert.equal(await client.whoami({ signal: controller.signal }), sized ? 'not answerer' : 'failed', mode);
     assert.equal(attempts, 1);
     if (sized || mode === 'body-timeout') assert.equal(bodyCancelled, true, mode);
   }
   const controller = new AbortController();
   controller.abort();
-  assert.equal(await transport(assert.fail).isAnswerer({ signal: controller.signal }), false);
+  assert.equal(await transport(assert.fail).whoami({ signal: controller.signal }), 'failed');
   assert.throws(() => transport(() => {}, { whoamiTimeoutMs: 0 }), /Invalid whoami timeout/);
 });
 
@@ -455,6 +479,6 @@ test('real fetch never follows redirect for events, whoami or send, even to anot
   await client.follow({ signal: AbortSignal.timeout(1_000), onMessage: assert.fail, onStatus: s => statuses.push(s) });
   assert.deepEqual(statuses, ['redirect blocked']);
   assert.equal((await client.send('test')).status, 'unknown');
-  assert.equal(await client.isAnswerer(), false);
-  assert.deepEqual(paths, ['/events', '/send', '/whoami']);
+  assert.equal(await client.whoami(), 'not answerer');
+  assert.deepEqual(paths, ['/events', '/send', `/whoami?conversation=${owner}`]);
 });
