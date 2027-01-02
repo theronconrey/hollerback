@@ -268,7 +268,7 @@ curl -s -H "Authorization: Bearer $KEY" http://127.0.0.1:7322/whoami
 `name` is the `mcp.agents` entry the key belongs to. `hears` and `answers` are that entry's lists as `config.yaml` has them; an entry without the field gets `["all"]`, which is what an unset list means. `owner_dm` is about your own DM (the conversation with `access.owner`), and is `null` when `access.owner` is unset:
 
 - `hears`: whether the key is shown that conversation's messages.
-- `may_answer`: whether a send from this key there is accepted by these rules: its `answers` covers the conversation, and the conversation has no answerer or the answerer is this key. It says nothing about trust: a send to someone who isn't a contact, or to a group the gateway may not message, is still refused.
+- `may_answer`: whether a send from this key there is accepted by these rules: its `answers` covers the conversation, and the conversation has no answerer or the answerer is this key. It says nothing about trust: a send to someone who isn't a contact, or to a group the gateway may not message, is still refused. It is also about an account, never a phone number, so a send by number can be refused where `may_answer` is `true`: while the gateway doesn't know which account holds the number, the send needs the rights for your DM and for a contact's (see `answers` above). So a key with `answers: [owner]` can't reach you if you are only listed by number in `access.allowed_users`, until you have sent the gateway a direct message since it started. Naming your account ID doesn't help before that: the gateway doesn't know it as a contact yet.
 - `answerer`: the name `answering` gives the conversation (an `mcp.agents` name, or `backend`), or `null` if it has none. A key that neither hears the conversation nor may send to it always gets `null` here, as a refused send doesn't tell it the answerer either. An answerer whose key is switched off is still named (and nobody may answer there).
 
 Add `?conversation=` with a Signal account ID (the `aci` of a contact, for their direct message) or `group:<group id>` to get a `conversation` object with the same three fields for that conversation:
@@ -382,7 +382,7 @@ Enough for a personal "three agents on my desktop share my Signal number" setup.
 | Tool | Description |
 |------|-------------|
 | `get_signal_identity` | Gateway Signal account, mode (`single`/`multi`), `dm_policy`, live Signal stream status |
-| `list_signal_contacts` | Trusted contacts any agent can message, each with a `source`: `config`, `pairing`, or (open policy only) `inbound` |
+| `list_signal_contacts` | Trusted contacts the calling key may send to (all of them unless its `answers` is narrowed), each with a `source`: `config`, `pairing`, or (open policy only) `inbound` |
 | `send_signal_message(phone_number, message)` | Send to a contact listed by `list_signal_contacts`, by number or `aci` |
 | `get_messages(phone_number?, since?, group_id?)` | Buffered inbound messages from senders heard right now, in direct messages and groups; filter by number, `aci`, timestamp (ms) or group |
 | `list_signal_groups` | Trusted groups (see [Groups](trust.md#groups)), plus other groups with a visible message, each with `group_id` and `name` |
