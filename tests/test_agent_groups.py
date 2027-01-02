@@ -228,7 +228,7 @@ def test_agent_group_untrusted_before_reply_reload_is_atomic(tmp_path, monkeypat
     # F3: a check made while another thread re-reads the file waits for it,
     # instead of returning the old set
     import threading
-    import hollerback.groups as groups_mod
+    import hollerback.config as config_mod  # read_yaml opens the file
     path = tmp_path / "config.yaml"
     path.write_text(f"access:\n  trusted_groups: ['{GID}']\n")
     tg = TrustedGroups(path, [GID])
@@ -242,7 +242,7 @@ def test_agent_group_untrusted_before_reply_reload_is_atomic(tmp_path, monkeypat
             entered.set()
             release.wait(5)
         return real_open(*a, **k)
-    monkeypatch.setattr(groups_mod, "open", slow_open, raising=False)
+    monkeypatch.setattr(config_mod, "open", slow_open, raising=False)
     results = {}
     a = threading.Thread(target=lambda: results.__setitem__("A", tg.is_trusted(GID)), name="A")
     a.start()
