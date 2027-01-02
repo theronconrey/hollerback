@@ -3,12 +3,12 @@
   "private": true,
   "type": "module",
   "engines": {
-    "node": ">=22.18"
+    "node": ">=22.19.0"
   },
   "scripts": {
     "check": "node --check extension.ts && node --check transport.mjs && node --check fixtures/runtime-worker.mjs && bash -n run-pi.sh",
     "typecheck": "tsc -p tsconfig.json",
-    "test": "node --test --test-timeout=60000 *.test.*",
+    "test": "node --test --test-timeout=180000 *.test.*",
     "test:transport": "node --test --test-timeout=15000 transport.test.mjs"
   },
   "pi": {

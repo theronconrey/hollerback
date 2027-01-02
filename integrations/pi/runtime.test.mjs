@@ -30,7 +30,11 @@ test('default credentials reject insecure files; only one session owns a gateway
 test('extension auto-arms hands-free on load in a TUI session unless HOLLERBACK_PI_DISARM=1', () => run('auto-arm'));
 test('whoami-answerer: arms and answers when hollerback made this key the answerer, asking again before each turn', () => run('whoami-answerer'));
 test('whoami-not-answerer: stays disarmed when another agent answers or nobody is assigned', () => run('whoami-not-answerer'));
-test('whoami-unavailable: stays disarmed on 401, 404, 5xx, timeout, redirect and bad JSON', () => run('whoami-unavailable'));
+test('whoami-unreadable: stays disarmed, without another try, on 401, 404, redirect and bad JSON', () => run('whoami-unreadable'));
+test('whoami-other-owner: never arms or answers when the configured account is not the owner of hollerback', () => run('whoami-other-owner'));
+test('whoami-retry-arming: no answer is asked again with a growing pause and one notice; only a yes arms', () => run('whoami-retry-arming'));
+test('whoami-retry-stops: off, a model change, a reload and shutdown end the tries', () => run('whoami-retry-stops'));
+test('whoami-retry-before-turn: no answer before a turn drops what waits, and it arms again for new DMs', () => run('whoami-retry-before-turn'));
 test('whoami-changed-before-turn: a DM after the answerer changed starts no model turn and disarms', () => run('whoami-changed-before-turn'));
 test('whoami-in-flight: a check overtaken by off or local work starts no turn on its answer', () => run('whoami-in-flight'));
 test('refused-send-disarms: a refused reply disarms and is not retried; other failures do not disarm', () => run('refused-send-disarms'));

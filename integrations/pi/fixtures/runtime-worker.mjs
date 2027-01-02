@@ -35,7 +35,8 @@ async function until(check, label) {
 
 // GET /whoami as hollerback answers it (docs/mcp-clients.md, "Asking what a key may do").
 const who = (answerer, { name = 'pi', may_answer = answerer === null || answerer === name, ...rest } = {}) =>
-  ({ name, hears: ['owner'], answers: ['owner'], owner_dm: { hears: true, may_answer, answerer }, ...rest });
+  ({ name, hears: ['owner'], answers: ['owner'], owner_dm: { hears: true, may_answer, answerer },
+    conversation: 'owner_dm' in rest ? rest.owner_dm : { hears: true, may_answer, answerer }, ...rest });
 const json = (res, value, status = 200) =>
   res.writeHead(status, { 'Content-Type': 'application/json' }).end(JSON.stringify(value));
 
@@ -45,10 +46,13 @@ async function gateway({ respond, whoami = who('pi') } = {}) {
   const requests = [], posts = [], streams = new Set(); // streams: the open /events connections.
   let stream;
   const server = createServer(async (req, res) => {
-    requests.push([req.method, req.url, req.headers.authorization]);
+    const { pathname, search } = new URL(req.url, 'http://gateway');
+    requests.push([req.method, pathname, req.headers.authorization]);
     if (req.headers.authorization !== `Bearer ${token}`) return res.writeHead(401).end();
-    if (req.method === 'GET' && req.url === '/whoami') {
-      if (typeof whoami === 'function') await whoami(res);
+    if (req.method === 'GET' && pathname === '/whoami') {
+      // Every check asks about the configured owner's DM.
+      if (search !== `?conversation=${ownerAci}`) json(res, { error: 'wrong conversation' }, 400);
+      else if (typeof whoami === 'function') await whoami(res);
       else json(res, whoami);
     } else if (req.method === 'GET' && req.url === '/events') {
       stream = res;
@@ -93,7 +97,7 @@ async function runtime(factories, fauxOptions = {}) {
   const modelRuntime = await sdk.ModelRuntime.create({ authPath: join(agentDir, 'auth.json'), modelsPath: null,
     modelsStorePath: join(agentDir, 'models-cache.json'), allowModelNetwork: false, refreshOnCreate: false });
   modelRuntime.registerNativeProvider(faux.provider);
-  const starts = [], errors = [], previews = [], notices = [], plans = new Map();
+  const starts = [], errors = [], previews = [], notices = [], statuses = [], plans = new Map();
   let settled = 0, approve = false;
   const observer = pi => {
     pi.on('before_agent_start', e => {
@@ -111,10 +115,13 @@ async function runtime(factories, fauxOptions = {}) {
   const { session } = await sdk.createAgentSession({ cwd, agentDir, settingsManager, resourceLoader: loader,
     sessionManager: sdk.SessionManager.inMemory(cwd), modelRuntime, model: faux.getModel(), noTools: true, thinkingLevel: 'off' });
   await session.bindExtensions({ mode: 'tui', onError: e => errors.push(e), uiContext: {
-    notify: text => notices.push(text), setStatus() {}, setWidget() {},
-    confirm: async (title, text) => { previews.push(`${title}\n${text}`); return approve; },
+    notify: text => notices.push(text), setStatus: (_key, text) => { statuses.push(text); }, setWidget() {},
+    confirm: async (title, text, { signal }) => { // As Pi's dialog: an abort closes it, a no.
+      previews.push(`${title}\n${text}`);
+      return Promise.race([approve, once(signal, 'abort').then(() => false)]);
+    },
   } });
-  return { session, faux, starts, previews, notices, errors, plans, setApprove(value) { approve = value; },
+  return { session, faux, starts, previews, notices, statuses, errors, plans, setApprove(value) { approve = value; },
     wait: n => until(() => settled >= n || errors.length, `agent_settled ${n}`).then(() => assert.deepEqual(errors, [])),
     async close() { session.dispose(); await modelRuntime.dispose(); } };
 }
@@ -302,7 +309,7 @@ async function handsFree() {
   const factory = createHollerbackExtension({ loadConfig: () => gw.config,
     acquireLock: () => () => { releases++; }, makeTransport(config) {
       const transport = createTransport({ ...config, reconnectMs: 10 });
-      return { isAnswerer: transport.isAnswerer, async send(text, options) {
+      return { whoami: transport.whoami, async send(text, options) {
         attempts.push(text); sending = true;
         try { return await transport.send(text, options); }
         finally { sending = false; }
@@ -437,7 +444,7 @@ async function localConfig() {
     assert.equal(config.ownerAci, aci);
     starts++;
     return { follow: ({ signal }) => new Promise(resolve => signal.addEventListener('abort', resolve, { once: true })),
-      isAnswerer: async () => true, send: () => assert.fail('credential checks cannot send') };
+      whoami: async () => 'answerer', send: () => assert.fail('credential checks cannot send') };
   };
   let a, b;
   try {
@@ -460,7 +467,13 @@ async function localConfig() {
     assert.ok(existsSync(lock));
     await b.session.prompt('/hollerback on');
     assert.equal(starts, 1);
-    assert.ok(b.notices.some(notice => notice.includes('lock unavailable')));
+    // The notice says how to remove a lock left by a crash, without the owner's ACI in the path.
+    const held = b.notices.filter(notice => notice.includes('lock unavailable'));
+    assert.equal(held.length, 1);
+    assert.ok(held[0].includes('If no other Pi session is running, remove the empty directory 49823-<owner>.lock ' +
+      `in /tmp/hollerback-pi-${process.getuid()} with rmdir; disarmed.`), held[0]);
+    assert.equal(held[0].includes(aci), false);
+    assert.ok(existsSync(lock), 'a held lock is never taken over');
     await a.session.prompt('/hollerback off');
     await until(() => !existsSync(lock), 'default lock released');
     await b.session.prompt('/hollerback on');
@@ -477,29 +490,32 @@ async function localConfig() {
 
 // The rig of the whoami and reload scenarios: the real extension and transport on the fake gateway.
 // With realLock the extension takes its own lock in /tmp (one per gateway port) instead of a counter.
-async function rig({ respond, whoami, config = {}, ask, realLock = false } = {}) {
+// `pause` stands in for the wait between two tries of /whoami.
+async function rig({ respond, whoami, config = {}, ask, pause, realLock = false } = {}) {
   const { createHollerbackExtension } = await loadPrototype();
   const { createTransport } = await import('../transport.mjs');
   const gw = await gateway({ respond, whoami });
-  const delivered = [], answers = []; // Barriers at the transport/extension boundary, not timers.
+  const delivered = [], answers = [], follows = []; // Barriers at the transport/extension boundary, not timers.
   const lock = `/tmp/hollerback-pi-${process.getuid()}/${new URL(gw.config.baseUrl).port}-${ownerAci}.lock`;
   const locked = () => existsSync(lock);
   let releases = 0;
-  const factory = createHollerbackExtension({ loadConfig: () => gw.config,
+  const factory = createHollerbackExtension({ loadConfig: () => gw.config, pause,
     acquireLock: realLock ? undefined : () => () => { releases++; }, makeTransport(base) {
       const transport = createTransport({ ...base, reconnectMs: 10, ...config });
-      return { ...transport, async isAnswerer(opts) {
-        const yes = await (ask ? ask() : transport.isAnswerer(opts));
-        answers.push(yes);
-        return yes;
-      }, follow: opts => transport.follow({ ...opts,
-        onMessage(dm) { opts.onMessage(dm); delivered.push(dm.id); } }) };
+      return { ...transport, async whoami(opts) {
+        const standing = await (ask ? ask() : transport.whoami(opts));
+        answers.push(standing);
+        return standing;
+      }, follow(opts) {
+        follows.push(opts);
+        return transport.follow({ ...opts, onMessage(dm) { opts.onMessage(dm); delivered.push(dm.id); } });
+      } };
     } });
   const r = await runtime([factory]);
   const plan = (seq, text) => r.plans.set(id(seq), [
     answer(fauxToolCall('hollerback_reply', { messageId: id(seq), text }), { stopReason: 'toolUse' }), answer('done')]);
   const cmd = args => r.session.prompt(`/hollerback ${args}`);
-  return { gw, r, delivered, answers, config, cmd, plan, locked,
+  return { gw, r, delivered, answers, follows, config, cmd, plan, locked,
     released: n => until(() => releases >= n, `disarmed ${n} time(s)`),
     releases: () => releases,
     async arm(mode = 'auto') {
@@ -591,16 +607,12 @@ const notAnswerer = [
   ['another agent, though it may send', who('cursor', { may_answer: true })],
   ['no owner', who('pi', { owner_dm: null })],
 ];
-const unavailable = [
+// Answers that are a definite no, however often it asks.
+const unreadable = [
   ['404', res => json(res, { detail: 'Not Found' }, 404)],
   ['404 with a yes', res => json(res, who('pi'), 404)],
   ['401', res => json(res, { error: 'unauthorized' }, 401)],
-  ['500', res => json(res, who('pi'), 500)],
-  ['503', res => json(res, who('pi'), 503)],
   ['201', res => json(res, who('pi'), 201)],
-  ['connection dropped', res => res.destroy()],
-  ['no answer', () => {}, { whoamiTimeoutMs: 100 }],
-  ['body never ends', res => { res.writeHead(200).write(JSON.stringify(who('pi'))); }, { whoamiTimeoutMs: 100 }],
   ['redirect', res => res.writeHead(307, { Location: '/elsewhere' }).end()],
   ['not JSON', res => res.writeHead(200).end('<html>pi</html>')],
   ['empty body', res => res.writeHead(200).end()],
@@ -616,12 +628,21 @@ const unavailable = [
   ['no owner_dm', who('pi', { owner_dm: undefined })],
   ['owner_dm that is no object', who('pi', { owner_dm: 'pi' })],
   ['too large', who('pi', { padding: 'x'.repeat(20_000) })],
+  ['no conversation', who('pi', { conversation: undefined })],
+];
+// No answer: asked again.
+const unavailable = [
+  ['500', res => json(res, who('pi'), 500)],
+  ['503', res => json(res, who('pi'), 503)],
+  ['connection dropped', res => res.destroy()],
+  ['no answer', () => {}, { whoamiTimeoutMs: 100 }],
+  ['body never ends', res => { res.writeHead(200).write(JSON.stringify(who('pi'))); }, { whoamiTimeoutMs: 100 }],
 ];
 
-// Whatever the transport does, only `true` is a yes: a check that throws never leads to a turn.
+// Whatever the transport does, only 'answerer' is a yes: a check that throws never leads to a turn.
 async function brokenCheck() {
   process.env.HOLLERBACK_PI_DISARM = '1'; // Armed by command here.
-  const broken = [() => { throw new Error('check failed'); }, () => 'yes', () => undefined];
+  const broken = [() => { throw new Error('check failed'); }, () => 'yes', () => true, () => undefined];
   let ask;
   const t = await rig({ ask: () => ask() });
   try {
@@ -631,7 +652,7 @@ async function brokenCheck() {
       await t.cmd('auto');
       await t.released(++n);
       oneNotice(t.notices(), enableHint, 'broken check while arming');
-      ask = () => true;
+      ask = () => 'answerer';
       await t.arm();
       t.notices();
       ask = check;
@@ -646,14 +667,273 @@ async function brokenCheck() {
   } finally { await t.close(); }
 }
 
+// The configured account is not hollerback's owner. In each answer the key is the answerer of the owner's DM.
+async function otherOwner() {
+  process.env.HOLLERBACK_PI_DISARM = '1';
+  const contact = (hears, may_answer, answerer) => who('pi', { hears: ['all'], answers: ['all'],
+    conversation: { hears, may_answer, answerer } });
+  const hint = /HOLLERBACK_PI_OWNER_ACI is not the owner hollerback has \(access\.owner\)/;
+  const t = await rig();
+  let n = 0;
+  try {
+    for (const [label, whoami, pattern] of [
+      ['a contact nobody is assigned to', contact(true, true, null), hint],
+      ['a contact another agent answers', contact(true, false, 'cursor'), hint],
+      ['a contact out of its rights', contact(false, false, null), hint],
+      ['a contact it answers but does not hear', contact(false, true, 'pi'), hint],
+      ['the owner, not heard', who('pi', { owner_dm: { hears: false, may_answer: true, answerer: 'pi' } }),
+        /doesn't show this key the owner's DM.*`hollerback enable pi --hears owner`/],
+    ]) {
+      for (const mode of ['auto', 'on']) {
+        t.gw.setWhoami(whoami);
+        const events = t.gw.count('/events'), asked = t.gw.count('/whoami');
+        await t.cmd(mode); // notices() also asserts that no account id is shown.
+        await t.released(++n);
+        oneNotice(t.notices(), pattern, `${label}, ${mode}`);
+        assert.equal(t.gw.count('/events'), events, label);
+        assert.equal(t.gw.count('/whoami'), asked + 1, `${label}: not retried`);
+        // The same before a turn.
+        t.gw.setWhoami(who('pi'));
+        await t.arm(mode);
+        t.notices();
+        t.gw.setWhoami(whoami);
+        t.dm(n);
+        await t.released(++n);
+        oneNotice(t.notices(), pattern, `${label}, ${mode}, before a turn`);
+      }
+    }
+    assert.deepEqual(t.r.starts, []);
+    assert.deepEqual(t.gw.posts, []);
+    assert.deepEqual(t.r.errors, []);
+  } finally { await t.close(); }
+}
+
+const notYet = /^Hollerback: Not armed yet: hollerback gave no answer/;
+const forNow = /^Hollerback: Disarmed for now: hollerback gave no answer.*Waiting DMs and drafts were dropped/;
+// A pause the test ends: `next()` is the coming one, with its length and its end.
+function steps() {
+  const started = [], waiting = [];
+  return {
+    pause(ms, signal) {
+      const { promise, resolve, reject } = Promise.withResolvers();
+      signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+      const step = { ms, signal, end: resolve };
+      if (waiting.length) waiting.shift()(step); else started.push(step);
+      return promise;
+    },
+    next: () => Promise.race([started.length ? started.shift() : new Promise(resolve => { waiting.push(resolve); }),
+      delay(4000, null, { ref: false }).then(() => assert.fail('timed out: no pause'))]),
+  };
+}
+
+// Without an answer it asks again, ever more slowly, and arms on a yes alone.
+async function retryArming() {
+  delete process.env.HOLLERBACK_PI_DISARM; // The first time on session start.
+  let { pause, next } = steps();
+  const t = await rig({ pause: (...args) => pause(...args), whoami: unavailable[0][1] });
+  let n = 0;
+  try {
+    for (const mode of ['auto', 'on']) {
+      for (const [label, whoami, config = {}] of unavailable) {
+        Object.assign(t.config, { whoamiTimeoutMs: 5000 }, config);
+        t.gw.setWhoami(whoami);
+        const asked = t.gw.count('/whoami'), events = t.gw.count('/events');
+        if (n) await t.cmd(mode); // Returns while it goes on asking.
+        const lengths = [];
+        for (let i = 0; i < (label === '503' ? 9 : 3); i++) {
+          const step = await next();
+          lengths.push(step.ms);
+          if (i === 1) {
+            oneNotice(t.notices(), notYet, `${label}, ${mode}: one notice for all tries`);
+            await t.cmd('status');
+            oneNotice(t.notices(), new RegExp(`Arming${mode === 'auto' ? ' auto' : ''} \\(waiting for hollerback\\)`), label);
+            assert.equal(t.r.statuses.at(-1), 'Signal: waiting for hollerback', label);
+            await t.cmd(mode);
+            oneNotice(t.notices(), /Already armed or arming/, label);
+            t.gw.emit(100 + n, 'DM 0'); // Nobody listens yet.
+          }
+          if (i === (label === '503' ? 8 : 2)) t.gw.setWhoami(who('pi'));
+          step.end();
+        }
+        assert.deepEqual(lengths, [1, 2, 4, 8, 16, 32, 60, 60, 60].slice(0, lengths.length).map(s => s * 1000), label);
+        await until(() => t.gw.count('/events') > events, `${label}: armed`);
+        oneNotice(t.notices(), /^Hollerback: Armed/, `${label}, ${mode}`);
+        assert.equal(t.gw.count('/whoami'), asked + lengths.length + 1 - (n ? 0 : asked), label);
+        assert.equal(t.releases(), n, `${label}: the lock was held all along`);
+        await t.cmd('off');
+        await t.released(++n);
+        t.notices();
+      }
+    }
+    // A definite no ends the tries: one more notice, disarmed.
+    for (const [label, whoami] of [notAnswerer[1], unreadable.find(([name]) => name === '401')]) {
+      t.gw.setWhoami(unavailable[0][1]);
+      await t.cmd('auto');
+      const step = await next();
+      oneNotice(t.notices(), notYet, label);
+      const asked = t.gw.count('/whoami');
+      t.gw.setWhoami(whoami);
+      step.end();
+      await t.released(++n);
+      oneNotice(t.notices(), enableHint, label);
+      assert.equal(t.gw.count('/whoami'), asked + 1);
+    }
+    // Off ends a pause under way, however long it is: this one never ends by itself.
+    t.gw.setWhoami(unavailable[0][1]);
+    await t.cmd('auto');
+    assert.equal((await next()).signal.aborted, false);
+    await t.cmd('off');
+    await t.released(++n);
+    assert.deepEqual(t.r.starts, []);
+    assert.deepEqual(t.gw.posts, []);
+    assert.deepEqual(t.r.errors, []);
+  } finally { await t.close(); }
+}
+
+// Whatever disarms ends the tries; here with the real pause between them.
+async function retryStops() {
+  delete process.env.HOLLERBACK_PI_DISARM;
+  const t = await rig({ realLock: true, whoami: unavailable[0][1] });
+  const waiting = async label => {
+    await until(() => t.r.notices.length, `${label}: waiting`);
+    oneNotice(t.notices(), notYet, label);
+    assert.ok(t.locked(), label);
+  };
+  const silent = async label => { // Longer than the first pause, 1 s: no try is left behind.
+    const ended = Date.now();
+    await until(() => !t.locked(), `${label}: lock released`);
+    assert.ok(Date.now() - ended < 500, `${label}: the pause was cut short`);
+    const asked = t.gw.count('/whoami');
+    t.gw.setWhoami(who('pi'));
+    await delay(1300);
+    assert.equal(t.gw.count('/whoami'), asked, label);
+    assert.equal(t.gw.count('/events'), 0, label);
+    t.gw.setWhoami(unavailable[0][1]);
+  };
+  try {
+    await waiting('session start');
+    await t.cmd('off');
+    await silent('off');
+    assert.deepEqual(t.notices(), ['Hollerback: Off.']);
+
+    await t.cmd('auto');
+    await waiting('auto');
+    await t.r.session.setModel({ ...t.r.faux.getModel(), id: 'another' });
+    await silent('model change');
+    oneNotice(t.notices(), /selected model changed/, 'model change');
+
+    await t.cmd('auto');
+    await waiting('auto again');
+    process.env.HOLLERBACK_PI_DISARM = '1';
+    await reload(t);
+    await silent('reload with HOLLERBACK_PI_DISARM=1');
+    assert.deepEqual(t.notices(), []);
+
+    // The real pause also ends by itself: the gateway comes back and it arms.
+    delete process.env.HOLLERBACK_PI_DISARM;
+    await reload(t);
+    await waiting('reload');
+    t.gw.setWhoami(who('pi'));
+    await armedByStart(t, 1);
+    await oneReply(t, 1);
+    await offAndReleased(t);
+    assert.deepEqual(t.r.errors, []);
+
+    // Shutdown of the session.
+    t.gw.setWhoami(unavailable[0][1]);
+    await t.cmd('auto');
+    await waiting('before shutdown');
+    await t.r.session.extensionRunner.emit({ type: 'session_shutdown', reason: 'quit' });
+    const asked = t.gw.count('/whoami');
+    assert.equal(t.locked(), false, 'shutdown released the lock');
+    await delay(1300);
+    assert.equal(t.gw.count('/whoami'), asked, 'shutdown');
+  } finally { await t.close(); }
+}
+
+// No answer before a turn: nothing that waits is answered, then or later, and it arms again on a yes.
+async function retryBeforeTurn() {
+  const { pause, next } = steps();
+  const t = await rig({ pause, config: { whoamiTimeoutMs: 400 } }); // One transport for every outage.
+  let seq = 0, posts = 0;
+  try {
+    t.r.setApprove(true);
+    for (const mode of ['auto', 'on']) {
+      t.gw.setWhoami(who('pi'));
+      await t.arm(mode);
+      if (mode === 'on') { // A draft made before the outage goes with it.
+        t.dm(++seq);
+        await until(() => t.r.notices.some(notice => notice.includes('Draft ready')), 'draft');
+        await until(() => t.r.session.isIdle, 'idle');
+      }
+      const old = seq;
+      let open;
+      for (const [label, whoami] of unavailable) {
+        t.notices();
+        const calls = t.r.faux.state.callCount, events = t.gw.count('/events');
+        t.gw.setWhoami(async res => { // A second DM arrives while the first waits for the answer.
+          t.dm(++seq);
+          await until(() => t.delivered.includes(id(seq)), 'second DM queued');
+          t.gw.setWhoami(whoami);
+          if (mode === 'on' && label === '500') { // The confirmation of the draft is open meanwhile.
+            t.r.setApprove(new Promise(() => {}));
+            open = t.cmd(`send ${id(old)}`);
+            await until(() => t.r.previews.length === 1, 'confirmation open');
+          }
+          whoami(res);
+        });
+        t.dm(++seq);
+        const step = await next();
+        assert.equal(step.ms, 1000, label);
+        oneNotice(t.notices(), forNow, `${label}, ${mode}`);
+        await until(() => t.gw.listeners() === 0, `${label}: the connection ended`);
+        t.dm(++seq); // During the outage.
+        await open; // The outage closed it.
+        await t.cmd('status');
+        oneNotice(t.notices(), /Arming.* \(waiting for hollerback\); 0 queued/, label);
+        t.r.setApprove(true);
+        step.end();
+        const second = await next();
+        assert.equal(second.ms, 2000, label);
+        assert.deepEqual(t.notices(), [], `${label}: no second notice`);
+        t.gw.setWhoami(who('pi'));
+        second.end();
+        await until(() => t.gw.count('/events') > events, `${label}: armed again`);
+        oneNotice(t.notices(), /^Hollerback: Armed/, label);
+        assert.equal(t.r.faux.state.callCount, calls, `${label}: no turn for what came before`);
+        if (mode === 'on') {
+          await t.cmd(`send ${id(old)}`);
+          oneNotice(t.notices(), /No pending draft/, `${label}: a draft from before the outage is gone`);
+        }
+        const starts = t.r.starts.length;
+        t.follows.at(-2).onMessage({ id: id(++seq), text: 'late callback of the ended connection' });
+        t.dm(++seq);
+        if (mode === 'auto') await until(() => t.gw.posts.length > posts, `${label}: the next DM is answered`);
+        else {
+          await until(() => t.r.notices.some(notice => notice.includes('Draft ready')), 'draft after the outage');
+          await until(() => t.r.session.isIdle, 'idle');
+          await t.cmd(`send ${id(seq)}`);
+        }
+        assert.equal(t.gw.posts.length, ++posts, label);
+        assert.equal(t.gw.posts.at(-1).message, `reply ${seq}`, label);
+        assert.deepEqual(t.r.starts.slice(starts).map(start => start.details.messageId), [id(seq)], label);
+        await until(() => t.r.notices.includes('Hollerback: Reply sent.'), 'send reported');
+      }
+      assert.equal(t.releases(), mode === 'auto' ? 0 : 1, 'the lock was held all along');
+      await t.cmd('off');
+      await t.released(mode === 'auto' ? 1 : 2);
+    }
+    assert.deepEqual(t.r.errors, []);
+  } finally { await t.close(); }
+}
+
 async function whoamiChangedBeforeTurn() {
   const t = await rig();
   let n = 0, seq = 0, posts = 0;
   try {
     for (const mode of ['auto', 'on']) {
       for (const [label, whoami, config = {}] of [
-        ...notAnswerer.slice(0, 2), ...unavailable.filter(([name]) =>
-          ['404', '401', '503', 'no answer', 'redirect', 'not JSON', 'connection dropped'].includes(name)),
+        ...notAnswerer.slice(0, 2), ...unreadable.filter(([name]) => ['404', '401', 'redirect', 'not JSON'].includes(name)),
       ]) {
         Object.assign(t.config, { whoamiTimeoutMs: 5000 }, config);
         t.gw.setWhoami(who('pi'));
@@ -719,7 +999,7 @@ async function whoamiInFlight() {
     await asked;
     await t.cmd('off');
     await t.released(2);
-    assert.equal(t.notices().filter(notice => enableHint.test(notice)).length, 0, 'off is not a refusal');
+    assert.equal(t.notices().filter(notice => enableHint.test(notice) || notYet.test(notice)).length, 0, 'off is neither a refusal nor an outage');
     // A local turn starts while the answer is awaited: the yes is stale by then, so it asks again.
     t.gw.setWhoami(who('pi'));
     await t.arm();
@@ -733,7 +1013,7 @@ async function whoamiInFlight() {
     const again = hold(), before = t.gw.count('/whoami'), answered = t.answers.length;
     json(res, who('pi'));
     await until(() => t.answers.length > answered, 'the yes reached the extension during the local turn');
-    assert.equal(t.answers.at(-1), true);
+    assert.equal(t.answers.at(-1), 'answerer');
     resume.resolve();
     await local;
     const second = await again;
@@ -754,6 +1034,8 @@ async function refusedSendDisarms() {
   const refusals = [
     ['out of its answers', res => json(res, { success: false, error: 'This key may not send to that conversation.' })],
     ['another answerer', res => json(res, { success: false, error: 'That conversation is answered by cursor.' })],
+    ['a code, whatever the wording', res => json(res, { success: false, error: 'No.', code: 'not_answered' })],
+    ['a code, another answerer', res => json(res, { success: false, error: 'No.', code: 'not_the_answerer' })],
     ['401', res => json(res, { error: 'unauthorized' }, 401)],
     ['403', res => json(res, { error: 'forbidden' }, 403)],
   ];
@@ -789,6 +1071,7 @@ async function refusedSendDisarms() {
     for (const [answerIt, pattern] of [
       [res => json(res, { success: false, error: 'Signal renders plain text only: rewrite without headings.' }), /unknown/],
       [res => json(res, { success: false, error: 'signal-cli did not confirm the send in time' }), /unknown/],
+      [res => json(res, { success: false, error: 'That conversation is answered by cursor.', code: 'other' }), /unknown/],
       [res => json(res, {}, 503), /unknown/],
       [res => res.destroy(), /unknown/],
       [res => json(res, { success: false, error: 'body must be JSON' }, 400), /rejected/],
@@ -808,9 +1091,9 @@ async function refusedSendDisarms() {
 // What the fake model is given, not the extension's constants: the wording is written out here.
 const wordings = {
   auto: {
-    prompt: /^You are replying to one Signal owner DM\..*That text will be sent to the owner after this turn completes, without review, unless the gateway refuses it\./,
-    tool: 'Reply to the current Signal DM. The text will be sent to the owner after this turn completes, unless the gateway refuses it.',
-    result: 'Reply accepted. It will be sent after this turn completes, unless the gateway refuses it.',
+    prompt: /^You are replying to one Signal owner DM\..*That text will be sent to the owner after this turn completes, without review, unless the turn is cancelled or the gateway refuses it\./,
+    tool: 'Reply to the current Signal DM. The text will be sent to the owner after this turn completes, unless the turn is cancelled or the gateway refuses it.',
+    result: 'Reply accepted. It will be sent after this turn completes, unless the turn is cancelled or the gateway refuses it.',
     never: /nothing (is |was )?sent|cannot send|draft|local (human )?review|not sent/i,
   },
   on: {
@@ -994,7 +1277,11 @@ else if (process.argv[2] === 'auto-arm') await autoArm();
 else if (process.argv[2] === 'env-file') await envFile();
 else if (process.argv[2] === 'whoami-answerer') await whoamiAnswerer();
 else if (process.argv[2] === 'whoami-not-answerer') await staysDisarmed(notAnswerer);
-else if (process.argv[2] === 'whoami-unavailable') { await staysDisarmed(unavailable); await brokenCheck(); }
+else if (process.argv[2] === 'whoami-unreadable') { await staysDisarmed(unreadable); await brokenCheck(); }
+else if (process.argv[2] === 'whoami-other-owner') await otherOwner();
+else if (process.argv[2] === 'whoami-retry-arming') await retryArming();
+else if (process.argv[2] === 'whoami-retry-stops') await retryStops();
+else if (process.argv[2] === 'whoami-retry-before-turn') await retryBeforeTurn();
 else if (process.argv[2] === 'whoami-changed-before-turn') await whoamiChangedBeforeTurn();
 else if (process.argv[2] === 'whoami-in-flight') await whoamiInFlight();
 else if (process.argv[2] === 'refused-send-disarms') await refusedSendDisarms();

@@ -11,12 +11,14 @@ It has two modes, and the model is told which one its turn runs in:
 
 Hollerback has one answerer per conversation, and this extension asks who it is. `hollerback enable pi` makes a `pi` key and, once you say yes, the answerer of your own DM. It prints the three settings used below.
 
-The extension calls `GET /whoami` with its key before it arms (on session start, `/hollerback auto` or `/hollerback on`) and again before it starts the model on each DM. It goes ahead only if `owner_dm.answerer` is the key's own `name` and `owner_dm.may_answer` is true. Being allowed to send is not enough: with no answerer assigned it stays disarmed.
+The extension calls `GET /whoami` with its key before it arms (on session start, `/hollerback auto` or `/hollerback on`) and again before it starts the model on each DM. It asks about the DM of `HOLLERBACK_PI_OWNER_ACI`. It goes ahead only if `owner_dm.answerer` is the key's own `name`, `owner_dm.may_answer` and `owner_dm.hears` are true, and the answer for that account is the same as the one for your DM. Being allowed to send is not enough: with no answerer assigned it stays disarmed.
 
-- Anything else means no: another answerer, a refused key, a gateway too old to have `/whoami`, no answer within 5 seconds, a redirect, or an answer it can't read. It asks once and doesn't retry.
-- On a no while arming, it stays disarmed. On a no before a DM, it disarms and drops that DM and any others waiting, without calling the model. Either way you get one notice.
-- If Hollerback refuses a reply because the key may not answer there (the answerer can change during a turn), the extension disarms with a notice and doesn't retry. A reply refused for its text, such as Markdown, or one that wasn't confirmed is reported but doesn't disarm.
-- It doesn't arm again on its own within a session. After `hollerback enable pi`, use `/hollerback auto` or `/reload`, or start a new session.
+- Anything else is a no: another answerer, a refused key, a gateway too old to have `/whoami`, a redirect, or an answer it can't read. It doesn't ask again. On a no while arming, it stays disarmed. On a no before a DM, it disarms and drops that DM and any others waiting, without calling the model. Either way you get one notice.
+- If `HOLLERBACK_PI_OWNER_ACI` is not Hollerback's `access.owner`, the notice says so, without showing either account. Hollerback doesn't say whether two accounts are the same one, so the extension sees the difference in who answers them. If you have also made this key the answerer of your contacts (`answering` with `all` or `contacts`), there is no difference to see: check the setting yourself.
+- No answer is not a no: Hollerback is down, doesn't answer within 5 seconds, or answers with a server error (HTTP 5xx, 408 or 429). The extension then isn't armed, and asks again after 1 second, 2, 4 and so on, up to once a minute. It arms on a yes and stops on a no. You get one notice when this starts and one when it ends, not one per try. `/hollerback off`, a change of model in hands-free mode, and quitting, reloading or replacing the session stop it.
+- If there is no answer before a DM, that DM, any others waiting and unsent drafts are dropped. DMs that arrive while it isn't armed get no reply, also not after it arms again: as on session start, it takes only new DMs.
+- If Hollerback refuses a reply because the key may not answer there (the answerer can change during a turn), the extension disarms with a notice and doesn't retry. It knows these refusals by Hollerback's `code` (`not_answered`, `not_the_answerer`), and with a 0.6.0 gateway, which sends none, by their wording. A reply refused for its text, such as Markdown, or one that wasn't confirmed is reported but doesn't disarm.
+- After a no or a refused reply it doesn't arm again on its own within a session. After `hollerback enable pi`, use `/hollerback auto` or `/reload`, or start a new session.
 
 Without any configuration the extension stays disarmed and says nothing.
 
@@ -27,7 +29,7 @@ You need Linux or another POSIX system, Node 22.19.0 or later, Pi 1.11.0 with a 
 **1. Get the extension** at the version of your gateway, and register it with Pi:
 
 ```sh
-git clone --branch v0.6.0 https://github.com/theronconrey/hollerback
+git clone --branch v0.6.1 https://github.com/theronconrey/hollerback
 pi install ./hollerback/integrations/pi
 ```
 
@@ -76,7 +78,7 @@ The session arms itself on load when Hollerback has made its key the answerer; `
 
 - The model sees the current owner DM and a reply tool, not the local conversation or workspace tools. Pi's ordinary transcript output is never copied to Signal. A reply is attempted only after the isolated turn completed with a valid tool call bound to that DM.
 - Only the owner DM is accepted. A key made by `hollerback enable pi` hears and answers only that DM. Another key may receive other conversations' events, which the extension drops before Pi/model injection. Keep the bearer private and point the URL only to your actual local Hollerback gateway.
-- Only one Pi process can arm for a given local port and owner. The local lock only stops a second Pi. Other agents are kept out by Hollerback: while this key is the answerer, it refuses their sends to your DM and its agent backend runs no turns there. After a forced kill, a lock may remain in `/tmp/hollerback-pi-<uid>/<port>-<owner-aci>.lock`. Remove only that empty directory with `rmdir` after checking no owning Pi process is running. Normal `/hollerback off` releases it.
+- Only one Pi process can arm for a given local port and owner. The local lock only stops a second Pi. Other agents are kept out by Hollerback: while this key is the answerer, it refuses their sends to your DM and its agent backend runs no turns there. After a crash or a forced kill, a lock may remain in `/tmp/hollerback-pi-<uid>/<port>-<owner-aci>.lock`. The extension can't tell it from the lock of a running session, so it never removes it: it stays disarmed, and the notice names the directory. Remove only that empty directory with `rmdir` after checking no other Pi session is running. Normal `/hollerback off` releases it.
 - Accepted messages appear in Pi's transcript and are sent to the configured model. Reconnection can replay only retained events. A send timeout can mean it already reached Signal: the extension never automatically retries it. The extension is not a background service; there are no replies after Pi closes or while the extension is disarmed. Groups, typing indicators, and remote tool approvals are out of scope.
 
 ## Reproduce offline checks

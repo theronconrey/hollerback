@@ -1,11 +1,11 @@
 # Offline validation
 
-The first two rows and the contract test row are current as of G9.15, run with Node 22.24 and Pi 1.11.0: no real Signal traffic or live model calls. The commands print the counts. Everything else on this page is a record of the stage it was written in, with that stage's counts.
+The first two rows and the contract test row are current as of G11.4, run with Node 22.24 and Pi 1.11.0: no real Signal traffic or live model calls. The commands print the counts. Everything else on this page is a record of the stage it was written in, with that stage's counts.
 
 | Check | Result |
 |---|---|
 | `npm run check` | Syntax validation passed for the extension, transport and runtime worker. This is not a full TypeScript typecheck. |
-| `npm test` | 37 passed, none skipped: 19 transport tests and 18 real Pi SDK scenarios using a fake model. |
+| `npm test` | 41 passed, none skipped: 19 transport tests and 22 real Pi SDK scenarios using a fake model. |
 | `uv run pytest -q integrations/pi/test_gateway_contract.py` from the Hollerback root | 3 passed; real Python HTTP gateway and Node client on loopback, with Signal `send` mocked. |
 | Isolated Pi CLI `--mode rpc --no-mcp --no-extensions -e …/extension.ts`, then `get_commands` | Extension registered `/hollerback` with no configured model or gateway credential. |
 | Earlier unmodified upstream channel/MCP/SSE regression baseline | 253 passed; full upstream suite not rerun in this stage. |
@@ -30,3 +30,5 @@ Not yet validated: per-message phone-side verification of each reply and an expl
 Update (auto-arm on load): `session_start` arms hands-free automatically in a TUI session with a real model unless `HOLLERBACK_PI_DISARM=1`; covered by the `auto-arm` runtime scenario. Since G9.12 it arms, on session start or by command, only when Hollerback's `/whoami` says its key is the answerer of the owner's DM, and it asks again before each turn (the `whoami-*` scenarios).
 
 Update (G9.13): in hands-free mode the model is given the hands-free prompt, reply tool description and tool result; in draft mode the ones saying nothing is sent (`auto-prompt-wording`, `draft-prompt-wording`).
+
+Update (G11.4): `/whoami` is asked about the configured owner (`whoami-other-owner`), and asked again when there was no answer (`whoami-retry-arming`, `whoami-retry-stops`, `whoami-retry-before-turn`). Nothing automated runs the whole extension against the real gateway: the scenarios use a fake one, and the contract test runs only the transport against the real one.

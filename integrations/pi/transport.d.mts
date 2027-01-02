@@ -14,7 +14,7 @@ export interface HollerbackTransport {
     onMessage(message: HollerbackDM): void;
     onStatus(status: string): void;
   }): void | Promise<void>;
-  isAnswerer(options?: { signal?: AbortSignal }): Promise<boolean>;
+  whoami(options?: { signal?: AbortSignal }): Promise<"answerer" | "not answerer" | "other owner" | "not heard" | "failed">;
   send(text: string, options?: { signal?: AbortSignal }): Promise<{
     status: "sent" | "refused" | "rejected" | "unknown";
     error?: string;

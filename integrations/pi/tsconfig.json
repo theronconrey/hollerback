@@ -1,5 +1,5 @@
 {
-  "//": "Strict typecheck for the prototype on this machine; paths point at the installed Pi 1.11.0 release. Adjust if PI_SDK_ROOT differs.",
+  "//": "Strict typecheck, not run by CI. It needs the types in node_modules: npm install --no-save --ignore-scripts @earendil-works/pi-coding-agent@1.11.0 typebox @types/node typescript, then npm run typecheck.",
   "compilerOptions": {
     "noEmit": true,
     "strict": true,
@@ -9,16 +9,7 @@
     "moduleResolution": "nodenext",
     "allowJs": true,
     "checkJs": false,
-    "skipLibCheck": true,
-    "baseUrl": ".",
-    "paths": {
-      "@earendil-works/pi-coding-agent": [
-        "/home/theron/.pi/agent/install/releases/1.11.0/node_modules/@earendil-works/pi-coding-agent/dist/index.d.ts"
-      ],
-      "typebox": [
-        "/home/theron/.pi/agent/install/releases/1.11.0/node_modules/typebox/build/index.d.mts"
-      ]
-    }
+    "skipLibCheck": true
   },
   "include": ["extension.ts", "transport.d.mts"]
 }
