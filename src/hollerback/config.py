@@ -175,6 +175,11 @@ def is_e164(value) -> bool:
     return isinstance(value, str) and bool(_E164.fullmatch(value))
 
 
+def bracketed(host: str) -> str:
+    """A host as it stands before a port: an IPv6 address in brackets."""
+    return f"[{host}]" if ":" in host else host
+
+
 def is_loopback_host(host: str) -> bool:
     """True for localhost and loopback IPs. Names that merely resolve to loopback
     are treated as remote, so the warning errs on the side of showing."""
@@ -371,7 +376,28 @@ def _is_class(c) -> bool:
     return isinstance(c, str) and (c in CONVERSATION_CLASSES or (c.startswith("group:") and len(c) > 6))
 
 
-def _scope(entry: dict, field_name: str, agent) -> list[str] | None:
+MIN_KEY_LENGTH = 16
+
+
+def entry_label(position: int, name) -> str:
+    """One mcp.agents entry for a message: its name, or "entry 2" where the
+    name may be a key pasted on the wrong line. No key is shorter than
+    MIN_KEY_LENGTH, so a shorter name isn't one. `position` counts from 1."""
+    if isinstance(name, str) and name.strip() and name.isprintable() and len(name) < MIN_KEY_LENGTH:
+        return repr(name)
+    return f"entry {position}"
+
+
+def shared_keys(agents: list[AgentEntry]) -> list[list[str]]:
+    """The entries (`entry_label`) that have the same key, one list per such
+    key. It loads, but is refused for all of them (AgentRegistry)."""
+    by_key: dict[str, list[str]] = {}
+    for i, a in enumerate(agents, 1):
+        by_key.setdefault(a.key, []).append(entry_label(i, a.name))
+    return [labels for labels in by_key.values() if len(labels) > 1]
+
+
+def _scope(entry: dict, field_name: str, label: str) -> list[str] | None:
     """A list of conversation classes (decisions/integrations.md, 1), or None
     if the entry doesn't have the field. The message never quotes a value: a
     key pasted on the wrong line would be in it."""
@@ -380,7 +406,7 @@ def _scope(entry: dict, field_name: str, agent) -> list[str] | None:
     scope = entry[field_name]
     if not isinstance(scope, list) or not all(_is_class(c) for c in scope):
         raise ValueError(
-            f"mcp.agents {field_name} for {agent!r} must be a list of conversation classes: "
+            f"mcp.agents {field_name} for {label} must be a list of conversation classes: "
             f"{', '.join(CONVERSATION_CLASSES)} or group:<id> ([] is nothing)")
     return list(scope)
 
@@ -388,31 +414,43 @@ def _scope(entry: dict, field_name: str, agent) -> list[str] | None:
 def _mcp_agents(mc: dict) -> list[AgentEntry]:
     """mcp.agents (or the legacy mcp.secret as the agent `default`), validated.
     Config loading and the live re-read (agents.AgentRegistry) both use it.
-    No message may contain a key."""
+    No message may contain a key, nor another value found there: an entry is
+    named by `entry_label`."""
     agents_raw = mc.get("agents", [])
     if agents_raw:
-        agents = [AgentEntry(name=e["name"], key=e["key"], enabled=e.get("enabled", True),
-                             hears=_scope(e, "hears", e["name"]),
-                             answers=_scope(e, "answers", e["name"]))
-                  for e in agents_raw]
+        if not isinstance(agents_raw, list):
+            raise ValueError("mcp.agents must be a list of entries, each with a name and a key")
+        agents = []
+        for i, e in enumerate(agents_raw, 1):
+            if not isinstance(e, dict):
+                raise ValueError(f"mcp.agents entry {i} must be a mapping with a name and a key")
+            name = e.get("name")
+            if not isinstance(name, str) or not name.strip():
+                raise ValueError(f"mcp.agents entry {i} has no name (a text; quote it if it is a number)")
+            label = entry_label(i, name)
+            if e.get("key") is None:
+                raise ValueError(f"mcp.agents {label} has no key")
+            agents.append(AgentEntry(name=name, key=e["key"], enabled=e.get("enabled", True),
+                                     hears=_scope(e, "hears", label), answers=_scope(e, "answers", label)))
     elif mc.get("secret"):
         agents = [AgentEntry(name="default", key=mc["secret"])]
     else:
         agents = []
     names = set()
-    for a in agents:
-        if not isinstance(a.name, str) or not a.name.strip():
-            raise ValueError(f"mcp.agents entry has no name: {a.name!r}")
-        if not isinstance(a.key, str) or len(a.key) < 16:
+    for i, a in enumerate(agents, 1):
+        label = entry_label(i, a.name)
+        if not isinstance(a.key, str) or len(a.key) < MIN_KEY_LENGTH:
             raise ValueError(
-                f"mcp.agents key for {a.name!r} must be a string of at least 16 characters "
+                f"mcp.agents key for {label} must be a string of at least {MIN_KEY_LENGTH} characters "
                 "(quote it in config.yaml; hollerback setup generates one)")
         if not isinstance(a.enabled, bool):
-            raise ValueError(f"mcp.agents enabled for {a.name!r} must be true or false")
+            raise ValueError(f"mcp.agents enabled for {label} must be true or false")
         if a.name == RESERVED_AGENT_NAME:
             raise ValueError(f"mcp.agents: the name {RESERVED_AGENT_NAME!r} is reserved for the agent backend")
         if a.name in names:
-            raise ValueError(f"mcp.agents has two entries named {a.name!r}; names must be unique")
+            raise ValueError("mcp.agents has two entries " + (
+                f"named {label}" if label == repr(a.name) else f"with the same name, one is {label}")
+                + "; names must be unique")
         names.add(a.name)
     return agents
 
@@ -443,6 +481,7 @@ def _answering(raw: dict, agents: list[AgentEntry], backend: str, owner: str | N
             "answering must be a mapping of conversation class to answerer "
             "(an mcp.agents name, or backend); remove it if nothing is assigned")
     by_name = {a.name: a for a in agents}
+    labels = {a.name: entry_label(i, a.name) for i, a in enumerate(agents, 1)}
     out = {}
     for cls, answerer in value.items():
         if not _is_class(cls):
@@ -460,16 +499,57 @@ def _answering(raw: dict, agents: list[AgentEntry], backend: str, owner: str | N
                     f"answering for {cls!r} is {RESERVED_AGENT_NAME}, but agent.backend is none")
         elif not scope_covers(by_name[answerer].answers, cls, owner):
             raise ValueError(
-                f"answering for {cls!r} names {answerer!r}, whose answers in mcp.agents doesn't cover {cls!r}")
+                f"answering for {cls!r} names {labels[answerer]}, whose answers in mcp.agents doesn't cover {cls!r}")
         out[cls] = answerer
     return out
+
+
+# what YAML's errors quote of the file, but not its own <token names> and single characters
+_QUOTED = re.compile(r"""(['"])(?!<)..+\1""")
+
+
+def read_yaml(path: Path):
+    """config.yaml as YAML gives it, read as UTF-8 whatever the locale. An
+    error says what is wrong and where, without the value: an unquoted key
+    that starts with *, & or ! would be in its text."""
+    with open(path, encoding="utf-8") as f:
+        try:
+            return yaml.safe_load(f)
+        except yaml.MarkedYAMLError as e:
+            e.problem, e.context = (t and _QUOTED.sub("(not shown)", t) for t in (e.problem, e.context))
+            raise
+
+
+class OwnerNotKept(Exception):
+    """config.yaml is another user's, and its replacement would not be."""
+
+
+def keep_owner(fd: int, path: Path) -> None:
+    """Give the file that will replace `path` the owner of the one there (run
+    with sudo it would become root's), and its group where that is possible.
+    Raises OwnerNotKept if the owner can't be kept: don't replace the file."""
+    try:
+        old = os.stat(path)
+    except FileNotFoundError:
+        return
+    new = os.fstat(fd)
+    if new.st_uid != old.st_uid:
+        try:
+            os.fchown(fd, old.st_uid, -1)
+        except OSError:
+            raise OwnerNotKept("it belongs to another user and would not stay theirs: "
+                               "run this as that user") from None
+    if new.st_gid != old.st_gid:
+        try:
+            os.fchown(fd, -1, old.st_gid)
+        except OSError:
+            pass
 
 
 def load_config(path: Path = DEFAULT_CONFIG_PATH) -> Config:
     if not path.exists():
         raise FileNotFoundError(f"Config not found: {path}")
-    with open(path) as f:
-        raw = yaml.safe_load(f) or {}
+    raw = read_yaml(path) or {}
 
     def _path(val: str | None, default: Path) -> Path:
         return Path(os.path.expanduser(val)) if val else default
@@ -883,7 +963,8 @@ def save_config(config: Config, path: Path = DEFAULT_CONFIG_PATH) -> None:
     }
     fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".config_")
     try:
-        with os.fdopen(fd, "w") as f:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            keep_owner(f.fileno(), path)
             yaml.dump(raw, f, default_flow_style=False)
         os.chmod(tmp, 0o600)
         os.replace(tmp, path)

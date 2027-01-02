@@ -380,7 +380,9 @@ def test_channel_cli_exits_on_sigint_with_stdin_open(tmp_path):
     path = tmp_path / "config.yaml"
     save_config(cfg, path)
     proc = subprocess.Popen([sys.executable, "-m", "hollerback.cli", "--config", str(path), "channel"],
-                            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                            # a background job ignores SIGINT, and a child inherits that
+                            preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_DFL))
     try:
         proc.stdin.write(json.dumps({"jsonrpc": "2.0", "id": 1, "method": "ping"}).encode() + b"\n")
         proc.stdin.flush()

@@ -182,6 +182,16 @@ def test_pr_scope_unusable_input_is_not_a_pass_or_a_mix(data: bytes) -> None:
     assert b"pr_scope: error:" in proc.stderr
 
 
+def test_pr_scope_takes_a_path_spelled_like_the_help_option() -> None:
+    assert group_of("-h") == "core"
+    for proc in (run("integrations/pi/x.ts", "-h"), run("--", "-h", "integrations/pi/x.ts")):
+        assert proc.returncode == 1
+        assert proc.stderr.endswith("Core files:\n- -h\n")
+    assert pipe(nul("-h", "integrations/pi/x.ts")).returncode == 1
+    usage = run("--help")
+    assert usage.returncode == 0 and usage.stdout.startswith("usage:")
+
+
 def test_pr_scope_unknown_option_is_a_usage_error() -> None:
     assert run("--nonsense").returncode == 2
     assert run("").returncode == 2

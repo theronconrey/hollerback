@@ -16,7 +16,8 @@ import contextlib
 import logging
 from pathlib import Path
 
-from .config import MCP_REMOTE_WARNING, SIGNAL_CLI_REMOTE_WARNING, is_loopback_host, path_contains
+from .config import (MCP_REMOTE_WARNING, SIGNAL_CLI_REMOTE_WARNING, bracketed, is_loopback_host,
+                     path_contains)
 from .dedup import MessageDeduplicator
 from .message_buffer import MessageBuffer
 from .pairing import (
@@ -399,7 +400,7 @@ class Gateway:
     async def _serve_mcp(self, agents: list):
         import socket
         import uvicorn
-        from .mcp_server import build_mcp_server
+        from .mcp_server import StreamsEndWithKey, build_mcp_server
         mcp = build_mcp_server(
             signal_account=self._signal_account,
             trust=self._trust,
@@ -415,8 +416,11 @@ class Gateway:
             registry=self._agent_registry,
             owner=self._owner,
         )
+        app = mcp.streamable_http_app()
+        if self._agent_registry is not None:  # without one the keys never change
+            app = StreamsEndWithKey(app, self._agent_registry.verify, mcp.settings.streamable_http_path)
         config = uvicorn.Config(
-            self._watch_lifespan(mcp.streamable_http_app()),
+            self._watch_lifespan(app),
             host=self._mcp_host,
             port=self._mcp_port,
             log_level="warning",
@@ -437,7 +441,7 @@ class Gateway:
             sock = socket.create_server((self._mcp_host, self._mcp_port), family=family,
                                         dualstack_ipv6=dualstack)
         except OSError as e:
-            raise OSError(e.errno, f"cannot listen on {self._mcp_host}:{self._mcp_port}: "
+            raise OSError(e.errno, f"cannot listen on {bracketed(self._mcp_host)}:{self._mcp_port}: "
                                    f"{_bind_reason(e)}") from e
         try:
             serving = asyncio.create_task(_serve_contained(server, sock))

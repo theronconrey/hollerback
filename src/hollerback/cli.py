@@ -19,8 +19,8 @@ from click.core import ParameterSource
 from rich.console import Console
 from rich.table import Table
 
-from .config import (DEFAULT_CONFIG_PATH, MCP_STATUS_FILE, PROFILE_FIRST_USE_FILE, AgentEntry, Config, is_e164,
-                     load_config, save_config)
+from .config import (DEFAULT_CONFIG_PATH, MCP_STATUS_FILE, PROFILE_FIRST_USE_FILE, AgentEntry, Config,
+                     OwnerNotKept, bracketed, is_e164, load_config, save_config, shared_keys)
 from .profiles import FirstUse, TrustProfiles
 
 console = Console()
@@ -37,6 +37,18 @@ def _load_or_exit(path: Path) -> Config:
     except Exception as e:
         err_console.print(f"[red]Config error:[/red] {e}")
         sys.exit(1)
+
+
+def _rewrite_or_exit(path: Path, write) -> None:
+    """Call `write`, which replaces config.yaml unless it would change owner."""
+    try:
+        write()
+    except OwnerNotKept as e:
+        click.echo(f"Could not change {path}: {e}. Nothing was changed.", err=True)
+        sys.exit(1)
+
+
+SHARED_KEY = "mcp.agents entries {} have the same key, so it is refused for all of them: give each its own"
 
 
 # ── root ──────────────────────────────────────────────────────────────────────
@@ -145,6 +157,11 @@ def start(ctx, account, detach, log_level):
             add_file_logging(cfg.logging.file)
         except OSError as e:
             err_console.print(f"[yellow]Not logging to {cfg.logging.file}: {e}[/yellow]")
+
+    from .integrations import remove_leftovers
+    remove_leftovers(config_path)
+    for entries in shared_keys(cfg.mcp.agents):  # here, not in load_config: that runs at every live re-read
+        logging.getLogger(__name__).warning(SHARED_KEY.format(" and ".join(entries)))
 
     try:
         gw = _build_gateway(cfg, acct, config_path)
@@ -416,6 +433,9 @@ def _run_doctor(config_path: Path) -> list[tuple[str, bool, str]]:
     except Exception as e:
         check("Config file exists and parses", False, str(e))
         return checks
+
+    for entries in shared_keys(cfg.mcp.agents):
+        check("Every agent has its own key", False, SHARED_KEY.format(" and ".join(entries)))
 
     # 2. signal-cli binary
     cli_bin = shutil.which("signal-cli")
@@ -732,7 +752,7 @@ def _java_version(output: str) -> tuple[str, int | None]:
 
 @cli.command("channel")
 @click.option("--agent", "agent_name", default=None,
-              help="Which mcp.agents key to use (default: the first).")
+              help="Which mcp.agents key to use (default: the first enabled one).")
 @click.option("--log-level", default="WARNING",
               type=click.Choice(["DEBUG", "INFO", "WARNING", "ERROR"]))
 @click.pass_context
@@ -758,7 +778,10 @@ def channel_cmd(ctx, agent_name, log_level):
     if not cfg.mcp.enabled or not agents:
         err_console.print("[red]The channel needs the MCP server: set mcp.enabled and an mcp.agents key.[/red]")
         sys.exit(1)
-    agent = next((a for a in agents if a.name == agent_name), None) if agent_name else agents[0]
+    agent = next((a for a in agents if (a.name == agent_name if agent_name else a.enabled)), None)
+    if agent is None and not agent_name:
+        err_console.print("[red]No mcp.agents entry is enabled:[/red] `hollerback enable <name>` switches one on.")
+        sys.exit(1)
     if agent is None:
         err_console.print(f"[red]No mcp.agents entry named {agent_name!r}[/red]")
         sys.exit(1)
@@ -840,7 +863,7 @@ def groups_trust(ctx, group_id):
     if group_id in cfg.access.trusted_groups:
         console.print(f"Already trusted: {found[group_id]['name'] or group_id}")
     else:
-        edit_trusted_groups(config_path, add=group_id)
+        _rewrite_or_exit(config_path, lambda: edit_trusted_groups(config_path, add=group_id))
         console.print(f"[green]✓[/green] Trusted {found[group_id]['name'] or group_id}. "
                       "A running gateway picks this up on the next group message.")
     if cfg.access.dm_policy == "open":
@@ -859,7 +882,7 @@ def groups_untrust(ctx, group_id):
     if group_id not in cfg.access.trusted_groups:
         err_console.print(f"[red]Not a trusted group:[/red] {group_id}")
         sys.exit(1)
-    edit_trusted_groups(config_path, remove=group_id)
+    _rewrite_or_exit(config_path, lambda: edit_trusted_groups(config_path, remove=group_id))
     console.print(f"[green]✓[/green] No longer trusted: {group_id}")
 
 
@@ -1208,7 +1231,7 @@ def disable_cmd(ctx, name):
     gateway follows at once. config.yaml is rewritten: every value is kept,
     comments are not."""
     from .config import RESERVED_AGENT_NAME
-    from .integrations import ConfigEditError, disable, disabled_lines, show
+    from .integrations import ConfigEditError, ConfigUnsure, disable, disabled_lines, show
     config_path = ctx.obj["config_path"]
     cfg = _load_keys_or_exit(config_path)
     if name == RESERVED_AGENT_NAME:
@@ -1222,13 +1245,16 @@ def disable_cmd(ctx, name):
         sys.exit(1)
     try:
         result = disable(config_path, name)
+    except ConfigUnsure as e:
+        click.echo(str(e), err=True)
+        sys.exit(1)
     except ConfigEditError as e:
         click.echo(f"Could not change {config_path}: {e}. Nothing was changed.", err=True)
         sys.exit(1)
     except Exception as e:  # the type only: the text could quote the file
         click.echo(f"Could not change {config_path} ({type(e).__name__}). Nothing was changed.", err=True)
         sys.exit(1)
-    for line in disabled_lines(cfg, name, result):
+    for line in disabled_lines(cfg, config_path, name, result):
         click.echo(line)
     if result.changed:
         click.echo(f"Rewrote {config_path}: every other value is kept, comments are not. "
@@ -1424,7 +1450,7 @@ def setup(ctx):
             console.print("Aborted.")
             sys.exit(0)
 
-    save_config(cfg, config_path)
+    _rewrite_or_exit(config_path, lambda: save_config(cfg, config_path))
     console.print(f"\n[green]✓[/green] Config written to {config_path}")
 
     key_file = config_path.parent / "agent-keys" / "default.key"
@@ -1466,7 +1492,7 @@ def client_instructions(cfg: Config, config_path: Path, key_file: Path, key: str
     import json
     import shlex
     host = "127.0.0.1" if cfg.mcp.host in ("0.0.0.0", "::") else cfg.mcp.host
-    mcp_url = f"http://{host}:{cfg.mcp.port}/mcp"
+    mcp_url = f"http://{bracketed(host)}:{cfg.mcp.port}/mcp"
     binary = shutil.which("hollerback") or "hollerback"
     channel_args = ["channel"]
     if config_path.expanduser().resolve() != DEFAULT_CONFIG_PATH.expanduser().resolve():

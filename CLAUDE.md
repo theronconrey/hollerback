@@ -413,6 +413,26 @@ unchanged. Tests: `*integrations_cli_enable*`, `*integrations_cli_refuses*`
 in `tests/test_integrations_cli.py` (tmp paths only; `Untouched` compares
 the config and the whole directory after a refusal).
 
+G11.1: temporary files with keys are made by `integrations._create_temp`
+(`.hollerback-config.<16 hex>` beside config.yaml, `.<name>.key.<16 hex>` in
+the key directory) and flocked until renamed; `remove_leftovers`, run by
+`enable` and `start`, removes only such files that nobody has locked, of our
+user or config.yaml's owner. Every writer of config.yaml calls
+`config.keep_owner` on the new file (`OwnerNotKept`: nothing is replaced), and
+every reader uses `config.read_yaml` (UTF-8, errors without quoted values).
+`disable` asks `_config_now` after a failure, as `enable` does
+(`ConfigUnsure`). Load errors, the answering ones too, name an mcp.agents
+entry only through `config.entry_label` (its position for a name of 16
+characters or more, which may be a key). A key in two entries is warned about
+by `start` and `doctor` (`config.shared_keys`), never by `load_config`, which
+runs at every live re-read. `StreamsEndWithKey` in `mcp_server.py` wraps the
+MCP app in `_serve_mcp`: an open GET /mcp whose key stops verifying is told
+`http.disconnect` within `EVENTS_HEARTBEAT`; the session stays. `_refusal`
+returns the whole SendResult with its `code` (`CODE_NOT_ANSWERED`,
+`CODE_NOT_THE_ANSWERER`; fixed, the Pi extension compares them).
+`SendResult.code` is `NotRequired[str | None]`: FastMCP writes null for it in
+structured results, so without None clients would refuse a successful one.
+
 ## MCP usage (HTTP/SSE transport)
 
 The server uses the MCP streamable-HTTP transport. Every session requires a two-step handshake before calling tools:

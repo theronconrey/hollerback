@@ -14,7 +14,16 @@ Published releases are on [PyPI](https://pypi.org/project/hollerback/) and tagge
 ## Unreleased
 
 | What changed | What to do |
-|--------------|------------|
+|---|---|
+| A send refused because of the key's rights has a fixed `code` beside `error`: `not_answered` or `not_the_answerer`, on `/send`, `/typing` and in the send tools' results. The `error` texts are as they were. See [refusal codes](https://github.com/theronconrey/hollerback/blob/main/docs/mcp-clients.md#refusal-codes). | Nothing. Clients can compare `code` instead of the text. |
+| A key written in two `mcp.agents` entries is named by a warning at start and a failing `hollerback doctor` row. It still loads, and is still refused for both. | If you see it, give each entry its own key. |
+| `hollerback enable` and `hollerback start` remove temporary files with keys that a killed `enable` or `disable` left. | Files left by 0.6.0 beside `config.yaml` are named `.config_*` and are not removed: delete any you find. |
+| `hollerback disable` says where the key's file is, warns when no enabled key is left, and no longer says "Nothing was changed" when `config.yaml` was rewritten. | Nothing. |
+| `config.yaml` is read and written as UTF-8 in every locale, and keeps its owner when a command rewrites it, also under `sudo`. A command that can't keep the owner changes nothing and says so. | If your `config.yaml` is in another encoding, save it as UTF-8. Run the commands as the file's owner. |
+| Errors about `mcp.agents` say what is wrong (not a list, no name, no key) and show no key, also not one pasted into `name`. | Nothing. |
+| An open `GET /mcp` stream ends within about 15 seconds of its key being disabled. | Nothing. |
+| `hollerback channel` without `--agent` uses the first enabled key. With none enabled it stops and says so. | Nothing, or enable a key. |
+| An IPv6 `mcp.host` is printed in brackets in the addresses `setup` and `enable` show. | Nothing. |
 | An agent that exits as soon as it is started, as claude-agent-acp does when `node` is not on the service's `PATH`, ends `hollerback start` with one line that gives its exit status and, if that is the reason, names `node`. So does a goose serve that can't be reached. Before, each ended with a traceback. An agent for contacts, groups and guests (the sandbox) that can't start is one line in the log. | Nothing. |
 | `hollerback doctor` has a new row with `agent.backend: acp-stdio`: whether the program that runs the agent (`node` for claude-agent-acp) is on the service's `PATH`, and which `PATH` it looked at. If it can't tell the service's `PATH` it warns instead of failing. | If the row fails, see [If the service can't find the command](https://github.com/theronconrey/hollerback/blob/main/docs/agent-backends.md). |
 | `hollerback doctor` no longer fails the agent's working directory where the gateway doesn't use it: with the sandbox on and no `access.owner`. | Nothing. |

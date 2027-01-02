@@ -24,7 +24,7 @@ import re
 import time
 from collections.abc import AsyncIterator, Mapping
 from contextlib import asynccontextmanager
-from typing import TypedDict
+from typing import NotRequired, TypedDict
 
 import httpx
 from mcp.server.auth.provider import AccessToken
@@ -113,6 +113,9 @@ class Group(TypedDict):
 class SendResult(TypedDict):
     success: bool
     error: str | None  # None on success; always present so the schema matches
+    # which rule refused the key: CODE_NOT_ANSWERED or CODE_NOT_THE_ANSWERER;
+    # absent (null in a tool's structured result) for anything else
+    code: NotRequired[str | None]
 
 log = logging.getLogger(__name__)
 
@@ -129,7 +132,53 @@ def not_the_answerer(names) -> str:
     return f"That conversation is answered by {' and '.join(names)}."
 
 
+# G11.1: what a client tells the two refusals apart by. `error` is for people;
+# 0.6.0's Pi extension reads it, so it stays as it is too
+CODE_NOT_ANSWERED = "not_answered"
+CODE_NOT_THE_ANSWERER = "not_the_answerer"
+
 EVENTS_HEARTBEAT = 15.0  # seconds between keepalives on an idle /events stream
+
+
+class StreamsEndWithKey:
+    """ASGI wrapper that ends an open GET /mcp (the MCP SDK's own stream)
+    within EVENTS_HEARTBEAT of its key no longer verifying, as /events does
+    (G11.1). The SDK checks the key only when the request arrives. It is told
+    that the client went away, which it handles in every version, so the
+    session stays and no other request is touched."""
+
+    def __init__(self, app, verify, path: str):
+        self._app, self._verify, self._path = app, verify, path
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http" or scope["method"] != "GET" or scope["path"] != self._path:
+            return await self._app(scope, receive, send)
+        auth = next((v for k, v in scope["headers"] if k == b"authorization"), b"").decode("latin-1")
+        token = auth[7:] if auth.lower().startswith("bearer ") else ""
+        ended = open_body = False
+
+        async def receive_while_valid():
+            nonlocal ended
+            waiting = asyncio.ensure_future(receive())
+            try:
+                while not ended:
+                    done, _ = await asyncio.wait({waiting}, timeout=EVENTS_HEARTBEAT)
+                    if done:
+                        return waiting.result()
+                    # in a thread: the registry may re-read config.yaml
+                    ended = await asyncio.to_thread(self._verify, token) is None
+                return {"type": "http.disconnect"}
+            finally:
+                waiting.cancel()
+
+        async def noting_send(message):
+            nonlocal open_body
+            await send(message)
+            open_body = message["type"] == "http.response.start" or message.get("more_body", False)
+
+        await self._app(scope, receive_while_valid, noting_send)
+        if ended and open_body:  # the client is still there: end its response properly
+            await send({"type": "http.response.body", "body": b"", "more_body": False})
 
 
 class MultiKeyTokenVerifier:
@@ -295,18 +344,19 @@ def build_mcp_server(
             account = contact["aci"]
         return standing(agent, answering, owner, account=account)
 
-    def _refusal(st: Standing, tool: str, where: str) -> str | None:
-        """The error for a send this key may not make, logged, or None. Its
+    def _refusal(st: Standing, tool: str, where: str) -> SendResult | None:
+        """The answer to a send this key may not make, logged, or None. Its
         `answers` first (G9.5): a key that may not send to the conversation
-        is not told who answers it. Then the answerer (G9.6). Neither the
-        answer nor the log line has the recipient."""
+        is not told who answers it, nor by the code that someone does. Then
+        the answerer (G9.6). Neither the answer nor the log line has the
+        recipient."""
         if not st.in_scope:
             log.info("MCP %s refused: agent %s may not send to that %s", tool, st.name, where)
-            return NOT_ANSWERED
+            return {"success": False, "error": NOT_ANSWERED, "code": CODE_NOT_ANSWERED}
         if not st.is_answerer:
             log.info("MCP %s refused: agent %s is not the answerer of that %s (%s)",
                      tool, st.name, where, ", ".join(st.others))
-            return not_the_answerer(st.others)
+            return {"success": False, "error": not_the_answerer(st.others), "code": CODE_NOT_THE_ANSWERER}
         return None
 
     @mcp.tool()
@@ -532,7 +582,7 @@ def build_mcp_server(
         # G9.5 and G9.6, before the group is looked up
         refusal = _refusal(standing(agent, answering, owner, group_id=group_id), "send_group_message", "group")
         if refusal is not None:
-            return {"success": False, "error": refusal}
+            return refusal
         if not await _group_allowed(group_id):
             log.info("MCP send_group_message refused: not a group this gateway may answer in")
             return {"success": False, "error": (
@@ -579,7 +629,7 @@ def build_mcp_server(
         # G9.5 and G9.6, before any answer that tells who is a contact
         refusal = _refusal(_dm_standing(agent, answering, contact, phone_number), "send_signal_message", "DM")
         if refusal is not None:
-            return {"success": False, "error": refusal}
+            return refusal
         if contact is _AMBIGUOUS:
             acis = sorted(c["aci"] for c in contacts if c["aci"] and c["number"] == phone_number)
             return {
@@ -692,7 +742,7 @@ def build_mcp_server(
         st, conversation_of = await _typing_place(caller, recipient, group_id)
         refusal = _refusal(st, "typing", "conversation")
         if refusal is not None:
-            return JSONResponse({"success": False, "error": refusal}, status_code=403)
+            return JSONResponse(refusal, status_code=403)
         ev_epoch, _, ev_seq = event_id.partition("-")
         known = (ev_epoch == message_buffer.epoch and _SEQ.fullmatch(ev_seq)
                  and int(ev_seq) <= message_buffer.last_seq)
