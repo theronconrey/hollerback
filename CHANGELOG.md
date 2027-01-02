@@ -15,7 +15,7 @@ Published releases are on [PyPI](https://pypi.org/project/hollerback/) and tagge
 
 hollerback gives the AI agents you already run a Signal number of their own. It is a prototype, and nobody outside the project has audited it. New here? Start with the [README](https://github.com/theronconrey/hollerback#readme).
 
-This version has no new features. It fixes the small things that the reviews of 0.6.0 left: clearer errors at start and in `doctor`, tidier handling of keys, a running turn that stops when you give its conversation to another agent, and a Pi extension that recovers by itself when the gateway was away. What 0.6.0 listed as experimental or not tried with real Signal messages still is.
+This version has no new features. It fixes the small things that the reviews of 0.6.0 left: clearer errors at start and in `doctor`, tidier handling of keys, a running turn that stops when you give its conversation to another agent, and a Pi extension that recovers by itself when the gateway was away. What 0.6.0 listed as experimental or not tried with real Signal messages still is. This version was tested with stand-ins for Signal and the agents; no test with real Signal messages is on record for it.
 
 To upgrade: `uv tool upgrade hollerback`, then `hollerback start --detach`, with `--config`, `--account` and `--log-level` again if you use them. Nothing in `config.yaml` has to change, unless the file isn't saved as UTF-8.
 
