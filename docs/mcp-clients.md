@@ -123,7 +123,7 @@ An optional extension for the [Pi](https://www.npmjs.com/package/@earendil-works
 It is not part of the Python package. It was made for Pi 1.11.0 and needs Node 22.19.0 or later. Get it from the repository at the version of your gateway:
 
 ```bash
-git clone --branch v0.6.0 https://github.com/theronconrey/hollerback
+git clone --branch v0.6.1 https://github.com/theronconrey/hollerback
 pi install ./hollerback/integrations/pi
 ```
 
@@ -336,7 +336,7 @@ Key file: /home/you/.config/hollerback/agent-keys/pi.key (mode 0600, written). T
 Rewrote /home/you/.config/hollerback/config.yaml: every other value is kept, comments are not. A running gateway follows without a restart.
 
 Next, in Pi: install the extension from hollerback's repository, if you haven't. Pi runs it from that directory, so keep it:
-    git clone --branch v0.6.0 https://github.com/theronconrey/hollerback
+    git clone --branch v0.6.1 https://github.com/theronconrey/hollerback
     pi install ./hollerback/integrations/pi
 It takes three settings, as environment variables or as lines of ~/.config/hollerback/pi.env (a file of yours, mode 0600):
     HOLLERBACK_PI_URL=http://127.0.0.1:7322

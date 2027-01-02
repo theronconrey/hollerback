@@ -14,7 +14,7 @@ A small daemon on your Linux box that gives your agents a Signal number of their
 
 It is built on [signal-cli](https://github.com/AsamK/signal-cli). MCP clients connect over streamable HTTP, each with its own key. Without an agent backend, hollerback never answers a message on its own.
 
-> **Status:** 0.6.0, a prototype. Its author uses it every day on Fedora. It is the first version meant for other people too. Read the next section before you install it.
+> **Status:** 0.6.1, a prototype. Its author uses it every day on Fedora. 0.6.0 was the first version meant for other people too. Read the next section before you install it.
 
 ---
 
@@ -165,7 +165,7 @@ hollerback talks to signal-cli's daemon on `127.0.0.1:8080`. These commands inst
 
 ```bash
 mkdir -p ~/.config/systemd/user
-curl -fsSL https://raw.githubusercontent.com/theronconrey/hollerback/v0.6.0/systemd/signal-cli.service \
+curl -fsSL https://raw.githubusercontent.com/theronconrey/hollerback/v0.6.1/systemd/signal-cli.service \
   -o ~/.config/systemd/user/signal-cli@.service
 sed -i "s#/usr/bin/signal-cli#$(command -v signal-cli)#" ~/.config/systemd/user/signal-cli@.service
 systemctl --user daemon-reload
@@ -350,7 +350,7 @@ Not yet, or not lately:
 
 ## Where this is going
 
-Planned work, and the reasoning behind it, is in the [roadmap](https://github.com/theronconrey/hollerback/blob/main/docs/roadmap/README.md). 0.6.0 is a baseline: no later version is scheduled, and ideas for one are collected there.
+Planned work, and the reasoning behind it, is in the [roadmap](https://github.com/theronconrey/hollerback/blob/main/docs/roadmap/README.md). 0.6.1 tidies up the 0.6.0 baseline: no later version is scheduled, and ideas for one are collected there.
 
 ---
 

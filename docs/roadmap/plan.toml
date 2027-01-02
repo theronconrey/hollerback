@@ -3155,49 +3155,25 @@ paths = ["src/hollerback", "pyproject.toml", "CHANGELOG.md"]
 # Not scheduled. Promote into a milestone when rolling the plan.
 
 [[backlog]]
-title = "From the 0.6.0 release reviews, starting the agent: with node missing from the service's PATH (nvm) `hollerback start` still ends in a traceback and doctor passes (docs/agent-backends.md has the symptom and the fix, but quotes one of the two errors seen: also `ConnectionResetError: Connection lost` after `ACP agent exited with code 127`); the one-line start errors do not cover the sandboxed agent or an unreachable goose serve; doctor fails the agent.cwd row with the sandbox on and access.owner unset, though the gateway starts; `./agent` as agent.command loses its `./`"
+title = "Left by M11, permission prompts: if a turn is cancelled while its prompt is still being sent to the owner, the request stays open in `status` (sending) and makes a bare yes doubtful; drop it when the send is cancelled (G11.3 review, the most useful of these)"
 
 [[backlog]]
-title = "From the 0.6.0 release reviews, setup and CLI: setup and doctor require java though signal-cli also ships a native Linux build; the Java install hint names dnf only; setup makes agent-keys 0755 until `hollerback enable` tightens it; `pairing list` leaves the Code column empty at 50 columns or less; mcp.host on a public address starts without a warning"
+title = "Left by M11, agent turns and the event stream: a config.yaml that an editor has half written can cancel a turn (take two equal readings first); the gateway reconnects without a pause when signal-cli ends the event stream cleanly; an @mention can stay unrecognised for up to 60 s when signal-cli restarts while the own account id is unknown; a busy: cancel turn in its owner lookup at shutdown (read only); the limits of the insisting-agent rule"
 
 [[backlog]]
-title = "From the 0.6.0 release reviews, agent modes and group turns (G10.2): with `busy: cancel` a newer message that arrives during the owner-turn lookup does not replace the older one; four mode switches less than 1 s apart count as the agent insisting, whatever the reason, and can drop the session; an agent that insists more slowly is corrected without end, one WARNING each; no test holds that a dropped turn that ended with text keeps its reply; a hand-edited sender record is believed"
+title = "Left by M11, Pi extension: with a key that also answers contacts, /whoami can't show that HOLLERBACK_PI_OWNER_ACI is a contact: needs a field in the gateway's answer that says whether the conversation is the owner's DM; a config.yaml that is invalid for a moment disarms it until armed by hand; nothing automated runs the whole extension against the real gateway"
 
 [[backlog]]
-title = "From the 0.6.0 release reviews, logs (G10.1): a few lines still log a file or settings error with %s against CLAUDE.md's Logs section (gateway.py, acp_stdio.py session store and settings check); claude-agent-acp 0.120.1 sends auth/status_update and quota/status_update, and the ACP library logs a traceback for each (seen live 2026-12-31)"
+title = "Left by M11, start and doctor: a refused goose secret, an untrusted goose certificate, a malformed agent.url, a bad agent.shared_cwd and an agent that never answers initialize still end in a traceback; doctor crashes where systemctl doesn't exist and ignores JAVA_HOME; no interpreter row for `env X=1 agent` or `sh -c`; _mcp_failed logs the error's text; the paths of config.yaml, pairing.json and guests.json are not masked in log lines"
 
 [[backlog]]
-title = "Private replies (G9.14 reviews): during a private turn the group can still get the generic progress and waiting notes, though the guide says it is told nothing; no test covers the turn token on the path where the sender is no longer heard in the group"
+title = "Left by M11, keys and config: comments in config.yaml are lost when a command rewrites it (needs another YAML library); under sudo `enable` creates agent-keys and the key file as root's; setup and groups trust/untrust use temporary files that nothing removes after a kill and replace a symlinked config.yaml; setup's chmod follows a symlinked agent-keys; load errors still quote a value behind an explicit !!int, !!float or !!bool tag and a word after `group:`; a config.yaml in another encoding gives only the codec's message"
 
 [[backlog]]
-title = "integrations/pi/package.json says node >=22.18; Pi 1.11.0 and the documents need 22.19.0 (G10.3 review)"
+title = "Left by M11, CI and tests: setup-node 5 or later (v4 is made for node 20), the next releases of setup-python and gh-action-pypi-publish; PROCESS.md should mention the base64 receipt block; tests without a real sandbox for _Forbidden's `is or contains` rule and for sandbox_net's main; the other surviving mutants named in the receipts of G11.1 to G11.4"
 
 [[backlog]]
 title = "Dependabot PR #41 (softprops/action-gh-release) was left open for the 0.6.0 release because the new version rejects some inputs: check it against release.yml before merging"
-
-[[backlog]]
-title = "From the M9 live test (2026-12-31): tests/test_channel.py::test_channel_cli_exits_on_sigint_with_stdin_open fails whenever pytest runs as a shell background job, because the child inherits SIGINT as ignored (reset it in the test's child)"
-
-[[backlog]]
-title = "A machine-readable code on /send refusals (out of answers, not the answerer): the Pi extension tells them from other errors by their wording (G9.12)"
-
-[[backlog]]
-title = "Pi extension, from the M9 reviews: ask /whoami?conversation=<its owner ACI> so a key that hears everyone cannot answer another contact when HOLLERBACK_PI_OWNER_ACI differs from access.owner; one failed /whoami disarms until re-armed by hand; nothing automated runs the whole extension against the real gateway; the hands-free prompt does not mention a cancelled turn; RELEASE_PLAN.md is stale (the README no longer links it); tsconfig.json has machine-specific paths; `activity` is never incremented"
-
-[[backlog]]
-title = "hollerback enable / disable, from the M9 reviews: a killed (not interrupted) enable can leave a temp file holding the key; disable says Nothing was changed for a non-OSError after its rename; disable does not delete key files or warn on the last enabled key; the rewritten config.yaml loses comments and is owned by whoever ran the command; files are opened with the locale's encoding, not UTF-8; an IPv6 mcp.host is printed without brackets"
-
-[[backlog]]
-title = "mcp.agents and answering, from the M9 reviews: a key written in two entries is not refused at load; agent names are not restricted (a name containing ` and ` makes the two-name refusal ambiguous); the load errors for mcp.agents are unclear; an open GET /mcp stream is not closed when its key is disabled; `hollerback channel` defaults to the first entry even if disabled; no race test for AgentRegistry.caller's lock"
-
-[[backlog]]
-title = "Agent backend and answering, from the G9.7 review: a running turn is not cancelled when the answerer changes (in an unprompted mode it keeps using tools); ChannelTyping is not built with an agent backend, so a key answering beside a backend shows no typing; status wording after a live access.owner change and for same-named groups"
-
-[[backlog]]
-title = "Docs, from the M9 reviews: docs/security.md should say /whoami lets a key confirm whether an ACI it holds is access.owner; /whoami's may_answer is per account and a send by number can still be refused; an owner-only key cannot reach an allowed_users owner until the owner has written since start; the list_signal_contacts row is qualified by answers; merge the two CHANGELOG rows on mcp.agents keys"
-
-[[backlog]]
-title = "CI and tooling, from the M9 reviews: gate-check.yml should also print receipts base64 (job logs mask secret-looking text); sandbox tests depend on the host's node path; the `# v6` action pin comments are wrong; pr_scope.py treats a path spelled -h as help in argument mode"
 
 [[backlog]]
 title = "M9: migrate to mcp v2 (MCPServer, new constructor/auth/transport APIs) and lift the mcp<2 pin (issue #7)"
@@ -3212,19 +3188,10 @@ title = "Audit log of every agent send and every approval decision"
 title = "Switch a conversation's answerer from Signal: a command in the owner's DM that hands it to another agent (left out of M9 by the owner, 2026-12-30; decisions/integrations.md)"
 
 [[backlog]]
-title = "Pi extension housekeeping found in the 2026-12-30 review: the extension accepts only 127.0.0.1 and [::1] while its transport also accepts localhost; the runtime-worker.mjs beside fixtures/ is an unused older copy; a stale lock after a crash needs manual removal"
-
-[[backlog]]
 title = "An answerer slot tied to a live connection, with a fallback when the holder disconnects (answering is plain configuration in M9; decisions/integrations.md)"
 
 [[backlog]]
 title = "Report Signal safety-number changes for paired contacts and require re-approval"
-
-[[backlog]]
-title = "If the own-ACI lookup keeps failing, its warning repeats on every event-stream reconnect and adds up to 5 s per reconnect; log once and back off (found in G4.3 review round 2)"
-
-[[backlog]]
-title = "Removing the gateway's @mention from mid-sentence leaves a double space in the text handed on ('to  can'); collapse it (found in the G5.GATE live check)"
 
 [[backlog]]
 title = "Guest groups stay open for MCP/channel sends until the guest's message leaves the buffer (500 newer or restart); consider a recency window, e.g. 24 h on the entry timestamp (G6.2 review)"

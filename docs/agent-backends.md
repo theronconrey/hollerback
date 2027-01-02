@@ -48,7 +48,7 @@ Restart the gateway with `hollerback start --detach`, and run `hollerback doctor
 Environment=PATH=/home/you/.nvm/versions/node/v22.19.0/bin:/usr/local/bin:/usr/bin
 ```
 
-`agent.command: ./agent` is the file `agent` in `agent.cwd`. Only if there is none is `agent` looked up on the `PATH`.
+`agent.command: ./agent` is the file `agent` in `agent.cwd`. Only if there is none is `agent` looked up on the `PATH`. The sandbox never sees `agent.cwd`, so an agent in there can answer only you: for everyone else use the full path of one outside it.
 
 **Logins.** In your own DM claude-agent-acp uses your Claude Code login. If you have none on this machine, install [Claude Code](https://code.claude.com/docs/en/setup), run `claude` once as the same user and sign in. Everyone else's sessions run in the [sandbox](sandbox.md), which can't see that login: without `shared_api_key_file` (or `shared_login: owner`) those people get a fixed "I can't answer here right now" reply. Last used with claude-agent-acp 0.120.1. The sandbox has never been run with a real login, only with its self-test and stand-ins.
 
@@ -80,7 +80,7 @@ Or `discover: true` instead of `url` and `secret`: hollerback finds a `goose ser
 **Status.** Send your own DM with the gateway the single word `status` (any case) and hollerback answers it itself: version and uptime, whether the Signal stream is connected (or its last error), whether the agent backend is running, the MCP server's state, the running turns (your DM, a contact by the first 8 characters of their ACI, or a group by its name, with the first 8 characters of its id when another group looks the same) and how long each has run, queued messages per conversation, the open permission requests (code, tool kind, age) and the sandbox state when there is one. With `answering` set it ends with one line per entry: the class, who answers it (`the agent backend`, or a key's name) and, for a key, whether it is enabled; a `group:<id>` entry is shown by the group's name once a message from it was heard since the gateway started, before that by the first 8 characters of its id. A disabled key's line says that nobody answers there, and while `config.yaml` can't be loaded every key's line says that no key is accepted. Without `answering` none of these lines is added. If `access.owner` in `config.yaml` was changed since the gateway started, a line says that a restart is needed and that no key is accepted until then. It names no message text, tool input, phone numbers or keys. The word is never buffered, never given to the agent and never taken as an answer to a permission request. From anyone else, or in a group, `status` is ordinary chat. For example:
 
 ```
-hollerback 0.6.0, up 2h 14m.
+hollerback 0.6.1, up 2h 14m.
 Signal stream: connected, last event 3s ago.
 Agent backend: running.
 MCP server: running on port 7322.
